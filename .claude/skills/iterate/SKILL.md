@@ -1,6 +1,6 @@
 ---
 name: iterate
-description: Run one live-fix cycle on wingman — review the newest session log, diagnose from measurement, fix with tests, pass the gates, LAUNCH wingman live, and watch for the failure to recur. Every cycle ends with wingman running (or a named blocker); invoking this skill is the operator's authorization to run it, so never close a cycle by asking whether to. Use when the operator says "iterate", reports a live misbehaviour, or asks to review a log and act on it. Also supports a self-directed continuous mode — triggered by phrasing like "iterate with your recommendations", "keep looping", or "until I tell you to stop" — that picks its own target each cycle, keeps a running ELI5 changelog, and reschedules itself until the operator stops it or the session ends.
+description: Run one live-fix cycle on wingman — review the newest session log, diagnose from measurement, fix with tests, pass the gates, LAUNCH wingman live, and watch for the failure to recur. Every cycle ends with wingman running (or a named blocker); invoking this skill is the operator's authorization to run it, so never close a cycle by asking whether to. The same authorization covers the next step each Watch finding names (offline analysis now, code at the next session boundary): do it, do not offer it. Use when the operator says "iterate", reports a live misbehaviour, or asks to review a log and act on it. Also supports a self-directed continuous mode — triggered by phrasing like "iterate with your recommendations", "keep looping", or "until I tell you to stop" — that picks its own target each cycle, keeps a running ELI5 changelog, and reschedules itself until the operator stops it or the session ends.
 ---
 
 # Iterate
@@ -27,6 +27,29 @@ both: on 2026-09-24 a cycle closed that way, with the gates green and the
 documents written, and the operator had to point out that this skill says to
 run. The only time step 5 lets you ask instead of run is the one case it names
 (a session that is not yours is already running).
+
+**The same goes for the next step a finding names.** A cycle does not end at the
+first report. While its run is under Watch, every finding that names a next step
+is acted on in the same turn, not offered. That holds when the operator asks
+"what's next?" mid-cycle too: answer with the recommendation, then do it. On
+2026-11-29 a Watch finding (the golden-path follower holds the roll only in
+bursts) led to the right next step, an offline check of whether it moves the
+aircraft at all. The reply closed on "Want me to start on step 1?" while this
+cycle's own `make r` was running, and the operator had to type `/proceed` for
+work the skill already covered. Do it, then report what it found.
+
+How to act depends on what the step touches:
+
+- **Nothing the run reads** (an offline script over the logs, a measurement, a
+  test, a tracking-document row): do it now. It cannot disturb the run.
+- **Code the run executes** (`wingman/`, `config.yaml`) while your own run is
+  live: build it and gate it now. It takes effect at the next session boundary,
+  because the ADR 202 loop relaunches from the working tree every 30 rounds.
+  Say which session is the first with the change, and give it its own row in
+  the tracking document. One change per boundary still holds (step 3).
+- **Something reserved to the operator** (git, their own session, deleting
+  their data, a decision the measurement cannot settle): this is the only kind
+  of step you ask about.
 
 ## Loop Mode
 
@@ -435,6 +458,11 @@ looking correct.
   Check for a session that is not yours, and otherwise launch. Carefulness belongs
   in the pre-flight and in reading a recipe before you run it, not in withholding
   the run.
+- **"Want me to do X?" is the same trap after the launch.** On 2026-11-29 a Watch
+  finding named an offline check that could not touch the run, and the reply
+  offered it instead of doing it. A recommendation you would carry out on
+  `/proceed` is a step: do it (see "The same goes for the next step a finding
+  names", at the top).
 - **The metric can be the bug.** 94% of boundary colour triggers were false
   positives; counting triggers measured the detector's noise, not the aircraft.
 - **Compare like with like, and check the denominator.** Two numbers that both
