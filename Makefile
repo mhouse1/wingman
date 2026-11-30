@@ -41,10 +41,11 @@
 #   make newpaths    -> capture screenshots for PATH1 or PATH2 using live Wingman play
 #   make leak-check  -> ADR 092 leak gate over logs/ (0 pass, 1 fail, 2 insufficient)
 #   make invite      -> toggle whether Wingman accepts or rejects party invites
+#   make hud         -> toggle the live HUD picture (live_hud.png and its feh window)
 #   make p1          -> capture screenshots for PATH1 using live Wingman play
 #   make p2          -> capture screenshots for PATH2 using live Wingman play
 
-.PHONY: hooks upgrade-linux fsm session-report sr grafana-check grafana grafana-ingest grafana-down leak-check leak-check-gate test test1 test2 docker-build docker-test docker-shell require-veda tp tp-full runtime-perf-csv-release runtime-perf-csv-preview runtime-perf-release runtime-perf-preview clean wrelease s d c t f n p squash q nb g updater r invite cliplaunch-game wait-game setup-capture capture-frame find-game move-game-window undecorate-game-window debug-crops y newpaths p1 p2 p3 rr-path1 rr-validate-path1 rr-path1-gate rr-live-path1 rr-live-validate-path1 rr-live-path1-gate calibrate recalibrate calibrate-crop add-crops screenshot ti preflight tree v frame
+.PHONY: hooks upgrade-linux fsm session-report sr airspace airspace-view grafana-check grafana grafana-ingest grafana-down leak-check leak-check-gate test test1 test2 docker-build docker-test docker-shell require-veda tp tp-full runtime-perf-csv-release runtime-perf-csv-preview runtime-perf-release runtime-perf-preview clean wrelease s d c t f n p squash q nb g updater r invite hud clip launch-game wait-game setup-capture capture-frame find-game move-game-window undecorate-game-window debug-crops y newpaths p1 p2 p3 rr-path1 rr-validate-path1 rr-path1-gate rr-live-path1 rr-live-validate-path1 rr-live-path1-gate calibrate recalibrate calibrate-crop add-crops screenshot ti preflight tree v frame
 
 PYTHON ?= python
 HAS_UV := $(shell if command -v uv >/dev/null 2>&1; then echo 1; else echo 0; fi)
@@ -342,6 +343,22 @@ session-report:
 
 sr: session-report
 
+# Design 017: the free-airspace record and its 3D scenes. `make airspace` rebuilds every
+# arena's record from logs/*.log, its golden-path candidates (accept one with
+# scripts/airspace-golden.py --accept ARENA:ID), then its .glb scene (test_screenshots/terrain/).
+# `make airspace-view` serves the jet flying through the scene at http://127.0.0.1:8765/,
+# following wingman.log; `LOG=logs/wingman_<stamp>.log` replays a session (SPEED=8, START=HH:MM).
+# Both only read logs and terrain data, so they are safe beside a running session.
+airspace:
+	@$(PYTHON_RUN) scripts/airspace-record.py --with-live
+	@$(PYTHON_RUN) scripts/airspace-golden.py --show 0
+	@for r in test_screenshots/terrain/content-*/*/*-airspace.npz; do \
+	  $(PYTHON_RUN) test_screenshots/terrain/tools/export_scene.py $$r --html | grep -E "^wrote .*glb"; \
+	done
+
+airspace-view:
+	@$(PYTHON_RUN) scripts/airspace-view.py $(if $(LOG),--replay $(LOG) --speed $(or $(SPEED),8) $(if $(START),--start $(START)))
+
 # Design 018: the score dashboard, Grafana and Postgres in Docker, fed from the
 # session stats files (scripts/round-scores.py). Both gates must pass before an
 # image is pulled, a container started or a row written: the host is veda, and
@@ -357,7 +374,7 @@ grafana-check:
 grafana: require-veda grafana-check
 	$(GRAFANA_COMPOSE) up -d --wait
 	@$(PYTHON_RUN) scripts/round-scores.py ingest
-	@echo "Score dashboard: http://127.0.0.1:3000"
+	@echo "Score dashboard: http://127.0.0.1:3001"
 
 grafana-ingest: require-veda grafana-check
 	@$(PYTHON_RUN) scripts/round-scores.py ingest
@@ -538,14 +555,41 @@ endif
 # veda, score_dashboard.enabled is on and the stack is up; a failed ingest is
 # printed and ignored, and the recipe keeps wingman's exit status. r1 to r3 run
 # this recipe too.
+#
+# Design 017: after every session the free-airspace records and their 3D scenes are
+# rebuilt (`make airspace`), detached at low priority so the relaunch does not wait;
+# the output goes to test_screenshots/terrain/airspace-after-session.txt.
+#
+# ADR 202: wingman exits 75 when session_cycle ended the session after its
+# rounds and has closed the game and waited. The loop then runs the game launch
+# steps again, for the same prefix, and starts wingman again. Any other exit
+# ends the loop: 'z' of the operator's own, Ctrl-C, SIGTERM, a crash.
+# CYCLE_MAKE, not $(MAKE): a recipe line naming $(MAKE) runs even under make -n,
+# and this recipe is one line, so `make -n r3` started wingman (2026-11-23).
+CYCLE_MAKE := $(MAKE)
 r: $(GAME_LAUNCH_DEPS)
-	$(WINGMAN_ACCOUNT_ENV) $(WINGMAN_ENV) $(WINGMAN_NESTED_ENV) $(WINGMAN_PREFIX_ENV) $(WINGMAN_NICE) $(PYTHON_RUN) -m wingman.main --log-file wingman.log $(RECORD_FLAG); \
-	status=$$?; \
-	$(PYTHON_RUN) scripts/round-scores.py after-session; \
+	status=75; first=1; \
+	while [ $$status -eq 75 ]; do \
+	  if [ $$first -eq 0 ]; then \
+	    echo "Session cycle (ADR 202): relaunching MetalStorm and wingman"; \
+	    $(if $(GAME_LAUNCH_DEPS),$(CYCLE_MAKE) --no-print-directory $(GAME_LAUNCH_DEPS) WINE_PREFIX="$(WINE_PREFIX)",true) \
+	      || { status=$$?; echo "Session cycle (ADR 202): relaunch failed ($$status)"; break; }; \
+	  fi; \
+	  first=0; \
+	  $(WINGMAN_ACCOUNT_ENV) $(WINGMAN_ENV) $(WINGMAN_NESTED_ENV) $(WINGMAN_PREFIX_ENV) $(WINGMAN_NICE) $(PYTHON_RUN) -m wingman.main --log-file wingman.log $(RECORD_FLAG); \
+	  status=$$?; \
+	  $(PYTHON_RUN) scripts/round-scores.py after-session; \
+	  if [ -d test_screenshots/terrain ]; then ( nice -n 15 $(CYCLE_MAKE) --no-print-directory airspace \
+	    > test_screenshots/terrain/airspace-after-session.txt 2>&1 & ); fi; \
+	done; \
 	exit $$status
 
 invite:
 	$(PYTHON_RUN) scripts/toggle-invite.py $(if $(CONFIG),--config "$(CONFIG)",)
+
+# hud.write_live_png in config.local.yaml; the next wingman launch reads it.
+hud:
+	$(PYTHON_RUN) scripts/toggle-hud.py $(if $(CONFIG),--config "$(CONFIG)",)
 
 # The game's display has its own clipboard (ADR 099), so desktop Ctrl-C never
 # reaches it. This puts TEXT there for Ctrl-V in the game (Job Aid 013).
