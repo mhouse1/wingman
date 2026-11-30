@@ -20,8 +20,8 @@ try:
 except ImportError:
     colorama = None
 
-WINGMAN_VERSION = "1.9.5"
-WINGMAN_VERSION_DETAILS = "ACS: improvements2"
+WINGMAN_VERSION = "1.10.0"
+WINGMAN_VERSION_DETAILS = "airspace mapping and golden paths"
 
 from . import capture_budget
 from .capture import Capture
