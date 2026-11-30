@@ -2648,6 +2648,11 @@ terrain_service:
   # Design 020 Phase 7 (ADR 176, shadow): the chase's own pitch and roll command projected
   # through the height map on every steering tick, logged as STEERGUARD:. Flies nothing yet.
   steer_guard: {enabled: true, pitch_deg_s: 10, turn_deg_s: 12, decide_s: 3.0, max_fix_age_s: 2.0}
+  # Design 017 phase 5: GOLDENPATH: shadow lines, and ADR 205's follower flying resupply runs
+  # onto the best golden path in half the rounds (`golden_follow` tag; share 0 turns it off).
+  golden_paths:
+    enabled: true
+    follow: {share: 0.5}
   # The game's map names (MATCH:) to their data. ICEBOUND = arctic-3 and STORMBREAK =
   # seastacks are inferred from the minimaps; a wrong pairing shows as weak-match fixes.
   # Variants share their day geometry (measured: under 0.02% of cells differ); ICEBOUND

@@ -47,6 +47,20 @@ How to act depends on what the step touches:
   because the ADR 202 loop relaunches from the working tree every 30 rounds.
   Say which session is the first with the change, and give it its own row in
   the tracking document. One change per boundary still holds (step 3).
+
+  **The working tree is what the next session flies, edited or not.** If a
+  boundary arrives while an edit is half done or before its gate is green, the
+  loop launches that state, and no gate has seen it. So build the change where
+  the loop cannot pick it up: in a git worktree (`EnterWorktree`), gated there,
+  and copied into the main tree only after `make lint && make test` pass in it.
+  The other option is to ship the change behind a config flag that is off by
+  default, so the main tree is always safe to fly. Either way, check how many
+  rounds the current session has left before you start: `grep -c "→ GAME_END_B"
+  wingman.log` against `session_cycle.rounds` in `config.yaml` (30). The cycle
+  counts a battle state followed by `GAME_END_B` or `GAME_LOBBY`, so the grep is
+  close but not exact. The boundary itself logs `SESSION CYCLE: round N of N
+  finished`. Never copy a change into the main tree within a round or two of
+  the boundary.
 - **Something reserved to the operator** (git, their own session, deleting
   their data, a decision the measurement cannot settle): this is the only kind
   of step you ask about.
@@ -65,7 +79,8 @@ in one line before starting Review:
 - the newest unresolved row in a tracking ADR (grep `docs/adr/` for open items)
 - a "Standing traps" entry below that the current log shows is still live
 - the most significant anomaly in the newest session log
-- if nothing stands out, re-run `make tp` and treat any regression as the target
+- if nothing stands out, run `make lint && make test` and treat any failure as the
+  target (`make tp` and `tp-full` are operator-run: they write `docs/performance/`)
 
 State it as a recommendation ("going after X because Y"), not a question —
 loop mode exists so the operator doesn't have to steer each cycle.
@@ -262,12 +277,20 @@ exists to run (an unattended run is the normal case, not a special one).
 
    ```bash
    pgrep -af "[w]ingman.main"        # is a session already running?
+   pgrep -af "[m]ake.* r[123]?( |$)" # the ADR 202 loop, which has no wingman.main between sessions
    make nested-status                # the nested display :3 and the game, if any (exit 1, ":3: DOWN" is the
                                      # normal state before a launch, not a blocker)
    df -h . | tail -1                 # capture budget floor is 10 GB free
    ```
 
-   - **Nothing running** → launch. Do not confirm.
+   The second line matters because of the ADR 202 loop. After a session's
+   rounds, `make r` runs `nested-setup`, `launch-game` and `wait-game` before it
+   starts wingman again. For that minute there is no `wingman.main` process, but
+   the loop is alive and is bringing a game up. A second launch then would close
+   that game. A live `make r`/`rN` loop counts as a running session, under the
+   same rules as one with a `wingman.main`.
+
+   - **Nothing running** (neither process) → launch. Do not confirm.
    - **A session you started** (this conversation, or the ELI5 changelog says
      so) → if it started after your last change it already is the run: go to
      Watch. If it started before, it cannot exercise the change: stop it with
@@ -284,7 +307,20 @@ exists to run (an unattended run is the normal case, not a special one).
      it with z when a round ends and I will launch`, and Watch it anyway. That
      is the only situation where you ask instead of run.
 
-2. **Launch**, backgrounded (`run_in_background: true`), never in the foreground:
+2. **Launch detached**, in a later tool call than the pre-flight, after reading
+   its output. Use an ordinary foreground Bash call that detaches the run, never
+   `run_in_background: true`: the harness kills background tasks after 30
+   minutes, which SIGTERMs wingman mid-battle (2026-10-02, 07:12:55, in
+   `GAME_BATTLE_EJECT`). A pre-flight and a launch in one command is not a check:
+   on 2026-10-03 the pre-flight printed the operator's running session and the
+   chained `make r1` killed it anyway. If the gate took minutes, run the
+   pre-flight again just before launching.
+
+   ```bash
+   setsid nohup make r1 > <scratchpad>/wingman-launch.out 2>&1 < /dev/null & disown
+   ```
+
+   Substitute the target:
 
    ```bash
    make r1                       # account 1 (r2, r3: accounts 2, 3). Kills and relaunches the game,
@@ -328,9 +364,17 @@ this run and the ones after it, not a single same-turn check.
 ### Stopping: finish the round first
 
 **Always stop with `z` (`FINISH_ROUND_THEN_EXIT`, ADR 094), not with a signal.**
-Wingman finishes the round in progress, exits at `GAME_LOBBY`, and closes
-MetalStorm. It is deferred and reversible — press `z` again to cancel a pending
-stop.
+From a battle state, wingman finishes the round in progress, exits at
+`GAME_LOBBY`, and closes MetalStorm. It is deferred and reversible: press `z`
+again to cancel a pending stop.
+
+**`z` waits only from a battle state.** In `GAME_WAITING` or `GAME_STARTING` there
+is no round in progress, so wingman stops within a second and closes the game
+([main.py](../../../wingman/main.py), "no round in progress"). The server still
+forms the match, and the next launch can drop into a live round with nobody
+flying. This happened on 2026-10-03 and again on 2026-10-04, the second time
+after printing the state and pressing anyway. Printing the state in the same
+command as the press is not a check, so put the condition in the command:
 
 The point is the state it leaves behind. **Exiting at the lobby is what lets the
 next session enter cleanly.** A signal stops wherever the aircraft happens to
@@ -340,6 +384,11 @@ game from that state instead of clicking PLAY from a lobby it already trusts.
 ```bash
 # 'z' is not in INJECTABLE_KEYS, so a synthetic press on the nested display is
 # indistinguishable from the operator's and cannot be filtered as an echo.
+state=$(grep -o 'Game state: .*' wingman.log | tail -1 | sed 's/.*→ //; s/\x1b\[[0-9;]*m//g')
+case "$state" in
+  GAME_BATTLE|GAME_BATTLE_EJECT|GAME_BATTLE_MANUAL) ;;
+  *) echo "not pressing z: state is $state"; exit 0 ;;
+esac
 uv run --active python - <<'PY'
 import time
 from Xlib import display as xd, X, XK
@@ -363,10 +412,12 @@ Two things seen on 2026-09-24. Check the acknowledgement within about 15 s: 2 of
 7 synthetic `z` presses were never acknowledged (cause not found; `v` was ignored
 in one of them too). Press it once more, and read the once-a-minute DEBUG line
 `XKey[:3]: N KeyPress events in the last 60s` — N of 0 means the events are not
-arriving — before falling back to a signal. And never signal wingman or close the
-game during matchmaking or loading: the server still forms the match, and the next
-launch drops straight into a live round with nobody flying. `z` is deferred to the
-lobby by design; a signal is not.
+arriving — before falling back to a signal. And never signal wingman, press `z`, or close
+the game during matchmaking or loading: the server still forms the match, and the
+next launch drops straight into a live round with nobody flying. Wait for a battle
+state. If the `:3` key listener is deaf (no `FINISH ROUND: requested` within about
+15 s, and the `XKey[:3]` lines have stopped), wait for `→ GAME_END_B` in a loop and
+send SIGTERM to the interpreter then.
 
 ### Signals are the fallback, and they cost something
 

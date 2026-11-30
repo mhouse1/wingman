@@ -246,9 +246,11 @@ def test_reader_takes_the_higher_bracketing_altitude_and_maps_variants_to_one_ar
 def test_reader_drops_a_rejected_reading_and_the_last_8_s_before_a_death(tmp_path):
     lines = [_line(0.0, "Entering state GAME_BATTLE. Processing callbacks...")]
     lines += _flight(1.0, 36.0)                      # the last fix at 35.53
-    # a filter rejection pairs with the reading logged in the same millisecond
+    # a filter rejection pairs with the reading logged in the same millisecond; its altitude is a
+    # misread (5,000 m between clean reads of 1,000), so it is not rescued (_rescue_altitudes)
+    lines[5] = _alt(4.0, 5000)
     lines.insert(5, _line(4.0, "Analyzer: telemetry plausibility filter rejected reading "
-                               "(speed_raw=37420 altitude_raw=1000, total_rejected=1)", "WARNING"))
+                               "(speed_raw=37420 altitude_raw=5000, total_rejected=1)", "WARNING"))
     # death at 42.0 - 5.0 = 37.0: fixes after 29.0 are excluded
     lines.append(_line(42.0, "RespawnLatency: OCR edge \N{EM DASH} since_confirmed=8.28s no_digits_for=5.00s",
                        "INFO"))
@@ -313,23 +315,57 @@ def test_reader_skips_fixes_on_maps_without_data(tmp_path):
     assert counts["unknown-map"] == 1 and not out
 
 
-def test_arenas_from_config_keys_by_height_map(tmp_path):
+def test_variants_that_share_a_minimap_share_a_record_even_with_their_own_height_map(tmp_path):
+    """2026-11-27: Icebound Snow had its own record, with 2 re-arms and no golden path, while
+    Icebound had 30 and 6; their height maps differ in 499 of 2.56 million cells. Snow is listed
+    first here: the record still takes Icebound's own height map."""
     cfg = tmp_path / "config.yaml"
     cfg.write_text(
         "terrain_service:\n  maps:\n"
+        "    ICEBOUND SNOW:\n      minimap: d/arctic-3-minimap.png\n      height: d/arctic-3-snow-height-16m.npz\n"
         "    ICEBOUND:\n      minimap: d/arctic-3-minimap.png\n      height: d/arctic-3-height-16m.npz\n"
-        "    ICEBOUND NIGHT:\n      minimap: d/arctic-3-minimap.png\n      height: d/arctic-3-height-16m.npz\n"
-        "    ICEBOUND SNOW:\n      minimap: d/arctic-3-minimap.png\n      height: d/arctic-3-snow-height-16m.npz\n")
+        "    ICEBOUND NIGHT:\n      minimap: d/arctic-3-minimap.png\n      height: d/arctic-3-height-16m.npz\n")
     arena_of, height_of, minimap_of = ar.arenas_from_config(str(cfg))
-    assert arena_of == {"ICEBOUND": "arctic-3", "ICEBOUND NIGHT": "arctic-3", "ICEBOUND SNOW": "arctic-3-snow"}
-    assert height_of["arctic-3-snow"] == "d/arctic-3-snow-height-16m.npz"
+    assert arena_of == {"ICEBOUND": "arctic-3", "ICEBOUND NIGHT": "arctic-3", "ICEBOUND SNOW": "arctic-3"}
+    assert height_of == {"arctic-3": "d/arctic-3-height-16m.npz"}
     assert minimap_of["arctic-3"] == "d/arctic-3-minimap.png"
+    assert ar.arena_aliases(str(cfg)) == {"arctic-3-snow": "arctic-3"}
+
+
+def test_an_extraction_under_an_old_key_is_pooled_into_its_arena():
+    own = {"samples": np.ones((2, 6)), "crashes": np.zeros((0, 5)), "rearms": np.ones((1, 5)),
+           "runs": np.array([[10.0, 20.0, 0.0], [30.0, 40.0, 1.0]]),
+           "run_track": np.array([[0, 10.0, 1.0, 1.0], [1, 30.0, 2.0, 2.0]])}
+    old = {"samples": np.full((3, 6), 2.0), "crashes": np.ones((1, 5)), "rearms": np.zeros((0, 5)),
+           "runs": np.array([[50.0, 60.0, 2.0]]), "run_track": np.array([[0, 50.0, 3.0, 3.0]])}
+    entry = ar.pool_arenas({"arenas": {"arctic-3": own, "arctic-3-snow": old}}, {"arctic-3-snow": "arctic-3"})
+    pooled = entry["arenas"]
+    assert set(pooled) == {"arctic-3"}
+    assert len(pooled["arctic-3"]["samples"]) == 5 and len(pooled["arctic-3"]["crashes"]) == 1
+    assert pooled["arctic-3"]["runs"][:, 0].tolist() == [10.0, 30.0, 50.0]
+    assert pooled["arctic-3"]["run_track"][:, 0].tolist() == [0, 1, 2]      # snow's run 0 is run 2 now
+    alone = ar.pool_arenas({"arenas": {"arctic-3-snow": old}}, {"arctic-3-snow": "arctic-3"})
+    assert set(alone["arenas"]) == {"arctic-3"}
+    assert ar.pool_arenas(None, {"a": "b"}) is None
+
+
+def test_a_pruned_log_cached_under_an_old_key_counts_for_its_arena(tmp_path):
+    log = _session(tmp_path)
+    cache = str(tmp_path / "cache")
+    old_key = {name: key + "-own" for name, key in ARENAS.items()}
+    ar.collect([str(log)], old_key, cache)
+    log.unlink()
+    entries, notes = ar.collect([], ARENAS, cache, alias={k + "-own": k for k in ARENAS.values()})
+    assert notes["kept"] == 1 and "crimson-canyon" in entries[0][1]["arenas"]
+    assert len(entries[0][1]["arenas"]["crimson-canyon"]["samples"]) > 0
 
 
 def test_the_shipped_config_names_a_height_map_for_every_terrain_map():
     arena_of, height_of, _ = ar.arenas_from_config("wingman/config.yaml")
     assert "CRIMSON CANYON" in arena_of
     assert arena_of["CRIMSON CANYON SUNRISE"] == arena_of["CRIMSON CANYON"]
+    assert arena_of["ICEBOUND SNOW"] == arena_of["ICEBOUND"] == "arctic-3"
+    assert height_of["arctic-3"].endswith("arctic-3-day/arctic-3-height-16m.npz")
     assert set(arena_of.values()) == set(height_of)
 
 
@@ -522,3 +558,11 @@ def test_a_rearm_takes_the_nearest_clean_altitude_either_side_of_its_fix():
     rt = [r[0] for r in readings]
     assert ar._nearest_clean(rt, readings, 13.6, 3.0) == 3          # 1.4 s after, not 3.6 s before
     assert ar._nearest_clean(rt, readings, 13.6, 1.0) is None
+
+
+def test_a_rejected_reading_keeps_its_altitude_when_a_clean_one_nearby_agrees():
+    """The filter rejects a reading whole; a speed misread should not cost a good altitude."""
+    readings = [(10.0, 1514.0, True), (11.5, 1513.0, False), (13.0, 7510.0, False), (14.5, 1490.0, True),
+                (30.0, 900.0, False)]
+    ar._rescue_altitudes(readings)
+    assert [c for _, _, c in readings] == [True, True, False, True, False]   # 7,510 and the lone one stay out

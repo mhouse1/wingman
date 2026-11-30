@@ -44,6 +44,8 @@ from .kill_card import KillCardReader, read_card
 from .warning_agreement import WarningAgreement
 from .agreement_trial import AgreementTrial
 from .terrain_loom import TerrainLoom
+from .golden_follow import GoldenFollower
+from .golden_path import GoldenPaths
 from .terrain_service import TerrainService
 from .mission_stats import MissionStatsTracker
 from .round_performance import (CAPTURE_DIR as ROUND_PERFORMANCE_DIR, KDA_CROP, SCORE_CROP,
@@ -1789,6 +1791,17 @@ def main():
         if depth_view.enabled:
             depth_view.start()
             ctrl.set_depth_perception(depth_view)
+        # Design 017 phase 5b (shadow): the ring a resupply run heads for and the best golden
+        # path into it, logged as GOLDENPATH: on the run's terrain ticks. Steers nothing.
+        _ts_cfg = cfg.get("terrain_service") or {}
+        behavior_tree.set_golden_paths(GoldenPaths(
+            _ts_cfg.get("maps"),
+            enabled=(_ts_cfg.get("golden_paths") or {}).get(
+                "enabled", schema_default("terrain_service.golden_paths.enabled"))))
+        # ADR 205: the follower flies a run onto that path in the rounds its trial draws.
+        _follow_cfg = (_ts_cfg.get("golden_paths") or {}).get("follow") or {}
+        ctrl.configure_golden_follow(_follow_cfg)
+        behavior_tree.set_golden_follower(GoldenFollower(_follow_cfg))
     tracking_hud = TrackingHudHandler(
         target_tracker, hud_renderer, analyzer, ctrl, cfg.get("tracking", {}),
         nav_source=behavior_tree,

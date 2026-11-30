@@ -57,24 +57,6 @@ def day_of(t: float) -> str:
     return dt.datetime.fromtimestamp(t).strftime("%Y-%m-%d")
 
 
-def resupply_runs(path: str) -> list:
-    """[(start, end)] of each resupply run, cut as resupply_runs.py cuts them: from 'missiles
-    exhausted' or 'urgency overtook' to the confirmed re-arm, a death card or the next MATCH."""
-    runs, start = [], None
-    with open(path, errors="replace") as fh:
-        for line in fh:
-            if not ar._is_line(line):
-                continue
-            if "RESUPPLY: missiles exhausted" in line or "RESUPPLY: urgency overtook" in line:
-                if start is None:
-                    start = ar._epoch(line)
-            elif start is not None and ("RESUPPLY: confirmed ammo" in line or "DEATH CARD:" in line
-                                        or "MATCH: " in line):
-                runs.append((start, ar._epoch(line)))
-                start = None
-    return runs
-
-
 def ticks_of(path: str, arena_of: dict):
     """(ticks, deaths) of one log. A tick: arena, t, x, z, alt, life, and vx, vz, vy from the
     tick before it (NaN when there is none). The last 8 s before a death are kept: they are what
@@ -93,7 +75,7 @@ def ticks_of(path: str, arena_of: dict):
         if alt is None:
             continue
         rows.append([arena, t, x, z, alt, tl.life(t), tl.state(t)])
-    runs = resupply_runs(path)
+    runs = ar.resupply_runs(path)
     run_start = [a for a, _ in runs]
     out = []
     for k, (arena, t, x, z, alt, life, state) in enumerate(rows):
@@ -203,7 +185,7 @@ def main(argv=None) -> int:
     started = time.monotonic()
     arena_of, height_of, _ = ar.arenas_from_config(args.config)
     heights = {a: HeightMap.load(p) for a, p in height_of.items()}
-    entries, _ = ar.collect(sorted(glob.glob("logs/*.log")), arena_of)
+    entries, _ = ar.collect(sorted(glob.glob("logs/*.log")), arena_of, alias=ar.arena_aliases(args.config))
     by_day = collections.defaultdict(list)
     for log in sorted(glob.glob("logs/*.log")):
         ticks, deaths = ticks_of(log, arena_of)

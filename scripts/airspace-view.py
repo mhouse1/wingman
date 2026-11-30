@@ -380,11 +380,13 @@ def candidates_with_accepted(folder: str, arena: str) -> "dict | None":
         return None
     with open(path) as fh:
         data = json.load(fh)
+    # Every candidate is golden now (airspace-golden.py accepts them all, scored); "accepted" on the
+    # page means the operator pinned it.
     accepted = set()
     gold = os.path.join(folder, f"{arena}-golden.json")
     if os.path.exists(gold):
         with open(gold) as fh:
-            accepted = {(p["log"], p["t"]) for p in json.load(fh)["paths"]}
+            accepted = {(p["log"], p["t"]) for p in json.load(fh)["paths"] if p.get("pinned") or p.get("accepted")}
     rows = [dict(r, accepted=(r["log"], r["t"]) in accepted) for r in data["paths"] if r["verdict"] == "candidate"]
     return {"arena": arena, "transit_alt_m": data.get("transit_alt_m"), "paths": rows}
 

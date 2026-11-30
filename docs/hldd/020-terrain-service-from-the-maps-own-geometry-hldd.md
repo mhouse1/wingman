@@ -859,6 +859,75 @@ a track in the 8 s before, 14,544 ordinary ticks):
       100 s, 46 of 58 `TERRAIN:` lines held a fix (scores 0.94 to 0.95). There was no `weak-match`;
       the other 12 were `no-compass`. One map warning was logged in the `control` arm, and no map
       action was flown.
+    - **But near Stormbreak's stacks the positions and the mesh disagree (measured, the same
+      evening; open).**
+      - At 21:18 a resupply dive heading 191 deg at 1,460 m read `ttc clear` all the way. Along the
+        logged track the mesh rises to at most 837 m within 2 km, yet the operator's screenshot shows
+        the jet meeting a stack wall at 1,492 m, and the death had no kill card.
+      - At 21:20 the operator flew the same ring by hand, level at about 1,500 m across the stack top.
+        In the screenshots the jet is about 50 m over the grass from 21:20:48 to 21:20:51, but the
+        logged ground under it was 902 m and then 879 m.
+      - The stack's top (1,346 m and 1,598 m, `inside_ground`) came up in the fixes at 21:20:55 and
+        21:20:56, when the screenshots show open sea. On this pass the map places the stack about
+        3 to 4 s, roughly 1 km, further along the track than it is.
+      - Over all of Stormbreak's fixes that evening only 0.5% were `inside_ground`. The sea gives the
+        check little to test, so this proves little about the positions.
+      - Icebound (day) disagreed on 10.3% of 350 fixes with an altitude (0.9 to 1.7% elsewhere, 0%
+        on Icebound Snow). At 20:27, for example, the jet flew level at 150 to 200 m while the fixes
+        put it over 600 to 1,200 m of mesh.
+      - The scale is not the cause. At 23:32, 8 read-only grabs of a live Icebound (day) round all
+        fixed at 24 (median score 0.92 against a runner-up of 0.37), against 0.68 at 22, 0.62 at 26,
+        and none at 20 or at 28 to 34. The texture match is sound, so what is left is how the
+        texture's positions line up with the mesh, or the mesh itself.
+      - 2026-11-27 01:09, Stormbreak again: a resupply dive went from 880 m to 399 m at -49 to
+        -56 deg. All three fixes before the crash were `inside_ground`, with the mesh at 709 to
+        976 m, 30 to 570 m above the living jet. An `inside_ground` reading raises no warning by
+        design, so among the stacks the map says nothing exactly when the jet is low beside them.
+        The stacks are a few hundred metres across, about the size of the fix's error (inferred).
+      - **Revised 2026-11-27 05:55: the registration is not shown to be wrong (measured).**
+        - **The fix is not late.** Each of the operator's five screenshots, fixed from its own
+          minimap, gives exactly the logged fix of that tick: (-249, 1164), (-606, 1304) and
+          (-1731, 1729) among them.
+        - **The 21:18 death was a shoot-down, not the wall.** In its black-box frames the jet shows
+          `LOCK WARNING` at 21:18:27.25, on fire and near zero health, and breaks apart in the air
+          at 21:18:27.93 with the rock still behind it. "No kill card" was a missed card: the label
+          over-counts terrain, as ADR 143 warns. The map's `clear` stands.
+        - **"About 50 m over the grass" was a reading of a chase-camera picture, not a
+          measurement.** At the logged fixes the mesh gives the jet about 600 m over a plateau from
+          21:20:48 to 21:20:51, and 108 m over a stack top at 21:20:54. Both fit the pictures.
+        - **No scale or shift fits better.**
+          - Scaling the positions about the centre (0.9 to 1.35) left `inside_ground` flat: 0.6 to
+            0.9% on 1,718 Stormbreak fixes, 1.3 to 2.9% on 1,245 Icebound fixes.
+          - Fitting the texture's sea to the mesh's water preferred a 12.8 km half-width on both
+            sea maps. Stone Forest, the control, fitted exactly 10 km.
+          - On a 91% sea map a larger extent puts more texture onto the mesh's open sea, so that
+            preference is suspect. And 12.8 km puts open water under the jet at 21:20:48 to 51.
+        - Icebound's 10.3% `inside_ground` came from 350 fixes; over 1,245 it is 2.8%.
+        - What is left is fix noise near narrow stacks: single ticks such as 21:20:56. There is no
+          measured reason to stop the map acting on these two maps.
+  - **A round wingman starts into never learns its map (measured, 2026-11-27 06:27).**
+    - The terrain service reads the map from the `MATCH:` line, which comes from the lobby or the
+      loading screen.
+    - A session that starts while a match is already loading goes straight from `GAME_UNKNOWN` to
+      `GAME_BATTLE`. At 06:27:40 one did, on Icebound Snow, and its first `MATCH:` line came only at
+      the next round's lobby (06:30:34). The round logged no `TERRAIN:` line at all, the operator's
+      manual flying from 06:28:34 to 06:30:30 included, and none of it reached the record.
+    - Every relaunch that evening dropped into a round under way.
+    - Two ways to close it:
+      - read the map title from the loading screen, which shows it (for example "ICEBOUND SNOW");
+      - or, with no map known in battle, match the minimap against each map's texture once and keep
+        the best.
+    - **Closed the same morning with the second (`TerrainService.identify`).**
+      - With no map named in battle, the tick matches the minimap against each map's texture whole,
+        at a third of the crop's resolution. Lighting variants share a texture and are tried once.
+      - The best must fix at `min_score` and `min_gap`, beat the next map by 0.10, and win two tries
+        in a row. There are at most 6 tries a battle, and a new battle forgets the answer.
+      - Over the operator's 200-odd archived full-size screenshots it named a map for each frame
+        with a compass reading, across all six maps, and every other frame got none. No frame got
+        an implausible name; most had no recorded map to check against.
+      - A try costs about 20 ms once the textures are loaded. The first in a session loads all six,
+        about 1.9 s.
+      - Half-size JPEG black-box frames could not be tested: the live compass does not read them.
 - **Getting the ring, then the canyon floor (2026-11-08 21:30, measured).**
   - The tool counted a run that re-armed and crashed seconds later as a re-arm.
   - Over 11-01 to 11-08, 6 of 116 Crimson re-arms had a crash card within 15 s. Elsewhere it was 1

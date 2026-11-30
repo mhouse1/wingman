@@ -36,6 +36,7 @@ from .rocket_lead import RocketLead
 from .aimed_ability import AimedAbility, AimView
 from .special_weapon import resolve_profile
 from .pursuit_hold import HOLD as _HOLD_ARM, PursuitHoldTrial
+from .golden_follow import GoldenFollowTrial
 from .start_climb import StartClimbTrial
 from .target_projection import TargetProjection
 from .closing_brake import ClosingBrake
@@ -1277,6 +1278,21 @@ class Controller:
         self._objective_tally = ObjectiveTally(
             near_px=_tally_cfg.get("near_px"), centre_px=_tally_cfg.get("centre_px"))
         self._objective_tally_lock = threading.Lock()
+        # Design 017 phase 5b: a resupply run is under way (seeking a marker, or the missiles
+        # spent), set by the pursuit loop each cycle and read by the tick's GOLDENPATH: shadow.
+        self._resupply_run_active = False
+        # ADR 205: the golden-path follower's trial and its newest roll command
+        # (seq, monotonic time, error_norm or None), set by the tick on each fix and applied
+        # once by the pursuit loop. Off until main configures it (live only).
+        self._golden_follow_trial: "GoldenFollowTrial | None" = None
+        self._golden_follow_cmd = None
+        self._golden_follow_seq = 0
+        self._golden_follow_max_age_s = float(
+            schema_default("terrain_service.golden_paths.follow.max_fix_age_s"))
+        self._golden_follow_tap = {
+            "kp": float(schema_default("terrain_service.golden_paths.follow.kp")),
+            "min_hold_sec": float(schema_default("terrain_service.golden_paths.follow.min_hold_s")),
+            "max_hold_sec": float(schema_default("terrain_service.golden_paths.follow.max_hold_s"))}
         # The resupply_candidate_*.png written when a marker first appears.
         self._resupply_save_candidate_frames = bool(_resupply_cfg.get(
             "save_candidate_frames",
@@ -4581,6 +4597,62 @@ class Controller:
             max_attempts)
         return False
 
+    def resupply_run_active(self) -> bool:
+        """A resupply run is under way: the pursuit is seeking a marker or the missiles are spent
+        (Design 017 phase 5b). Read from the main loop; set by the pursuit loop each cycle."""
+        return self._resupply_run_active
+
+    # -- ADR 205: the golden-path follower ------------------------------------------
+
+    def configure_golden_follow(self, cfg: "dict | None") -> None:
+        """The follower's trial and roll tap (`terrain_service.golden_paths.follow`). Main calls
+        it with the golden paths, live only; without it the trial is off."""
+        cfg = cfg or {}
+
+        def num(key):
+            return float(cfg.get(key, schema_default("terrain_service.golden_paths.follow." + key)))
+        self._golden_follow_trial = GoldenFollowTrial(num("share"))
+        self._golden_follow_max_age_s = num("max_fix_age_s")
+        self._golden_follow_tap = {"kp": num("kp"), "min_hold_sec": num("min_hold_s"),
+                                   "max_hold_sec": num("max_hold_s")}
+
+    def golden_follow_new_round(self) -> None:
+        """A round has started: draw its arm, log it, and tag the round."""
+        self._golden_follow_cmd = None
+        trial = self._golden_follow_trial
+        arm = trial.new_round() if trial is not None else None
+        if arm is None:
+            return
+        logger.info("GOLDEN FOLLOW TRIAL: round %d — %s arm (ADR 205, share %.2f)",
+                    trial.rounds, arm, trial.share)
+        if self._round_note is not None:
+            try:
+                self._round_note("follow_arm_" + arm, time.time())
+            except Exception as exc:
+                log_suppressed(logger, "golden_follow_note", exc)
+
+    def golden_follow_arm(self) -> "str | None":
+        """This round's arm, or None while the trial is off."""
+        trial = self._golden_follow_trial
+        return None if trial is None else trial.arm
+
+    def set_golden_follow(self, error_norm: "float | None") -> None:
+        """The follower's roll error from the newest fix (None: on course, no tap). The pursuit
+        loop applies each one once, in place of the resupply run's own roll. Main loop."""
+        self._golden_follow_seq += 1
+        self._golden_follow_cmd = (self._golden_follow_seq, time.monotonic(), error_norm)
+
+    def clear_golden_follow(self) -> None:
+        """The follower let go: the run's own steering has the roll again."""
+        self._golden_follow_cmd = None
+
+    def _golden_follow_fresh(self):
+        """The newest command if it is no older than max_fix_age_s, else None."""
+        cmd = self._golden_follow_cmd
+        if cmd is None or time.monotonic() - cmd[1] > self._golden_follow_max_age_s:
+            return None
+        return cmd
+
     def padlock_state(self) -> "bool | None":
         """ADR 140: last-known padlock-engaged state.
 
@@ -5897,6 +5969,9 @@ class Controller:
                 missile_urgency = MissileUrgency(self._pursuit_empty_confirm_reads)
                 missile_priority = missile_urgency.snapshot()
                 resupply_seeking = False
+                self._resupply_run_active = False
+                follow_applied_seq = 0       # ADR 205: the newest follower command applied
+                follow_has_roll = False
                 resupply_marker_memory = ResupplyMarkerMemory()
                 rack_id = (0 if defer_switch_until_empty
                            and not self._eject_weapon_switched else 1)
@@ -6423,8 +6498,31 @@ class Controller:
                             resupply_aim, resupply_plan = self._planned_aim(
                                 "resupply", resupply_marker, picture_ts, path_perception)
                         search_climbing = False
+                        # ADR 205: on the follow arm the golden-path follower has the roll in
+                        # place of the run's own (the marker in view, or the search for it).
+                        # What outranks that steering outranks it too; the pitch stays the run's.
+                        follow_cmd = (self._golden_follow_fresh()
+                                      if (resupply_control or resupply_search)
+                                      and not yielding and not steering_held
+                                      and not climbing_out else None)
+                        if follow_cmd is None and follow_has_roll:
+                            follow_has_roll = False
+                            logger.info("Controller: pursue_and_engage — the golden-path "
+                                        "follower let go of the roll (ADR 205)")
                         if climbing_out:
                             self.release_roll_hold(why="rearm climb-out")
+                        elif follow_cmd is not None:
+                            if not follow_has_roll:
+                                follow_has_roll = True
+                                logger.info("Controller: pursue_and_engage — the golden-path "
+                                            "follower has the roll (ADR 205)")
+                                self.release_roll_hold(why="golden path follower (ADR 205)")
+                            if follow_cmd[0] != follow_applied_seq:
+                                follow_applied_seq = follow_cmd[0]
+                                if follow_cmd[2] is not None:
+                                    self.orient_nose_to_target(
+                                        follow_cmd[2], cooldown_sec=0.0, ignore_cancel=True,
+                                        **self._golden_follow_tap)
                         elif resupply_control and not yielding:
                             hud_steering_target = resupply_aim
                             hud_steering_label = ("RESUPPLYING" if resupply_plan is None
@@ -6795,6 +6893,7 @@ class Controller:
                             if (j20_cycle and descent is None
                                     and self._resupply_priority_actuate):
                                 descent = self._start_descent()
+                        self._resupply_run_active = bool(resupply_seeking or missile_priority.empty)
                         if (self._resupply_priority_enabled
                                 and (missile_priority.missiles_spent > 0
                                      or missile_priority.empty)):
@@ -6872,6 +6971,8 @@ class Controller:
                 # if this pursuit is handing off to it, and must not inherit
                 # a roll/pitch key this loop was holding.
                 self.release_tracking_holds(why="pursuit loop exit")
+                self._resupply_run_active = False
+                self._golden_follow_cmd = None
                 self._descent_flying = False
                 self._approach_brake_off("pursuit loop exit")
                 self._turn_burner(False, why="pursuit loop exit")

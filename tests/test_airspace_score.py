@@ -31,7 +31,7 @@ def test_resupply_runs_end_at_the_rearm_a_death_card_or_the_next_match(tmp_path)
         _line(80, "RESUPPLY: missiles exhausted"),
         _line(90, "MATCH: mode=TEAM DEATHMATCH map=CRUCIBLE"),
     ]))
-    runs = sc.resupply_runs(str(log))
+    runs = sc.ar.resupply_runs(str(log))
     t0 = sc.ar._epoch(_line(0, ""))
     assert [(a - t0, b - t0) for a, b in runs] == [(10, 40), (50, 70), (80, 90)]
 

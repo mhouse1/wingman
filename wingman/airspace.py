@@ -36,9 +36,45 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import re
 from dataclasses import dataclass, field
 
 import numpy as np
+
+def _stem(path: str, suffix: str) -> str:
+    return re.sub(suffix, "", os.path.basename(path))
+
+
+def arena_keys(maps: "dict | None") -> "tuple[dict, dict, dict, dict]":
+    """The record's arenas from `terrain_service.maps`: (map name -> arena key, key -> height map,
+    key -> minimap texture, old key -> key).
+
+    Maps that share a minimap texture share a record, its ring sites and its golden paths. The key
+    is the texture's file name without "-minimap.png". A variant with its own height map still
+    shares its arena's record: Icebound Snow (2026-11-27: 499 of 2.56 million cells differ by over
+    5 m from Icebound's, and its two re-arms on record were 320 and 968 m from Icebound's ring
+    site). Its own height map still serves its live fix and time to impact (Design 020). The
+    record's height map is the arena's own: the one whose file name gives the key. Until
+    2026-11-27 the key came from the height map, so a variant with its own had its own record;
+    `old key -> key` lists those, for extractions cached under the old key."""
+    arena_of, height_of, minimap_of, alias = {}, {}, {}, {}
+    for name, entry in (maps or {}).items():
+        height = (entry or {}).get("height")
+        if not height:
+            continue
+        own = _stem(height, r"-height-\d+m\.npz$")
+        minimap = (entry or {}).get("minimap")
+        key = _stem(minimap, r"-minimap\.png$") if minimap else own
+        arena_of[name] = key
+        if key not in height_of or own == key:
+            height_of[key] = height
+        if minimap:
+            minimap_of.setdefault(key, minimap)
+        if own != key:
+            alias[own] = key
+    return arena_of, height_of, minimap_of, alias
+
 
 CELL_M = 64.0               # two minimap pixels (Design 017; Open question 1)
 HALF_SPAN_M = 10240.0       # the minimap texture's 10 km, rounded out to whole cells

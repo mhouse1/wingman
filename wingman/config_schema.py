@@ -1506,6 +1506,30 @@ SCHEMA = Section(
             # measured turn rate. decide_s: a command whose path meets the ground within this
             # is one the guard would withhold or flip. max_fix_age_s: no verdict on an older
             # fix (the fix is carried forward along its track meanwhile).
+            # Design 017 phase 5b (shadow): GOLDENPATH: lines on resupply runs, from the
+            # <arena>-golden.json that scripts/airspace-golden.py writes beside each height map.
+            "golden_paths": Section(children={
+                "enabled": Leaf(types=(bool,), default=True),
+                # ADR 205 D2 and D3: the follower, drawn per round. share 0 is off. The
+                # distances and the tap are starting values, not tuned.
+                "follow": Section(children={
+                    "share": Leaf(types=NUMBER, minimum=0, maximum=1, default=0.0),
+                    "follow_start_m": Leaf(types=NUMBER, minimum=0, default=4000.0),
+                    "entry_m": Leaf(types=NUMBER, minimum=0, default=1500.0),
+                    "capture_m": Leaf(types=NUMBER, minimum=0, default=400.0),
+                    "lookahead_m": Leaf(types=NUMBER, minimum=0, default=600.0),
+                    "handback_m": Leaf(types=NUMBER, minimum=0, default=800.0),
+                    "ring_ahead_deg": Leaf(types=NUMBER, minimum=0, maximum=180, default=45.0),
+                    # once engaged, the ring is kept until it lies this far off the nose (deg)
+                    "keep_ring_deg": Leaf(types=NUMBER, minimum=0, maximum=180, default=120.0),
+                    # the pursuit loop applies a command at most this old (s)
+                    "max_fix_age_s": Leaf(types=NUMBER, minimum=0, default=3.0),
+                    # one roll tap per fix: kp x |error|, clamped (s)
+                    "kp": Leaf(types=NUMBER, minimum=0, default=0.6),
+                    "min_hold_s": Leaf(types=NUMBER, minimum=0, default=0.15),
+                    "max_hold_s": Leaf(types=NUMBER, minimum=0, default=0.8),
+                }),
+            }),
             "steer_guard": Section(children={
                 "enabled": Leaf(types=(bool,), default=True),
                 "pitch_deg_s": Leaf(types=NUMBER, minimum=1, maximum=45, default=10.0),

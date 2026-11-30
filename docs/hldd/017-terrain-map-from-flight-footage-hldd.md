@@ -47,8 +47,8 @@ terrain from flight footage, with a survey mission to fly each arena in passes. 
 | Position on each tick | Live in shadow since 2026-11-07 (Design 020): a fix on 92% of minimap crops where the compass reads, logged on the `TERRAIN:` line. Logged in manual flight too (2026-11-26, "Phase 1 results"). Icebound and Stormbreak fix on 1% and 5% of their lines |
 | Free-airspace record | Built offline, 2026-11-26: `wingman/airspace.py` and `scripts/airspace-record.py`, from 88 logs (2026-11-18 to 11-26). 25 to 31% of the canyon arenas trusted, 1% or less of the island arenas |
 | Planner query | Built and scored offline, 2026-11-26 (`AirspaceQuery`, `scripts/airspace-score.py`): it cannot gate paths yet. "Not known" is coverage, not terrain; the mesh's "ground" is the signal ("Phase 2 results") |
-| Golden paths | Candidates built, 2026-11-26 (`scripts/airspace-golden.py`, "Phase 4 results"): 113 from wingman's own clean re-arms on four arenas, none accepted yet. Ring sites on the same four; Icebound and Stormbreak have positions since the scale fix and will follow |
-| Path follower | Not built |
+| Golden paths | Accepted automatically and scored, 2026-11-27 (operator; "Automatic golden paths, scored"): 171 on four arenas, each scored by the chance of a clean re-arm from its side of its ring. Ring sites on the same four. Icebound got its first ring site and 6 candidates on 2026-11-27 (11:24 rebuild), Stormbreak a ring site with no candidates yet |
+| Path follower | Not built. Offline, 2026-11-27 ("Phase 5a"): taking the best-scoring side into the ring wingman chose re-armed cleanly more often on held-out days (z 2.83 within each ring); choosing the ring by score did not. In shadow since 2026-11-27 ("Phase 5b"): `GOLDENPATH:` names the ring a resupply run heads for, the best path into it and how far off the aircraft is. Offline, 2026-11-28 ("Phase 5b results"): 2 of 20 arrivals came in on the best path's heading; the ring is known 10 to 20 s out. Steering toward a point on the map built and checked offline, 2026-11-28 (`wingman/map_steer.py`, [ADR 205](../adr/205-fly-resupply-runs-onto-the-best-golden-path-as-a-trial.md) D1); the follower and its per-round trial (ADR 205 D2 and D3) built the same day (`wingman/golden_follow.py`, `GOLDENFOLLOW:` lines, share 0.5), first flown from the 2026-11-28 relaunch below |
 | 3D scene export | Built, 2026-11-26: `export_scene.py` writes the `.glb`, a top-down picture and a plotly page for each arena. No desktop 3D viewer is installed on VEDA |
 | Live view of the jet | Built, 2026-11-26: `make airspace-view` shows the jet flying through the scene in a browser, live from `wingman.log` or replayed from an archived log ("Seeing it in 3D") |
 
@@ -174,6 +174,11 @@ label alone over-counts terrain ([ADR 143](../adr/143-classify-died-armed-deaths
 
 **Who feeds it.** Every flight, whoever flies: wingman's battles and the operator's manual flying
 (`GAME_BATTLE_MANUAL`). Free air is free for any aircraft, so one record serves every jet.
+
+- Only a takeover inside a running wingman counts, with the steering keys.
+- Backspace's standby (wingman stopped, MetalStorm left up) logs nothing (measured 2026-11-27: 0
+  `TERRAIN:` and 0 `PADLOCK:` lines from 04:31 to 04:58). Flying in it never reaches the record or
+  the golden paths.
 
 **Built offline.** A tool reads the session logs and writes the record, by game content build and arena,
 beside Design 020's data in the untracked `test_screenshots/terrain/`. It runs after each session, as the
@@ -643,12 +648,207 @@ rejected re-arms.
 - That button is the only thing the viewer writes.
 - The operator accepts. Nothing is accepted by the tool.
 
+## Automatic golden paths, scored (2026-11-27)
+
+**Operator, 2026-11-27:** "can we accept golden paths automatically by using all golden paths and
+rejecting those that result in a crash and assign points: paths with more likely deaths are less
+golden". This replaces "the operator accepts it from the list the tool prints" (Golden paths).
+
+**Measured first: what decides how a resupply run ends at a ring.** 734 resupply runs in the logs on
+hand reached a ring site wingman had confirmed. 197 re-armed cleanly (no death in the next 30 s), 206
+crashed and 331 were killed.
+
+- **The ring site matters most.** Crashes ran from 7% at one Stone Forest site to 58% at Crimson
+  Canyon's plateau site, wingman's busiest.
+- **The side it is approached from matters at some sites.** Sides are eight sectors of 45 deg, taken
+  from the track over the 6 s before the run's closest point to the site.
+- **A side names the heading, not where the run came from.** It is the sector of the direction of
+  travel, so side SW arrives from the north-east. This section and the viewer said "from the SW"
+  until 2026-11-27; the scores were right, only the wording was wrong (path 3 on Stone Forest:
+  side SW, heading 219 deg).
+- A permutation test found the side changed the crash rate beyond chance at 3 of 14 sites (p 0.045,
+  0.014 and 0.021; about one would come by luck). It did not at the three busiest (p 0.99, 0.23 and
+  0.95).
+
+**So a path's score is layered** (`side_scores` in `scripts/airspace-golden.py`).
+
+- The score is the chance of a clean re-arm from the path's side of its ring site.
+- A crash counts whole against a side and an enemy's kill half.
+- The arena's runs anchor each site's score, and a site's anchor each of its sides', with 4 runs of
+  weight at each step. A side with few runs takes its site's score, and the site record does most of
+  the work.
+- Every candidate that passes the rules is a golden path, best score first, in `<arena>-golden.json`.
+  The rules are a path's own crash within 30 s, the way out, gaps and the life.
+- The operator's accept now pins a path, preferred whatever its score and kept across rebuilds.
+- The follower is to take the best-scoring path into the ring wingman already chose. Choosing the
+  ring by score showed no gain on held-out days ("Phase 5a" below), so it is not part of the follower.
+
+| Arena | Ring sites, clean re-arm chance (runs) | Best path into the best site: heading, score |
+|---|---|---|
+| Stone Forest | 0.63 (62), 0.59 (83), 0.50 (45), 0.33 (14), 0.15 (27) | SW (in from the NE), 0.80 |
+| Countdown | 0.48 (37), 0.25 (24), 0.25 (135) | W (in from the E), 0.69 |
+| Crucible | 0.46 (17), 0.44 (52), 0.25 (97) | SW (in from the NE), 0.65 |
+| Crimson Canyon | 0.15 (104, the plateau), 0.19 (21), 0.12 (14) | E (in from the W), 0.23 |
+
+- **"Clean" includes surviving the enemy.** The score mixes terrain with combat exposure, as the
+  operator's "more likely deaths" asks. The terrain part alone is the crash share at each level.
+- **Crimson Canyon's rings are nearly lost causes from every side.** It is the arena where choosing
+  the ring, or waiting, may beat any path.
+- The runs are cached with their log, as the samples are (2026-11-27, cache version 6), so a pruned
+  log's runs keep counting. The 13 logs pruned before this keep their samples but not their runs.
+- Stormbreak got its first ring site on 2026-11-27: a clean re-arm chance of 0.04 over 10 runs, near a
+  lost cause like Crimson Canyon's.
+- **Variants that share a minimap texture share a record** (2026-11-27, `wingman.airspace.arena_keys`).
+  That covers the record, its ring sites and its golden paths. The key used to come from the height map,
+  so Icebound Snow, which has its own height map, had its own record. It held 2 hand-flown re-arms, no
+  ring site and no golden path, while Icebound had 30 re-arms and 6 paths.
+  - The two height maps differ by over 5 m in 499 of 2.56 million cells.
+  - Snow's two re-arms were 320 and 968 m from Icebound's ring site.
+  - Snow keeps its own height map for its live fix and time to impact (Design 020). The record uses
+    Icebound's.
+  - Extractions cached under the old key pool into the arena when loaded.
+  - The rebuild took Icebound from 30 re-arm points to 36 and from 3,301 samples to 3,785.
+  - The old `arctic-3-snow-*` files are left on disk and nothing reads them.
+- The scene draws every path coloured by score (`golden_paths`), with a gate at the best path into
+  each ring. The viewer's panel shows the score and the counts behind it.
+
+## Phase 5a: is choosing by score worth flying? (2026-11-27, offline)
+
+**The side is, the ring is not.** Taking the best-scoring side into the ring wingman already chose is
+worth building the follower for. Switching to a better-scoring ring showed no gain.
+
+`scripts/airspace-gain.py` holds out each day of resupply runs in turn and scores it with
+`side_scores` built from the other days only, so no run vouches for itself. A side or ring counts as
+known only with 5 runs on the other days. Over 737 runs at a ring site on 9 days (measured):
+
+| Held-out score of the run's own side | Runs | Clean re-arm |
+|---|---|---|
+| 0.00 to 0.25 | 283 | 17% |
+| 0.25 to 0.40 | 168 | 18% |
+| 0.40 to 0.55 | 104 | 38% |
+| 0.55 to 1.00 | 182 | 44% |
+
+- **The scores carry over to days they never saw**, from 0.40 up. Below that they do not separate
+  runs.
+- **Runs from the best known side of their ring re-armed cleanly 41% of the time** (135 runs),
+  against 24% from another side (561).
+- **Most of that gap survives taking out the ring.** The test compares within each ring
+  (Mantel-Haenszel over 12 rings), so an easy ring cannot flatter its best side. The best-side runs
+  had 56 clean re-arms against 43.5 expected from their rings' rates: z 2.83, odds ratio 1.93.
+  That is about 9 points more clean re-arms on each run that takes the best side.
+- **The ring choice showed nothing.** Runs that went to the best-scoring known ring within reach
+  re-armed cleanly 26% of the time (448 runs). Runs that had a better-scoring ring within reach and
+  went elsewhere re-armed 28% (289). "Within reach" is the straight-line distance from where the run
+  began, no more than 2 km further than its own ring. That rule is crude, but it is the only reach
+  measured.
+- The expected clean re-arm by score rises from 0.36 to 0.46 for the best side (+0.10), and to 0.54
+  for the best ring (+0.18). Only the first of these is borne out by the realised runs. The +0.10
+  agrees with the 9 points measured within each ring.
+
+| Arena | Runs | Clean | Own side | Best side at its ring | Best ring in reach |
+|---|---|---|---|---|---|
+| Stone Forest | 233 | 40% | 0.53 | 0.63 | 0.73 |
+| Countdown | 191 | 22% | 0.31 | 0.42 | 0.49 |
+| Crucible | 166 | 27% | 0.36 | 0.46 | 0.59 |
+| Crimson Canyon | 137 | 12% | 0.15 | 0.26 | 0.27 |
+| Seastacks | 10 | 0% | 0.18 | 0.18 | 0.18 |
+
+The side was the run's own approach over its last 6 s, not a choice. Whether the follower can make
+wingman arrive from a chosen side is open question 6; Phase 5b's shadow measures it.
+
+## Phase 5b: the golden paths in shadow (built 2026-11-27)
+
+`wingman/golden_path.py` logs one `GOLDENPATH:` line on each tick of a resupply run that has a
+terrain fix. Nothing steers by it.
+
+```
+GOLDENPATH: map=STONE FOREST ring=0 ring_m=2350 ring_off=12 heading=SW best=#3 side=SW score=0.75 on_side=yes off_m=420 dalt=+130 paths=31
+```
+
+- **The run** is the pursuit's own flag: seeking a resupply marker, or the missiles spent
+  (`Controller.resupply_run_active`, set each pursuit cycle and cleared when the pursuit ends).
+- **The ring** is the nearest ring site within 45 deg of the aircraft's heading, or the nearest one
+  when none is ahead. `ring_off` is how far it lies off the heading, so an offline pass can keep only
+  the ticks that clearly point at a ring. The heading is the track of fixes over the last 6 s, as a
+  path's side is; it is fed on every fix, so a run's first tick has one.
+- **The best path** is the first path at that ring in `<arena>-golden.json`: pinned first, then by
+  score. `on_side` says whether the aircraft's heading is in that path's sector, `off_m` is its
+  horizontal distance from the path and `dalt` its height above the path's nearest point.
+- `dalt` is given only within 500 m of the path. The first live lines (Crucible, 18:12) were 1.4 to
+  2.1 km off path #66. There the nearest point in plan flipped between the path's re-arm end and its
+  transit climb, so `dalt` swung -1529, -347, -1542 and +343 m while the HUD read a smooth climb
+  from 1,251 to 2,097 m (measured).
+- The golden file now carries its ring sites (`sites`). A file written before that takes each site
+  from where its paths re-armed. Wingman reads the file once per arena and checks it for a rebuild
+  once a minute, so the after-session rebuild reaches the next session.
+- `terrain_service.golden_paths.enabled` turns it off. Live only, as the terrain service is.
+
+### Phase 5b results (2026-11-28, offline)
+
+**There is room for a follower, but only late in the run.** Wingman almost never arrives on the best path's
+heading. It knows the ring it will reach about 10 to 20 s out, and at 20 s it is 2 km off the best path.
+
+`scripts/airspace-shadow.py` reads the `GOLDENPATH:` lines of each resupply run. It cuts the runs and
+decides how each ended by the record's own rule (`run_outcome` in `airspace-record.py`). The arrival is
+the last line 3 s before the confirmed re-arm, the moment the record takes as the re-arm's place. Later
+lines already name the next ring ahead. The data is 8 logs from 2026-11-27 17:54 to 11-28 05:32, with 169
+resupply runs, 140 of them with lines (all measured):
+
+| How the run ended | Runs |
+|---|---|
+| Re-armed: clean / crashed within 30 s / killed within 30 s | 14 / 4 / 9 |
+| Killed before re-arming | 76 |
+| Crashed before re-arming | 40 |
+| The round ended | 26 |
+
+- **2 of 20 arrivals came in on the best path's heading** (10%). 25 of the 27 re-arms had an arrival line,
+  and 21 of those were at a ring with a golden path. In plan the arrivals were close to that path
+  (median 126 m off, quartiles 74 to 284 m), because the paths converge at the ring.
+- **Before the arrival:**
+
+| Before the re-arm | Lines | Already named the ring | On the best path's heading | Off the best path (median, quartiles) |
+|---|---|---|---|---|
+| 10 s | 21 | 16 (76%) | 2 of 16 | 620 m (504 to 845) |
+| 20 s | 18 | 12 (67%) | 3 of 12 | 2,020 m (674 to 2,473) |
+| 30 s | 6 | 1 | - | - |
+
+- **Runs are short.** A run that re-armed lasted 27 s (median, quartiles 22 to 33 s), so 30 s out is
+  usually before the run began. A run that died lasted a median 11.5 s.
+- **Most runs never reach a ring.** 116 of 169 died before re-arming. 36 of those died within 1.5 km of the
+  ring they were heading for (18 crashes, 18 kills), 37 farther out, and 43 had no line in their last 2 s.
+  The 18 approach crashes are where flying a golden path (proven free air) could help besides the side.
+- Clean re-arms by arrival heading, 1 of 2 on the best heading against 11 of 18 on another, are far too few
+  to judge. Phase 5a's 9 points stay the estimate.
+- **The rings without paths are the rings flown to.** 3 of Crucible's 4 arrivals were at ring 0, which has
+  no golden path, and all 3 were killed within 30 s. Stormbreak (`seastacks`) has none at either ring.
+  Stone Forest gave 18 of the 25 arrivals.
+
+So a follower would have to swing the approach by at least one 45° sector, and close 0.6 to 2 km, inside
+the last 10 to 20 s (inferred from the tables; at the speeds flown that is 3 to 6 km of flight, assumed).
+Whether the chase can do that is still open question 6. [ADR 205](../adr/205-fly-resupply-runs-onto-the-best-golden-path-as-a-trial.md)
+is the trial that answers it. Its first piece, steering toward a point on the map (`wingman/map_steer.py`),
+agreed in sign with the turn actually flown on 298 of 313 commands in the 15 s before a re-arm (95%;
+offline, 103 logs).
+
 ## Runs
 
 | Started | Run | Code state | Game | What it is for | Result |
 |---|---|---|---|---|---|
 | 2026-11-26 20:19 | operator `make r` loop | 1.9.5, working tree with the Icebound and Stormbreak scale of 24 | content 2026-10-28_08-50 | Live check of the scale | Icebound 81% of 219 lines fixed, Stormbreak 78% of 89; no `weak-match` (measured). 8 missions; stopped with `z` at 21:10 |
-| 2026-11-26 21:15 | `make r1` (/iterate) | the same, plus the loop rebuilding the record after each session, manual re-arms and the candidates' accept | the same | The first loop that rebuilds by itself; the first placed re-arms on Icebound and Stormbreak | Running. At start: `XKey listener thread died` (`BadLength`, opcode 145/5; in 6 of 119 logs since 2026-09-06), reconnected after 3 s |
+| 2026-11-26 21:15 | `make r1` (/iterate) | the same, plus the loop rebuilding the record after each session, manual re-arms and the candidates' accept | the same | The first loop that rebuilds by itself; the first placed re-arms on Icebound and Stormbreak | 30 rounds, 21:15 to 00:18. **The rebuild worked** (measured): wingman exited at 00:18:26, the detached `make airspace` wrote all seven scenes by 00:18:56, and the relaunch was up at 00:18:33 without waiting. It read the finished session from `wingman.log` before rotation, plus 118 cached logs and 3 kept after pruning. No confirmed re-arm on Icebound or Stormbreak, so they have no candidates yet. At start: `XKey listener thread died` (`BadLength`, opcode 145/5; in 6 of 119 logs since 2026-09-06), reconnected after 3 s. Icebound day's scale confirmed live at 24 (23:32) |
+| 2026-11-27 00:18 | the same `make r1` loop, its first relaunch | the same | the same | Carries on | 30 rounds, 00:18 to 03:27. Second rebuild done by 03:28:25, about 30 s after the exit. It read 2 logs fresh (the 00:18 rotation and the finished session), 116 from the cache, and 5 kept after pruning. Icebound and Stormbreak each reached 4 placed re-arms, with no candidates yet. Stormbreak's 01:09 crash came after three `inside_ground` fixes and no warning (Design 020) |
+| 2026-11-27 03:28 | the same loop, second relaunch | the same | the same | Carries on | 10 missions. The operator pressed Backspace at 04:31 (standby, flying by hand) and left the game at 04:58; the rebuild ran at 04:58:55 and kept 8 pruned logs. The operator then started their own `make r1` (04:58) and stopped it with `z` in matchmaking at 05:32 |
+| 2026-11-27 07:40 | `make r` (/iterate; acct1 prefix; launched at the operator's answer) | plus `identify`: a battle the lobby never named gets its map from the minimap | the same | A round started mid-load is recorded | Gate: 4,938 passed. **First live identification** (measured): matchmaking stalled at 07:42:59, the retry began a battle at 07:44:27 with no `MATCH:` line, and the operator took over at once. Loading all six maps took 07:44:28 to 07:44:30. At 07:44:33 it logged `identified CRUCIBLE from the minimap (score 0.94, next map 0.44)`, the map the lobby had named before the stall, and `TERRAIN:` lines followed, the operator's manual flying recorded |
+| 2026-11-27 (not run) | `make r` (/iterate; the acct1 prefix) | the same, plus resupply runs cached for the golden-path scores | the same | First session after the cache change | Not launched: the operator is flying the next rounds by hand |
+| 2026-11-27 08:11 | operator `make r2` (acct2; their own, watched read-only) | the same, plus the run's start position cached in the golden-path runs (`airspace-gain.py` is offline only) | the same | /iterate's run this cycle, not launched by it: the operator's session was already up | The operator's 08:05 session stopped with their `z` in matchmaking at 08:10:52, then this one started. 30 rounds, 08:11 to 11:21, 6 of them taken over by hand; 4 confirmed re-arms. Icebound fixed on 71 of 74 `TERRAIN:` lines in its first round (measured). The after-session rebuild, the first to run the changed `runs_from_entries`, finished at 11:24:27 with no error: 2 logs read, 117 from the cache, 13 kept after pruning. **Icebound has its first ring site and 6 golden candidates** (30 re-arms); Stormbreak has 1 ring site and none yet |
+| 2026-11-27 17:54 | `make r1` (/iterate; /proceed on Phase 5b) | plus the `GOLDENPATH:` shadow; the golden files rewritten with their ring sites | the same | First live `GOLDENPATH:` lines: the ring a resupply run heads for and how far off the best path it flies | Gate: 4,954 passed (the first run failed one source-layout test in `test_clear_path.py`, fixed by moving the wiring to the end of the live-only block). Up at 17:54:35. 30 rounds to 20:45, 431 `GOLDENPATH:` lines, no golden-path error (measured). Golden files loaded live on Stormbreak (2 rings, no paths), Crucible, Stone Forest, Icebound and Crimson Canyon Sunrise. First lines with a best path at 18:12 on Crucible: ring and off-path distance sound, `dalt` not (limited to 500 m of the path from the 20:48 relaunch, gate 4,955). At 18:39:33 a run crossed Stone Forest ring 1 heading NE, 63 m off best path #12 (heading E), and re-armed. 4 of the session's 7 re-arms passed within 100 m of a known ring. The 18:00 Air Superiority round on Stormbreak never fixed (`weak-match` on every tick with a compass; cause not found; the round before on the same map fixed). The after-session rebuild wrote the ring sites into every golden file by itself at 20:48 |
+| 2026-11-27 20:48 | the same `make r1` loop, first relaunch | plus `dalt` only within 500 m of the path | the same | Carries on | Up at 20:48:00. 10 matches, 4 re-arms, 132 `GOLDENPATH:` lines (measured). Ended at 21:39:37 by the operator's `z` in `GAME_STARTING`; the operator started their own `make r` loop |
+| 2026-11-27 21:39 | operator `make r` loop (watched read-only) | plus Icebound Snow pooled with Icebound (one arena key per minimap texture) | the same | Carries on | 4 sessions to 04:38, ADR 202 relaunches at 00:54 and 03:56; 72 matches, 9 re-arms, 1,046 `GOLDENPATH:` lines, no golden-path error (measured). **Icebound Snow read the pooled golden file live**: "loaded 6 paths at 1 ring sites for ICEBOUND SNOW" at 00:05:56. One `LIVENESS GUARD` at 22:50:12 in the lobby, recovered by itself at 22:50:23. Ended by the operator's `z` in `GAME_WAITING` at 04:38:23 |
+| 2026-11-28 04:38 | operator sessions (acct2, then two more) | the same | the same | Carries on | 04:38 to 04:40 on acct2 with no round; 04:40 to 05:17 (8 matches, 3 re-arms, 87 lines), ended when the operator's next launch closed `:3`; 05:18 to 05:31 on acct1 (3 matches), ended with the operator's Backspace |
+| 2026-11-28 05:34 | `make r3` (/iterate; acct3) | the same wingman code, plus the offline `airspace-shadow.py` ("Phase 5b results") | the same | More `GOLDENPATH:` lines on a third account | Up at 05:34:56 (pid 4081704). First match Crucible, Air Superiority, 05:35:18; Crucible's golden file read at 05:55:07 (18 paths, 3 ring sites). Gate for the offline script: lint clean, 4,964 passed, 1 failed (`test_shutdown_watchdog`, a full-suite-only timer count, passes alone 3 of 3; not touched by this change); the rerun passed, 4,965. **acct3 seldom flies a resupply run** (measured, to 07:05): 3 runs in 12 rounds and 46 lines, against 66 runs in 30 rounds on the 00:54 acct1 session. Its jet reads 4 missiles on most ticks and 0 on only 14, where acct1's read 2, and 0 on 1,267, so its lives end before the missiles run out (inferred). Golden files read live on Crucible, Countdown, Stone Forest (103 paths), Icebound Snow (pooled, 6 paths) and Stormbreak (no paths), with no read error. Ended at 08:23:42 by the operator's `z` in `GAME_STARTING` (`injected=False`): 26 rounds, 0 confirmed re-arms, 255 `GOLDENPATH:` lines (measured) |
+| 2026-11-28 08:23 | operator `make r1` (watched read-only) | plus `wingman/map_steer.py` and `scripts/airspace-steer.py` (offline; ADR 205 D1, not wired) | the same | The operator's own run | Started 15 s after the r3 stop. 2 rounds, no resupply run, no error; ended at 08:45:22 by the operator's `z` in `GAME_STARTING` (`injected=False`), and `:3` closed |
+| 2026-11-28 08:46 | `make r1` (/iterate; acct1) | the same as 08:23, before the follower | the same | Shadow and control data on acct1 while the follower is built | Up at 08:46:37 (pid 323348). Crimson Canyon's golden file read at 08:50:13. Ended at 09:32:05 by the operator's Backspace (standby, flying by hand): 7 rounds, 5 manual takeovers, 3 resupply runs, no re-arm, 39 `GOLDENPATH:` lines, no golden-path error (measured). The operator flew on in standby until MetalStorm exited at 10:22:39, and `:3` closed. Not relaunched |
+| 2026-11-27 05:33 | `make r1` (/iterate) | the same, plus scored automatic golden paths | the same | Relaunch | **A mistake:** the 05:32 `z` passes through `GAME_STARTING_STALLED` on the way out, and was read as a matchmaking timeout, so this relaunch went against the operator's stop. The operator pressed `z` again at 05:49:39 and it ended. Not relaunched |
 
 ## The full map
 

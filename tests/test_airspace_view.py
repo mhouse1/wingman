@@ -172,6 +172,7 @@ def test_arena_files_name_a_scene_and_a_record_beside_each_height_map():
     arena = arena_of["CRIMSON CANYON"]
     assert glb_of[arena].endswith("crimson-canyon-day/crimson-canyon-airspace.glb")
     assert rec_of[arena].endswith("crimson-canyon-day/crimson-canyon-airspace.npz")
+    assert glb_of[arena_of["ICEBOUND SNOW"]].endswith("arctic-3-day/arctic-3-airspace.glb")   # Icebound's scene
 
 
 def test_a_rebuilt_record_is_picked_up_without_a_restart(tmp_path):
@@ -234,7 +235,7 @@ def test_the_page_gets_candidates_only_marked_when_accepted(tmp_path):
     data = av.candidates_with_accepted(str(tmp_path), "a")
     assert [r["id"] for r in data["paths"]] == [0] and data["paths"][0]["accepted"] is False
     out = av.accept_candidate(str(tmp_path), "a", 0, "wingman_x.log", 100.0)
-    assert out["ok"] and out["said"] == ["a:0 accepted as a golden path"]
+    assert out["ok"] and out["said"] == ["a:0 pinned as a golden path"]
     assert av.candidates_with_accepted(str(tmp_path), "a")["paths"][0]["accepted"] is True
     assert av.candidates_with_accepted(str(tmp_path), "nowhere") is None
 

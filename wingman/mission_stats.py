@@ -356,6 +356,11 @@ class MissionStatsTracker:
             # map's level path is clear. Drawn at the same round start.
             self._tag_round("start_climb", event_name.rsplit("_", 1)[1], ts)
 
+        elif event_name in ("follow_arm_follow", "follow_arm_control"):
+            # ADR 205: whether the golden-path follower flies this round's resupply runs.
+            # Drawn at the same round start.
+            self._tag_round("golden_follow", event_name.rsplit("_", 1)[1], ts)
+
         elif event_name in ("gun_arm_ring", "gun_arm_marker"):
             # Design 021 Phase 3: whether the chase steers on the lead ring this
             # round. Drawn at the same round start.

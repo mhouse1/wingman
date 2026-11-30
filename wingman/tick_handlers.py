@@ -61,6 +61,7 @@ from .behavior_tree import (
     tree_status_text,
 )
 from .engage_nav import RING_LONG, RING_MID, RING_SHORT, EngageNavigator, bin_rings
+from .golden_follow import FOLLOW
 from .icon_steering import find_ring_icons
 
 logger = logging.getLogger(__name__)
@@ -1034,6 +1035,11 @@ class AmmoEventsHandler:
                 self._ctrl.start_climb_new_round()
             except Exception as exc:
                 log_suppressed(logger, "start_climb_new_round", exc)
+            # ADR 205: and whether the golden-path follower flies this round's resupply runs.
+            try:
+                self._ctrl.golden_follow_new_round()
+            except Exception as exc:
+                log_suppressed(logger, "golden_follow_new_round", exc)
         self._in_battle = in_battle
 
     def suppress_after_respawn(self, seconds: float = 10.0):
@@ -2316,6 +2322,9 @@ class BehaviorTreeHandler:
         self._terrain = None
         self._terrain_round_note = None
         self._terrain_in_battle = False
+        self._golden = None              # Design 017 phase 5b (shadow): set_golden_paths
+        self._golden_follower = None     # ADR 205: set_golden_follower
+        self._golden_follow_pending = None   # this tick's fix for the follower, stepped in tick
         self._terrain_turn_side = None
         self._terrain_hud_cfg = (
             bool(_terrain_capture_cfg.get("enabled", False)),
@@ -2441,6 +2450,75 @@ class BehaviorTreeHandler:
         self._terrain_round_note = round_note
         self._terrain_in_battle = False
 
+    def set_golden_paths(self, golden) -> None:
+        """Design 017 phase 5b (shadow): the golden paths, logged as GOLDENPATH: on the ticks of
+        a resupply run that have a terrain fix. Live only, as the terrain service is."""
+        self._golden = golden if golden is not None and golden.enabled else None
+
+    def set_golden_follower(self, follower) -> None:
+        """ADR 205: the follower, deciding on each resupply-run fix in the rounds its trial draws.
+        Live only, with the golden paths."""
+        self._golden_follower = follower
+
+    def _observe_golden(self, map_name: str, reading, altitude, heading=None) -> None:
+        """Feed the fix to the golden paths' track; during a resupply run, log the ring headed
+        for and the best path into it, and queue the fix for the follower (ADR 205), which
+        `tick` steps once this tick's padlock state is known. `heading` is the compass reading."""
+        golden = self._golden
+        if golden is None or reading.fix is None:
+            return
+        try:
+            fix = reading.fix
+            golden.note_fix(map_name, fix.t, fix.x, fix.z)
+            follower = self._golden_follower
+            if not self._ctrl.resupply_run_active():
+                self._golden_follow_pending = None
+                if follower is not None:
+                    self._golden_follow_act(follower.reset())
+                return
+            seen = golden.observe(map_name, fix.x, fix.z, altitude)
+            if seen is not None:
+                logger.debug("GOLDENPATH: %s", seen.log_text(map_name))
+            if follower is not None and self._ctrl.golden_follow_arm() is not None:
+                self._golden_follow_pending = (seen, fix.x, fix.z, heading)
+        except Exception as exc:
+            log_suppressed(logger, "golden_path", exc)
+
+    def _step_golden_follower(self) -> None:
+        """ADR 205: the follower's step on this tick's queued fix. Called after
+        note_padlock_center_dot, so the padlock state is this tick's: with the padlock camera on
+        or unconfirmed the compass reads the camera, not the nose, and no heading is used."""
+        pending, self._golden_follow_pending = self._golden_follow_pending, None
+        follower = self._golden_follower
+        if pending is None or follower is None:
+            return
+        try:
+            seen, x, z, heading = pending
+            if self._ctrl.padlock_state() is not False:
+                heading = None
+            self._golden_follow_act(follower.step(seen, x, z, heading))
+        except Exception as exc:
+            log_suppressed(logger, "golden_follow", exc)
+
+    def _golden_follow_act(self, step) -> None:
+        """Log the follower's step; on the follow arm, hand its roll error to the controller.
+        The control arm logs what it would have steered."""
+        if step is None:
+            return
+        arm = self._ctrl.golden_follow_arm()
+        text = step.log_text()
+        if step.state == "follow":
+            logger.debug("GOLDENFOLLOW[%s]: %s", arm, text)
+        else:
+            logger.info("GOLDENFOLLOW[%s]: %s", arm, text)
+        if arm != FOLLOW:
+            return
+        if step.state == "release":
+            self._ctrl.clear_golden_follow()
+        else:
+            self._ctrl.set_golden_follow(
+                step.steer.error_norm if step.steer.kind == "steer" else None)
+
     def _terrain_round_edge(self, current_game_state) -> None:
         """ADR 174: draw the round's arm where ADR 165 opens a round, on entering a
         battle state from outside one; moves between battle states do not count."""
@@ -2449,6 +2527,7 @@ class BehaviorTreeHandler:
             return
         in_battle = current_game_state in _BATTLE_STATES
         if in_battle and not self._terrain_in_battle:
+            terrain.reset_identity()          # a new battle may be on another map
             arm = terrain.new_round()
             if arm is not None:
                 logger.info("MAP TRIAL: round %d — %s arm (ADR 174, share %.2f)",
@@ -2475,7 +2554,7 @@ class BehaviorTreeHandler:
         if terrain is None or current_game_state not in _BATTLE_STATES:
             return None
         map_name = getattr(self._analyzer, "match_map", None)
-        if not terrain.has_map(map_name) or not self._analyzer.game_battle_alive:
+        if not self._analyzer.game_battle_alive:
             return None
         crops = getattr(self._analyzer, "crops", None) or {}
         if frame is None or "MINIMAP" not in crops:
@@ -2485,6 +2564,12 @@ class BehaviorTreeHandler:
             heading = self._analyzer.read_compass_heading(frame)
             bearing = None if heading is None else (360.0 - heading) % 360.0
             crop = get_crop(frame, *crops["MINIMAP"][:4])
+            if not terrain.has_map(map_name):
+                # Design 020, 2026-11-27: a battle the lobby never named (a session started into a
+                # match already loading) logged nothing all round. The minimap says which map.
+                map_name = terrain.identify(crop, bearing)
+                if map_name is None:
+                    return None
             reading = terrain.observe(map_name, crop, bearing, altitude, altitude_rate, time.time(),
                                       hud_horizontal=hud_horizontal)
             if reading is None:
@@ -2494,6 +2579,7 @@ class BehaviorTreeHandler:
             logger.debug("TERRAIN: %s arm=%s%s act=%s ms=%.0f", reading.log_text(map_name),
                          terrain.arm or "off", " WARN" if warns else "", act or "-",
                          (time.monotonic() - started) * 1000.0)
+            self._observe_golden(map_name, reading, altitude, heading)
             return act
         except Exception as exc:
             log_suppressed(logger, "terrain_service", exc)
@@ -2967,6 +3053,8 @@ class BehaviorTreeHandler:
                     frame, is_respawning=bool(is_respawning), now=now)
             except Exception:
                 logger.debug("note_padlock_center_dot failed", exc_info=True)
+        # ADR 205: the golden-path follower steps here, with this tick's padlock state.
+        self._step_golden_follower()
         # HLDD 001 Phase 1: forward sky-occlusion reading, same "perceive
         # before the snapshot" placement as boundary perception above.
         # Unlike the boundary/minimap detectors, this one has no natural

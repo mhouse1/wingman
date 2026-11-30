@@ -54,8 +54,8 @@ import yaml
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-from wingman.airspace import (Crash, HeightMap, Rearm, Sample, build_record,  # noqa: E402
-                              mesh_check)
+from wingman.airspace import (Crash, HeightMap, Rearm, Sample, arena_keys,  # noqa: E402
+                              build_record, mesh_check)
 
 PRE_DEATH_S = 8.0
 BRACKET_S = 2.0
@@ -63,6 +63,8 @@ CRASH_FIX_MAX_AGE_S = 4.0
 REARM_FIX_WINDOW_S = 6.0
 REARM_LEAD_S = 3.0
 REARM_ALT_WINDOW_S = 3.0       # a re-arm's altitude: the nearest clean reading this close
+RESCUE_WINDOW_S = 3.0          # a rejected reading's altitude is kept if a clean one this close
+RESCUE_AGREE_M = 150.0         # agrees within this (about 100 m/s of climb over 1.5 s)
 MAX_MISSILES = 12              # a missile count above this is a misread ('75' seen in manual flight)
 _RE_MISSILES = re.compile(r"\bmissiles=(\d+|None)")
 REJECT_PAIR_S = 0.05          # the filter's warning and its PADLOCK line share a millisecond
@@ -156,6 +158,7 @@ def parse_log(path: str) -> LogEvents:
                 ev.rearms.append(_epoch(line))
             if ev.first_t is None:
                 ev.first_t = _epoch(line)
+    _rescue_altitudes(ev.readings)
     # Each card closes the latest death whose edge came before it.
     edges = [d[1] for d in ev.deaths]
     for tc, crash in ev.cards:
@@ -163,6 +166,26 @@ def parse_log(path: str) -> LogEvents:
         if k >= 0 and tc - edges[k] <= 30.0 and ev.deaths[k][2] is None:
             ev.deaths[k][2] = crash
     return ev
+
+
+def _rescue_altitudes(readings: list) -> None:
+    """Mark clean a rejected reading whose altitude agrees with a clean one nearby.
+
+    The plausibility filter rejects a reading whole when either value is implausible, and the
+    speed misreads far more often than the altitude: on 2026-11-26 at 21:20, Stormbreak, a run of
+    speed misreads (8, 9, 809 kph) rejected 1,513 m beside clean reads of 1,514 and 1,490 m, and
+    the record lost the operator's pass at the ring. An altitude within RESCUE_AGREE_M of a clean
+    reading within RESCUE_WINDOW_S is kept; a misread altitude (7,510 m there) is not."""
+    clean_t = [(t, v) for t, v, c in readings if c]
+    times = [t for t, _ in clean_t]
+    for i, (t, v, c) in enumerate(readings):
+        if c or v is None:
+            continue
+        k = bisect.bisect_left(times, t)
+        near = [clean_t[j][1] for j in (k - 1, k) if 0 <= j < len(clean_t)
+                and abs(clean_t[j][0] - t) <= RESCUE_WINDOW_S]
+        if near and min(abs(v - n) for n in near) <= RESCUE_AGREE_M:
+            readings[i] = (t, v, True)
 
 
 class Timeline:
@@ -348,23 +371,42 @@ def manual_rearms(ev: LogEvents, tl: Timeline) -> list:
     return out
 
 
+def resupply_runs(path: str) -> list:
+    """[(start, end)] of each resupply run, cut as resupply_runs.py cuts them: from 'missiles
+    exhausted' or 'urgency overtook' to the confirmed re-arm, a death card or the next MATCH."""
+    runs, start = [], None
+    with open(path, errors="replace") as fh:
+        for line in fh:
+            if not _is_line(line):
+                continue
+            if "RESUPPLY: missiles exhausted" in line or "RESUPPLY: urgency overtook" in line:
+                if start is None:
+                    start = _epoch(line)
+            elif start is not None and ("RESUPPLY: confirmed ammo" in line or "DEATH CARD:" in line
+                                        or "MATCH: " in line):
+                runs.append((start, _epoch(line)))
+                start = None
+    return runs
+
+
 def arenas_from_config(path: str) -> "tuple[dict, dict, dict]":
-    """(map name -> arena key, arena key -> height map path, arena key -> minimap texture).
-    The key is the height map's file name without "-height-16m.npz": lighting variants that
-    share a height map share a record, and Icebound's snow variant, with its own, gets its own."""
+    """(map name -> arena key, arena key -> height map path, arena key -> minimap texture), by
+    `wingman.airspace.arena_keys`: lighting variants share a record, and so does Icebound Snow,
+    which has its own height map (2026-11-27)."""
+    arena_of, height_of, minimap_of, _ = arena_keys(_maps(path))
+    return arena_of, height_of, minimap_of
+
+
+def arena_aliases(path: str) -> dict:
+    """Old arena key -> arena key, for extractions cached under the height-map key (until
+    2026-11-27): collect() pools them into the arena they now belong to."""
+    return arena_keys(_maps(path))[3]
+
+
+def _maps(path: str) -> dict:
     with open(path) as fh:
         cfg = yaml.safe_load(fh)
-    maps = ((cfg.get("terrain_service") or {}).get("maps")) or {}
-    arena_of, height_of, minimap_of = {}, {}, {}
-    for name, entry in maps.items():
-        height = (entry or {}).get("height")
-        if not height:
-            continue
-        key = re.sub(r"-height-\d+m\.npz$", "", os.path.basename(height))
-        arena_of[name] = key
-        height_of[key] = height
-        minimap_of[key] = (entry or {}).get("minimap")
-    return arena_of, height_of, minimap_of
+    return ((cfg.get("terrain_service") or {}).get("maps")) or {}
 
 
 def _fmt_q(q: dict, unit: str = "m") -> str:
@@ -380,8 +422,11 @@ def _fmt_q(q: dict, unit: str = "m") -> str:
 # and still counts after the log is gone. Bump CACHE_VERSION when an extraction rule changes:
 # logs on hand are then read again; a log already deleted keeps the extraction it had.
 CACHE_DIR = "test_screenshots/terrain/airspace-samples"
-CACHE_VERSION = 4               # 2: hand-flown re-arms; 3: re-arms carry `manual`; 4: nearest clean altitude
-_COLUMNS = {"samples": 6, "crashes": 5, "rearms": 5}     # t,x,z,alt,life,manual | t,x,z,alt,age | t,x,z,alt,manual
+CACHE_VERSION = 6               # 2: hand-flown re-arms; 3: re-arms carry `manual`; 4: nearest clean
+                                # altitude for a re-arm; 5: rejected readings with an agreeing altitude kept;
+                                # 6: resupply runs and their outcomes (runs, run_track)
+_COLUMNS = {"samples": 6, "crashes": 5, "rearms": 5,      # t,x,z,alt,life,manual | t,x,z,alt,age | t,x,z,alt,manual
+            "runs": 3, "run_track": 4}                     # t0,t_stop,outcome | run,t,x,z
 
 
 def extract_log(path: str, arena_of: dict) -> "dict | None":
@@ -390,17 +435,70 @@ def extract_log(path: str, arena_of: dict) -> "dict | None":
     if not ev.fixes or ev.first_t is None:
         return None
     out, counts, manual, lives = extract(ev, arena_of, 0)
+    runs = extract_runs(ev, path, arena_of)
     arenas = {}
-    for arena, d in out.items():
+    for arena in set(out) | set(runs):
+        d = out.get(arena, {"samples": [], "crashes": [], "rearms": []})
+        r = runs.get(arena, {"runs": [], "run_track": []})
         arenas[arena] = {
             "samples": np.array([(s.t, s.x, s.z, s.alt, s.life, float(s.manual)) for s in d["samples"]],
                                 dtype=np.float64).reshape(-1, 6),
             "crashes": np.array([(c.t, c.x, c.z, c.alt, c.fix_age_s) for c in d["crashes"]],
                                 dtype=np.float64).reshape(-1, 5),
-            "rearms": np.array([(r.t, r.x, r.z, r.alt, float(r.manual)) for r in d["rearms"]],
-                               dtype=np.float64).reshape(-1, 5)}
+            "rearms": np.array([(r_.t, r_.x, r_.z, r_.alt, float(r_.manual)) for r_ in d["rearms"]],
+                               dtype=np.float64).reshape(-1, 5),
+            "runs": np.array(r["runs"], dtype=np.float64).reshape(-1, 3),
+            "run_track": np.array(r["run_track"], dtype=np.float64).reshape(-1, 4)}
     return {"first_t": ev.first_t, "span": [ev.fixes[0][0], ev.fixes[-1][0]], "lives": lives,
             "counts": dict(counts), "manual": dict(manual), "arenas": arenas}
+
+
+# Resupply runs and how they ended, cached with the log so the golden paths' scores keep the runs of
+# a pruned log (airspace-golden.py): 0 clean (re-armed, no death in the next 30 s), 1 crash, 2 killed.
+RUN_OUTCOMES = ("clean", "crash", "killed")
+AFTER_REARM_S = 30.0
+
+
+def run_outcome(t0: float, t1: float, rearm_t: list, deaths: list) -> "tuple[int | None, float, bool]":
+    """(outcome code, stop time, re-armed) of the resupply run t0..t1. `rearm_t` is sorted, `deaths`
+    sorted (t, crash). The run stops at its re-arm, else at the death inside it; a run the round
+    ended has code None and stops at t1."""
+    ra = next((t for t in rearm_t if t0 <= t <= t1 + 1.0), None)
+    if ra is not None:
+        after = [d for d in deaths if ra < d[0] <= ra + AFTER_REARM_S]
+        return (0 if not after else (1 if after[0][1] else 2)), ra, True
+    inside = [d for d in deaths if t0 <= d[0] <= t1]
+    if not inside:
+        return None, t1, False
+    return (1 if inside[0][1] else 2), inside[0][0], False
+
+
+def run_deaths(ev: LogEvents) -> list:
+    """The deaths a card closed, sorted (t, crash), as run_outcome takes them."""
+    return sorted((d[0], bool(d[2])) for d in ev.deaths if d[2] is not None)
+
+
+def extract_runs(ev: LogEvents, path: str, arena_of: dict) -> dict:
+    """Per arena: each resupply run's (start, end, outcome code) and its track (run index, t, x, z)
+    up to the re-arm or the death. A run the round ended is left out."""
+    deaths = run_deaths(ev)
+    rearm_t = sorted(ev.rearms)
+    out: dict = {}
+    for t0, t1 in resupply_runs(path):
+        code, t_stop, _ = run_outcome(t0, t1, rearm_t, deaths)
+        if code is None:
+            continue
+        fx = [f for f in ev.fixes if t0 <= f[0] <= t_stop]
+        if not fx:
+            continue
+        arena = arena_of.get(fx[-1][1])
+        if arena is None:
+            continue
+        d = out.setdefault(arena, {"runs": [], "run_track": []})
+        k = len(d["runs"])
+        d["runs"].append((t0, t_stop, code))
+        d["run_track"] += [(k, f[0], f[2], f[3]) for f in fx if arena_of.get(f[1]) == arena]
+    return out
 
 
 def _save_cache(path: str, entry: "dict | None", st) -> None:
@@ -434,14 +532,39 @@ def _load_cache(path: str) -> "tuple[dict, dict | None]":
     if meta.get("empty"):
         return meta, None
     entry = {k: meta[k] for k in ("first_t", "span", "lives", "counts", "manual")}
-    entry["arenas"] = {a: {kind: _width(z[f"{kind}:{a}"], n) for kind, n in _COLUMNS.items()}
+    # A log cached by an older version and since pruned lacks the newer kinds: they read empty.
+    entry["arenas"] = {a: {kind: _width(z[f"{kind}:{a}"] if f"{kind}:{a}" in z.files else np.zeros((0, n)), n)
+                           for kind, n in _COLUMNS.items()}
                        for a in meta["arenas"]}
     return meta, entry
 
 
-def collect(logs, arena_of: dict, cache_dir: "str | None" = CACHE_DIR, include_cached: bool = True):
+def pool_arenas(entry: "dict | None", alias: "dict | None") -> "dict | None":
+    """Move each arena an extraction holds under an old key (`alias`) into the arena it now
+    belongs to. Run indexes in run_track are offset past the arena's own runs."""
+    if entry is None or not alias:
+        return entry
+    arenas = entry["arenas"]
+    for old, new in alias.items():
+        if old not in arenas:
+            continue
+        moved = arenas.pop(old)
+        base = arenas.setdefault(new, {})
+        k0 = len(base.get("runs", ()))
+        for kind, a in moved.items():
+            if kind == "run_track" and len(a):
+                a = a.copy()
+                a[:, 0] += k0
+            have = base.get(kind)
+            base[kind] = a if have is None or not len(have) else (np.vstack([have, a]) if len(a) else have)
+    return entry
+
+
+def collect(logs, arena_of: dict, cache_dir: "str | None" = CACHE_DIR, include_cached: bool = True,
+            alias: "dict | None" = None):
     """[(log name, extraction)] for `logs`, read from the cache when it is current, and, with
-    `include_cached`, every cached log no longer on disk. Notes count what came from where."""
+    `include_cached`, every cached log no longer on disk. Notes count what came from where.
+    `alias` (arena_aliases) pools arenas a cached extraction holds under an old key."""
     entries, notes, seen = [], collections.Counter(), set()
     for log in logs:
         name = os.path.basename(log)
@@ -470,7 +593,7 @@ def collect(logs, arena_of: dict, cache_dir: "str | None" = CACHE_DIR, include_c
                 _save_cache(cpath, entry, st)
         seen.add(name)
         if entry is not None:
-            entries.append((name, entry))
+            entries.append((name, pool_arenas(entry, alias)))
     if include_cached and cache_dir and os.path.isdir(cache_dir):
         for cpath in sorted(glob.glob(os.path.join(cache_dir, "*.npz"))):
             name = os.path.basename(cpath)[:-4] + ".log"
@@ -479,7 +602,7 @@ def collect(logs, arena_of: dict, cache_dir: "str | None" = CACHE_DIR, include_c
             _, entry = _load_cache(cpath)
             notes["kept"] += 1                     # its log is gone; its flights still count
             if entry is not None:
-                entries.append((name, entry))
+                entries.append((name, pool_arenas(entry, alias)))
     entries.sort(key=lambda e: e[1]["first_t"])
     return entries, notes
 
@@ -503,7 +626,8 @@ def main(argv=None) -> int:
     arena_of, height_of, minimap_of = arenas_from_config(args.config)
     started = time.monotonic()
     # Named logs build from those alone; with none named, every cached log counts too.
-    entries, notes = collect(logs, arena_of, args.cache_dir or None, include_cached=not args.logs)
+    entries, notes = collect(logs, arena_of, args.cache_dir or None, include_cached=not args.logs,
+                             alias=arena_aliases(args.config))
     per_arena = collections.defaultdict(lambda: {"samples": [], "crashes": [], "rearms": []})
     counts, manual = collections.Counter(), collections.Counter()
     used, life_base, span = [], 0, [math.inf, -math.inf]
