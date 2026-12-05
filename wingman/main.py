@@ -123,6 +123,13 @@ def load_config(path, *, validate: bool = True, local_overlay: bool = False):
     return cfg
 
 
+def _terrain_service_config(cfg, hostname):
+    service_cfg = dict(cfg or {})
+    if hostname != "veda":
+        service_cfg["enabled"] = False
+    return service_cfg
+
+
 # ADR 094 revision: hold this long after the final continue click before a
 # deferred 'z' exit actually leaves. Exiting the instant the click landed left
 # MetalStorm on the end-of-round screen, so the next session started outside the
@@ -1787,7 +1794,12 @@ def main():
         # Design 020 Phase 4 (shadow): the fix on the map and time to impact,
         # logged as TERRAIN: on battle ticks of a map with data. Live only, like
         # the looming: replay frames carry no map read at matchmaking.
-        terrain = TerrainService(cfg.get("terrain_service"))
+        terrain_hostname = socket.gethostname()
+        terrain_cfg = _terrain_service_config(cfg.get("terrain_service"), terrain_hostname)
+        if terrain_hostname != "veda":
+            logger.info("Terrain mapping disabled on %s; map data is VEDA-only",
+                        terrain_hostname)
+        terrain = TerrainService(terrain_cfg)
         behavior_tree.set_terrain_service(terrain, round_note=stats_tracker.on_event)  # ADR 174
         # Code Review 019 step 3a: the same measurement on the pursuit's own
         # frames, with its own detector instances. Live only, for the reason

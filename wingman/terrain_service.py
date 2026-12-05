@@ -213,7 +213,7 @@ class TerrainService:
 
     def new_round(self) -> "str | None":
         """ADR 174: draw this round's arm, `map` or `control`; None while the trial is off."""
-        if self.trial_share <= 0.0:
+        if not self.enabled or self.trial_share <= 0.0:
             self.arm = None
             return None
         self.arm = "map" if self._rng.random() < self.trial_share else "control"

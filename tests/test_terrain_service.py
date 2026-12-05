@@ -139,6 +139,12 @@ def test_no_reading_without_data_for_the_map(tmp_path, caplog):
     assert sum("no data for M" in r.getMessage() for r in caplog.records) == 1     # said once
 
 
+def test_disabled_service_does_not_draw_a_map_trial_arm():
+    svc = TerrainService({"enabled": False, "trial_share": 0.5})
+    assert svc.new_round() is None
+    assert svc.rounds == 0
+
+
 # --- the TERRAIN: line from the BT tick --------------------------------------
 
 _BATTLE_FRAME = "test_screenshots/integration_test/P1_030_BATTLE_HUD_MISSILES_4.png"
@@ -180,6 +186,23 @@ def test_no_terrain_line_off_the_map_or_outside_battle(analyzer, caplog, tmp_pat
     assert _terrain_lines(analyzer, caplog, tmp_path, texture, GameState.GAME_BATTLE, "STONE FOREST") == []
     caplog.clear()
     assert _terrain_lines(analyzer, caplog, tmp_path, texture, GameState.GAME_LOBBY, "TEST MAP") == []
+
+
+def test_disabled_terrain_service_skips_unknown_map_identification(monkeypatch):
+    analyzer = MagicMock()
+    analyzer.match_map = None
+    analyzer.game_battle_alive = True
+    analyzer.crops = {"MINIMAP": (0.0, 0.0, 1.0, 1.0)}
+    analyzer.read_compass_heading.return_value = 0.0
+    service = TerrainService({"enabled": False})
+    service.identify = MagicMock(return_value=None)
+    handler = BehaviorTreeHandler(analyzer, MagicMock(), {})
+    handler.set_terrain_service(service)
+    monkeypatch.setattr("wingman.tick_handlers.get_crop", MagicMock(return_value=np.zeros((2, 2))))
+
+    assert handler._observe_terrain(object(), GameState.GAME_BATTLE, None, None) is None
+    service.identify.assert_not_called()
+    assert service.new_round() is None
 
 
 # --- ADR 174: the map warning flies in half the rounds ---------------------------

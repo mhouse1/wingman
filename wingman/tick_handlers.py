@@ -2581,7 +2581,7 @@ class BehaviorTreeHandler:
         the fix (it only makes the heading not the aircraft's).
         """
         terrain = self._terrain
-        if terrain is None or current_game_state not in _BATTLE_STATES:
+        if terrain is None or not terrain.enabled or current_game_state not in _BATTLE_STATES:
             return None
         map_name = getattr(self._analyzer, "match_map", None)
         if not self._analyzer.game_battle_alive:
