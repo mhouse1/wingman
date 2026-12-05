@@ -98,6 +98,9 @@ class PerceptionFake:
     def note_lobby_click(self) -> None:
         self._last_lobby_play_click_ts = time.time()
 
+    def wake_lobby_scan(self) -> None:
+        self.__dict__["lobby_scan_wakes"] = self.__dict__.get("lobby_scan_wakes", 0) + 1
+
     def note_battle_event(self) -> None:
         self._last_battle_event_ts = time.time()
 

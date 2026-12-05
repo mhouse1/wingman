@@ -1818,6 +1818,10 @@ class Controller:
             self._lobby_manual_hold.clear()
             logger.info("\033[93mController: lobby manual ends — %s; wingman "
                         "resumes\033[0m", reason)
+            # Scan the lobby now, not at the quick-scan's next tick, so PLAY is
+            # clicked within one OCR batch of the operator's Enter.
+            if self._analyzer is not None:
+                self._analyzer.wake_lobby_scan()
 
     def _lobby_hold_takes_the_round(self) -> None:
         """SAF-001.5: a battle began while the operator held the lobby, so the

@@ -77,6 +77,17 @@ def test_enter_again_resumes_wingman(monkeypatch):
     assert ctrl._airframe_handed_back() is None
 
 
+def test_enter_again_wakes_the_lobby_scan(monkeypatch):
+    """2026-12-05 07:09:00.843: Enter resumed wingman and READY was clicked
+    0.69 s later, all of it the quick-scan's one-second wait. Ending the hold
+    wakes the scan; starting it does not."""
+    ctrl, analyzer = _ctrl(monkeypatch)
+    ctrl._handle_maneuver_key_press(ENTER)
+    assert analyzer.__dict__.get("lobby_scan_wakes", 0) == 0
+    _press_later(ctrl)
+    assert analyzer.lobby_scan_wakes == 1
+
+
 def test_a_held_enter_toggles_once(monkeypatch):
     """X repeats a held key at about 25 Hz. Every repeat restarts the clock, so a
     long hold is one press however long it lasts."""
@@ -302,6 +313,28 @@ def test_the_rig_clicks_play_without_lobby_manual(monkeypatch):
         assert analyzer.game_state == GameState.GAME_WAITING
     finally:
         analyzer.cleanup()
+
+
+def test_a_woken_scan_clicks_play_before_its_tick(monkeypatch):
+    """wake_lobby_scan() starts the next cycle at once: PLAY is clicked well
+    inside the one-second tick the loop would otherwise wait out."""
+    analyzer, events = _scan_rig(monkeypatch, {"PLAY"})
+    region = _cfg()["region"]
+    analyzer._click_to_latest_frame = np.zeros((region["height"], region["width"], 3),
+                                               dtype=np.uint8)
+    analyzer._click_to_frame_ts = time.time()
+    thread = threading.Thread(target=analyzer._run_game_lobby_quick_scan, daemon=True)
+    try:
+        thread.start()
+        analyzer.wake_lobby_scan()
+        deadline = time.time() + 0.5
+        while GameEvent.LOBBY_PLAY_CLICK not in events and time.time() < deadline:
+            time.sleep(0.01)
+        assert GameEvent.LOBBY_PLAY_CLICK in events
+    finally:
+        analyzer.cleanup()
+        thread.join(timeout=5.0)
+    assert not thread.is_alive()
 
 
 def test_lobby_manual_clicks_neither_play_nor_a_popup(monkeypatch):

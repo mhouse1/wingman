@@ -1539,6 +1539,9 @@ class GameStateAnalyzer:
         self._panel_silent_ts: "dict[str, float]" = {}
         self._lobby_quick_scan_thread_started = False
         self._lobby_quick_scan_stop = threading.Event()
+        # Cuts the quick-scan's one-second wait short: set by wake_lobby_scan()
+        # and by cleanup(), so the next cycle starts at once.
+        self._lobby_quick_scan_wake = threading.Event()
         self._lobby_quick_scan_thread: "threading.Thread | None" = None
         self._shutting_down = False
         self._last_lobby_play_click_ts = 0.0  # reset on GAME_LOBBY re-entry
@@ -1946,6 +1949,14 @@ class GameStateAnalyzer:
         one. CR-018-15: replaces the controller writing _last_lobby_play_click_ts.
         """
         self._last_lobby_play_click_ts = time.time()
+
+    def wake_lobby_scan(self) -> None:
+        """Start the lobby quick-scan's next cycle now instead of at its next
+        one-second tick. The operator's Enter that ends lobby manual calls it,
+        so PLAY/READY is read and clicked within one OCR batch (about 0.3 s)
+        rather than up to 1.3 s later.
+        """
+        self._lobby_quick_scan_wake.set()
 
     def claim_lobby_click(self) -> bool:
         """Take the next PLAY/READY click, unless one was made in the last 10 s.
@@ -3337,6 +3348,7 @@ class GameStateAnalyzer:
         self._shutting_down = True
         self._click_to_stop.set()
         self._lobby_quick_scan_stop.set()
+        self._lobby_quick_scan_wake.set()
         self._background_ocr_stop.set()
         if self._ocr_executor is not None:
             try:
@@ -4449,7 +4461,13 @@ class GameStateAnalyzer:
         last_stall_scan_ts = 0.0
         lobby_stall_since = 0.0  # timestamp when stall (no crops detected) first started
 
-        while not self._lobby_quick_scan_stop.wait(timeout=1.0):
+        while not self._lobby_quick_scan_stop.is_set():
+            # One-second tick, cut short by wake_lobby_scan() (Enter ending
+            # lobby manual) or by cleanup() setting the stop.
+            self._lobby_quick_scan_wake.wait(timeout=1.0)
+            self._lobby_quick_scan_wake.clear()
+            if self._lobby_quick_scan_stop.is_set():
+                break
             cycle_start = time.time()
             state = self.game_state
             if state != GameState.GAME_LOBBY:
