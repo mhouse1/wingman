@@ -1254,6 +1254,7 @@ def main():
     # the lobby, so a press made IN the lobby lost the race and cost the
     # operator a further full round.
     analyzer.set_round_start_suppressor(ctrl.finish_round_requested)
+    analyzer.set_lobby_manual(ctrl.lobby_manual_active)   # SAF-001.5
 
     if live_capture is not None:
         def _on_good_luck_frame(gl_frame):
@@ -1390,6 +1391,8 @@ def main():
     stall_play_delay_s = float(stall_cfg.get("play_click_delay_s", 2.0))
     stall_leave_delay_s = float(stall_cfg.get("leave_click_delay_s", 1.0))
     stall_cooldown_s = float(stall_cfg.get("cooldown_s", 20.0))
+    update_required = threading.Event()   # ADR 093 rev 2026-12-01
+    update_reload = threading.Event()     # ADR 093 rev 2026-12-04
 
     def _handle_stall_recovery(crop):
         """ADR 084: act on a screen that has stranded the FSM.
@@ -1399,6 +1402,27 @@ def main():
         not clear would otherwise be re-actioned every scan interval.
         """
         current = analyzer.game_state
+        if crop == "STALL_UPDATE_REQUIRED":
+            # ADR 093 rev 2026-12-01: only a game update clears this dialog, and
+            # updating is the operator's. No click (DOWNLOAD starts the update);
+            # the main loop ends the session and closes the game, and does not
+            # exit 75, so make r does not relaunch into the same dialog.
+            if not update_required.is_set():
+                logger.warning(
+                    "\033[93m⬇️ UPDATE REQUIRED: MetalStorm wants a game update "
+                    "(state=%s) — ending the session\033[0m", current.name)
+            update_required.set()
+            return
+        if crop == "STALL_UPDATE_RELOAD":
+            # ADR 093 rev 2026-12-04: "NEW UPDATES AVAILABLE! ... RELOAD NOW" over
+            # the lobby. No click (RELOAD NOW applies the update); the main loop
+            # closes the game, and make r's relaunch loads the new version.
+            if not update_reload.is_set():
+                logger.warning(
+                    "\033[93m⬇️ UPDATE RELOAD: MetalStorm wants to reload for an update "
+                    "(state=%s) — ending the session\033[0m", current.name)
+            update_reload.set()
+            return
         if not ctrl.popup_click_allowed(crop, cooldown=stall_cooldown_s):
             logger.debug("Stall recovery: '%s' action suppressed by cooldown", crop)
             return
@@ -1491,6 +1515,14 @@ def main():
             # Every button on this screen sends or cancels an invite, so the
             # way out is ESC: it is what closed the screen each time the
             # ADR 093 ceiling fired on it.
+            logger.warning("\033[93m🔧 Stall recovery: '%s' — pressing ESC (state=%s)\033[0m",
+                           crop, current.name)
+            ctrl.press_escape(hold_seconds=0.05, block=False)
+            return
+
+        if crop == "STALL_SELECT_GAME_MODE":
+            # Its only button, SELECT COMPETITIVE, changes the queued mode;
+            # ESC is the screen's own BACK to the lobby (2026-12-04 15:57).
             logger.warning("\033[93m🔧 Stall recovery: '%s' — pressing ESC (state=%s)\033[0m",
                            crop, current.name)
             ctrl.press_escape(hold_seconds=0.05, block=False)
@@ -1836,6 +1868,7 @@ def main():
     )
     waiting_fallback = WaitingFallbackHandler(
         analyzer, ctrl, mission_cfg, live_capture=live_capture,
+        lobby_manual=ctrl.lobby_manual_active,
     )
     health_dropout = HealthDropoutRecorder(
         (cfg.get("health", {}) or {}).get("dropout_capture", {}), analyzer)
@@ -1889,6 +1922,8 @@ def main():
         logger.info("SESSION CYCLE: stopping after %d rounds, then relaunching in "
                     "%.0f s (ADR 202)", cycle.rounds, cycle.wait_s)
     game_gone_exit = False           # ADR 105: the game exited on its own
+    update_required_exit = False     # ADR 093 rev 2026-12-01: the game needs an update
+    update_reload_exit = False       # ADR 093 rev 2026-12-04: a relaunch loads the update
     game_watch = GamePresenceWatch(
         process_name=(cfg.get("resource_monitor", {}) or {}).get(
             "game_process_name", "Metalstorm.exe"))
@@ -1935,9 +1970,12 @@ def main():
             # ~hour 3, the median at ~hour 6. A SAFE POINT is the lobby with no
             # mission running: stopping there costs nothing, while stopping
             # mid-mission abandons an aircraft in flight.
+            # SAF-001.5: nor while the operator holds the lobby — a guard's exit
+            # would end the session under their hands.
             _safe = (analyzer.game_state == GameState.GAME_LOBBY
                      and not ctrl.is_mission_running()
-                     and not squadron.active())
+                     and not squadron.active()
+                     and not ctrl.lobby_manual_active())
             # ADR 094: the operator's deferred stop. Deliberately BROADER than
             # the guards' safe point above. The guards mean "restart wingman at
             # a clean moment" and should wait for a real lobby; 'z' means "stop
@@ -1992,7 +2030,45 @@ def main():
                     "ending the session (ADR 105)\033[0m")
                 game_gone_exit = True
                 break
-            if liveness.should_stop() and _safe:
+            # ADR 093 rev 2026-12-01: MetalStorm's "Update Required" dialog. The
+            # stall scan only reads it outside a battle, so no safe point is
+            # needed. On 2026-12-01 it was over the login screen by 12:45 and
+            # stayed until the operator stopped the session at 17:38.
+            if update_required.is_set():
+                logger.warning(
+                    "\033[93m⬇️ UPDATE REQUIRED: ending the session and closing "
+                    "MetalStorm. Update the game, then start wingman again; make r "
+                    "does not relaunch (ADR 093)\033[0m")
+                update_required_exit = True
+                break
+            # ADR 093 rev 2026-12-04: the reload prompt ("NEW UPDATES AVAILABLE!").
+            # Read only outside a battle, like the dialog above. A fresh launch loads
+            # the update, so the session ends for make r's relaunch (ADR 202), unless
+            # the cycle says another launch would not help: then it ends as above.
+            if update_reload.is_set():
+                if cycle.relaunch_for_reload(ctrl.finish_round_requested()):
+                    logger.warning(
+                        "\033[93m⬇️ UPDATE RELOAD: closing MetalStorm; make r's "
+                        "relaunch loads the update (ADR 093)\033[0m")
+                    update_reload_exit = True
+                else:
+                    logger.warning(
+                        "\033[93m⬇️ UPDATE RELOAD: ending the session and closing "
+                        "MetalStorm without a relaunch (no round since this launch, "
+                        "the cycle is off, or a stop is pending). Start wingman again "
+                        "once the game is updated (ADR 093)\033[0m")
+                    update_required_exit = True
+                break
+            # ADR 093 rev 2026-12-01: the liveness guard's own safe point is any state but
+            # a battle, with no mission running. A stall means no state change for the hard
+            # limit, so one that starts outside the lobby never reaches it: on 2026-12-01 the
+            # lobby under "Server Maintenance in Progress" read GAME_UNKNOWN, and at 11:28:37
+            # the hard limit logged "ending the session" and the session ran on.
+            _liveness_safe = _safe or (analyzer.game_state not in BATTLE_STATES
+                                       and not ctrl.is_mission_running()
+                                       and not squadron.active()
+                                       and not ctrl.lobby_manual_active())
+            if liveness.should_stop() and _liveness_safe:
                 logger.warning(
                     "\033[93m🛑 LIVENESS GUARD: ending session (%s) — wingman "
                     "stopped making progress (ADR 093)\033[0m", liveness.reason)
@@ -2164,6 +2240,9 @@ def main():
                             if squadron.active():
                                 # ADR 166: wingman is on the leaderboard by choice.
                                 continue
+                            if ctrl.lobby_manual_active():
+                                # SAF-001.5: the operator's menus are not a stall.
+                                continue
                             if (analyzer.blackout_esc_suppressed()
                                     or analyzer.exit_dialog_visible()):
                                 # ADR 087: ESC opens the Exit-to-Desktop modal,
@@ -2241,7 +2320,8 @@ def main():
             if (current_game_state == GameState.GAME_LOBBY and squadron.due()
                     and analyzer.play_seen_within(SQUADRON_PLAY_SEEN_S)
                     and not ctrl.finish_round_requested()
-                    and not ctrl.operator_stop_requested()):
+                    and not ctrl.operator_stop_requested()
+                    and not ctrl.lobby_manual_active()):          # SAF-001.5
                 logger.info("SQUADRON RANKING: opening the squadron leaderboard (ADR 166)")
                 squadron.start(_squadron_navigation(), _on_squadron_done)
 
@@ -2316,7 +2396,8 @@ def main():
             # ADR 146: a window no known-popup template matches (a new promotion)
             # leaves the classifier stuck; click its white-cross close button.
             close_hit = close_recovery.tick(
-                frame, current_game_state == GameState.GAME_UNKNOWN)
+                frame, current_game_state == GameState.GAME_UNKNOWN
+                and not ctrl.lobby_manual_active())                    # SAF-001.5
             if close_hit is not None:
                 ctrl.click_crop(CropCoords(*click_region(close_hit, frame.shape)),
                                 block=False, count=1, region_name="generic_close")
@@ -2614,11 +2695,19 @@ def main():
         elif not _close_enabled:
             logger.info("Operator stop: close_game disabled — leaving "
                         "MetalStorm and the nested display running")
+        elif update_required_exit:
+            # ADR 093 rev 2026-12-01: the game cannot play until it is updated,
+            # so close it and its display like 'z' does, and never cycle.
+            _close_session()
         elif finish_round_exit:
             # 'z' means "I am done" — close immediately.
             _close_session()
             if cycle.should_restart(finish_round_exit):
                 cycle_restart = _cycle_wait(cycle, exit_requested, logger)
+        elif update_reload_exit:
+            # ADR 093 rev 2026-12-04: close the game; the relaunch loads the update.
+            _close_session()
+            cycle_restart = _cycle_wait(cycle, exit_requested, logger)
         elif standby_armed:
             # Standby parks the process for as long as the operator flies, so
             # hand freed arenas back to the OS first. glibc keeps them by

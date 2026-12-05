@@ -110,12 +110,14 @@ class Crash:
 class Rearm:
     """The last fix before a re-arm: a point near a resupply ring. `manual`: flown by hand and found
     from the missile count, not confirmed by wingman's own pursuit, so a rack switch can pass for
-    one (scripts/airspace-record.py, manual_rearms)."""
+    one (scripts/airspace-record.py, manual_rearms). `held`: a manual one HandRearmWatch confirmed
+    on one rack, as wingman confirms its own (wingman/resupply.py; logs from 2026-12-01)."""
     t: float
     x: float
     z: float
     alt: float
     manual: bool = False
+    held: bool = False
 
 
 class HeightMap:

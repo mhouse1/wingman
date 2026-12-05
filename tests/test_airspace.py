@@ -510,6 +510,101 @@ def test_noise_and_wingmans_own_flight_are_not_manual_rearms(counts, state):
     assert ar.manual_rearms(ev, ar.Timeline(ev, 0)) == []
 
 
+def _named_lines(counts, names, respawn_at=()):
+    """`_manual_session`'s lines with the selected weapon on each tick line (wpn=, since 2026-12-01)."""
+    lines = [_line(0.0, "Entering state GAME_BATTLE. Processing callbacks..."),
+             _line(0.5, "Entering state GAME_BATTLE_MANUAL. Processing callbacks...")]
+    lines += _flight(1.0, 1.0 + 1.5 * (len(counts) - 1))
+    lines += [_line(1.0 + 1.5 * k + 0.01,
+                    f"BT[active]: selected=Idle missiles={n} rings=0/0/4 absent=0s "
+                    f"respawn={k in respawn_at} alt=900 hdg=90 wpn={w}")
+              for k, (n, w) in enumerate(zip(counts, names, strict=True))]
+    return lines
+
+
+def _manual_session_named(counts, names, respawn_at=()):
+    return ar.parse_log(_write(_tmp(), _named_lines(counts, names, respawn_at)))
+
+
+_PHOENIX, _APHID = "AIM-54_Phoenix", "R-60_Aphid"
+_SPARROW, _POD = "AIM-7E_Sparrow", "LAU-3_Hydra_Rocket_Pod"
+
+
+@pytest.mark.parametrize("counts, names, respawn_at, held", [
+    ([2] * 6 + [6] * 6, [_PHOENIX] * 12, (), True),                 # 2/6 to 6/6 on the Phoenix rack
+    ([2] * 6 + [6] * 6, [_PHOENIX] * 6 + [_APHID] * 6, (), False),  # a rack switch: another rack's count
+    ([2] * 6 + [6] * 6, [_PHOENIX] * 7 + [_APHID] * 5, (), False),  # the name lands a tick after the count
+    ([2] * 6 + [6] * 6, [_PHOENIX] * 5 + ["-", "-"] + [_PHOENIX] * 5, (), True),  # unread names skip
+    ([2] * 6 + [6] * 6, [_PHOENIX] * 6 + ["AIM-54_Phoemx"] * 6, (), True),  # an OCR slip is one weapon
+    ([4] * 6 + [6] * 6, [_SPARROW] * 7 + ["KIM-ZE_spew"] + [_SPARROW] * 4, (), True),  # one odd read
+    ([2] * 6 + [6] * 6, ["-"] * 12, (), False),                      # no name read: not shown
+    # 2026-12-01 06:57:45: a switch to the rocket pod, its count falling as it fires.
+    ([6] * 4 + [40, 30, 19] + [11] * 5, [_SPARROW] * 4 + [_POD] * 8, (), False),
+    # 2026-12-01 06:56:28: a death; the next life's racks are full.
+    ([3] * 4 + [None] + [6] * 6, [_SPARROW] * 4 + ["-"] + [_SPARROW] * 6, (4,), False),
+], ids=["same-rack", "rack-switch", "name-lags", "unread", "ocr-slip", "odd-name",
+        "never-read", "pod-fired", "respawn"])
+def test_a_hand_flown_rearm_is_held_only_when_the_watch_confirms_it_on_one_rack(
+        counts, names, respawn_at, held):
+    """2026-12-01 03:46:50 and 03:47:42, Crimson Canyon: the operator re-armed twice by hand at a ring
+    the record never learned. A rack switch or a respawn moves the count as a re-arm does, and a
+    weapon name read either side of the rise did not tell them apart: 06:57:45 and 06:56:28 passed."""
+    ev = _manual_session_named(counts, names, respawn_at)
+    assert ev.hand_watch is False                                   # written before the watch
+    out, _, _, _ = ar.extract(ev, ARENAS, 0)
+    rows = out["crimson-canyon"]["rearms"]
+    assert [r.held for r in rows] == ([True] if held else [False] * len(rows))
+    assert all(r.manual for r in rows)
+
+
+def test_a_rearm_fired_at_once_is_placed_from_its_first_read_not_its_confirmation():
+    """2026-12-01 07:10:39: 1 rose to 6 and was fired to 5 before three reads agreed; the count that
+    confirmed came 11 s later, further from the ring."""
+    counts = [1] * 4 + [6, 6, 5, 5, 5, 4, 3, 3, 3]
+    ev = _manual_session_named(counts, [_SPARROW] * len(counts))
+    rose = T0 + 1.0 + 1.5 * 4 + 0.01
+    assert ev.hand_replayed == [pytest.approx(rose)]
+    out, _, _, _ = ar.extract(ev, ARENAS, 0)
+    placed, = out["crimson-canyon"]["rearms"]
+    assert placed.held and rose - ar.REARM_FIX_WINDOW_S <= placed.t <= rose
+
+
+def test_a_log_written_with_the_watch_takes_its_live_lines_not_a_replay():
+    """The live watch dedupes OCR reads the tick lines cannot see, so its lines are the record's."""
+    lines = _named_lines([2] * 6 + [6] * 6, [_PHOENIX] * 12)
+    lines.append(_line(0.2, "RESUPPLY: hand re-arm watch on (GAME_BATTLE_MANUAL, rack by weapon name)",
+                       "INFO"))
+    ev = ar.parse_log(_write(_tmp(), lines))
+    assert ev.hand_watch and ev.hand_rearms == [] and len(ev.hand_replayed) == 1
+    out, _, _, _ = ar.extract(ev, ARENAS, 0)
+    assert [r.held for r in out["crimson-canyon"]["rearms"]] == [False]   # the live watch said no
+
+    lines.append(_line(13.0, "RESUPPLY: confirmed by hand ammo=6 was=2 wpn=AIM-54_Phoenix rose=3.0s",
+                       "INFO"))
+    ev = ar.parse_log(_write(_tmp(), lines))
+    assert ev.hand_rearms == [pytest.approx(T0 + 10.0)]
+    out, _, _, _ = ar.extract(ev, ARENAS, 0)
+    placed, = out["crimson-canyon"]["rearms"]
+    assert placed.manual and placed.held and T0 + 10.0 - ar.REARM_FIX_WINDOW_S <= placed.t <= T0 + 10.0
+
+
+def test_a_log_from_before_the_weapon_was_logged_holds_no_rearm():
+    ev = _manual_session(tmp_path=_tmp(), counts=[0, 0, 0, None, 0, 0, 4, 4, 4, 4, 4, 4])
+    assert ev.hand_replayed == []
+    out, _, _, _ = ar.extract(ev, ARENAS, 0)
+    placed, = out["crimson-canyon"]["rearms"]
+    assert placed.manual and not placed.held
+
+
+def test_the_cache_keeps_held_and_an_older_entry_reads_it_as_not_held():
+    path = _write(_tmp(), _named_lines([2] * 6 + [6] * 6, [_PHOENIX] * 12))
+    rows = ar.extract_log(path, ARENAS)["arenas"]["crimson-canyon"]["rearms"]
+    assert rows.shape == (1, ar._COLUMNS["rearms"]) == (1, 6)
+    assert rows[0, 4:].tolist() == [1.0, 1.0]                            # manual, held
+    np.testing.assert_array_equal(ar._width(np.array([[1.0, 2.0, 3.0, 400.0, 1.0]]), 6),
+                                  [[1.0, 2.0, 3.0, 400.0, 1.0, 0.0]])  # cached before: not held
+
+
 def _tmp():
     import tempfile
     return Path(tempfile.mkdtemp())

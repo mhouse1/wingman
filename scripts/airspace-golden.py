@@ -11,7 +11,9 @@ ammo`` (airspace-record.py), or a hand-flown re-arm found from the missile count
 - it is a path to follow: at least MIN_WAYPOINTS waypoints and no gap over MAX_GAP_S (4.5 s, two
   missed ticks);
 - a hand-flown re-arm away from any ring site wingman confirmed is kept but marked `unconfirmed`
-  (a rack switch moves the missile count too).
+  (a rack switch moves the missile count too), unless it is `held`: confirmed on one rack by
+  HandRearmWatch (wingman/resupply.py, logs from 2026-12-01). A held one counts toward ring sites
+  as wingman's own does.
 
 Operator, 2026-11-27: every candidate is accepted automatically, and "paths with more likely deaths
 are less golden". Each gets a score: the chance of a clean re-arm when its ring site is approached
@@ -200,16 +202,19 @@ def score_path(row: dict, scores: dict) -> None:
 
 
 def confirmed_sites(arena: str, entries: list) -> list:
-    """Ring sites from the re-arms wingman confirmed itself (a hand-flown one may be a rack switch)."""
+    """Ring sites from the re-arms wingman confirmed itself, and the hand-flown ones its hand re-arm
+    watch confirmed. Any other hand-flown one may be a rack switch (2026-12-01 03:46, Crimson Canyon: the
+    operator's two re-arms at a ring wingman had confirmed once never made it a site)."""
     rearms = [r for _, e in entries for r in e["arenas"].get(arena, {}).get("rearms", [])]
-    return ring_sites([r for r in rearms if len(r) < 5 or not r[4]])
+    return ring_sites([r for r in rearms if len(r) < 5 or not r[4] or (len(r) > 5 and r[5])])
 
 
 def write_golden(path: str, arena: str, rows: list, sites: "list | None" = None) -> list:
     """Every candidate is a golden path, best score first (operator, 2026-11-27: accept them
     automatically). A path the operator pinned stays pinned across rebuilds. The ring sites go
     with them, so wingman's GOLDENPATH: shadow (wingman/golden_path.py) can tell which ring a run
-    heads for."""
+    heads for, each as [x, z, alt]: alt is the median altitude of the site's re-arms, the ring's
+    height for the ADR 206 D8 ring return (revised 2026-12-03)."""
     pinned = set()
     if os.path.exists(path):
         with open(path) as fh:
@@ -218,7 +223,7 @@ def write_golden(path: str, arena: str, rows: list, sites: "list | None" = None)
     paths.sort(key=lambda p: (not p["pinned"], -p.get("score", 0.0)))
     with open(path, "w") as fh:
         json.dump({"arena": arena, "auto": True, "updated": dt.datetime.now().strftime("%Y-%m-%d %H:%M"),
-                   "sites": [list(s_[:2]) for s_ in sites or []], "paths": paths}, fh)
+                   "sites": [list(s_[:3]) for s_ in sites or []], "paths": paths}, fh)
     return paths
 
 
@@ -320,12 +325,14 @@ def candidates_for(arena: str, entries: list, height: HeightMap, rule: str = "cl
                 row["site_m"] = round(math.hypot(sites[site][0] - r[1], sites[site][1] - r[2]))
             reasons = []          # (category, detail)
             by_hand = len(r) > 4 and bool(r[4])
+            held = len(r) > 5 and bool(r[5])
             # A re-arm found by hand from the missile count can be a rack switch. Away from any site
             # wingman confirmed, it stays a candidate but is marked: the operator accepts every
             # golden path, and checks the replay first. On a map with no confirmed site yet the
             # operator's pass is the only way to learn the ring (Stormbreak, 2026-11-26 21:20: the
             # operator's level pass across the stack re-armed where wingman's dive met the wall).
-            row["unconfirmed"] = bool(by_hand and (not sites or row.get("site_m", math.inf) > SITE_WITHIN_M))
+            row["unconfirmed"] = bool(by_hand and not held
+                                      and (not sites or row.get("site_m", math.inf) > SITE_WITHIN_M))
             if got is None:
                 reasons.append(("no life", "no accepted sample within 2 s of the re-arm"))
                 wp, manual = np.zeros((0, 4)), False

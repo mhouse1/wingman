@@ -49,5 +49,12 @@ docs/performance/runtime-performance-trends.preview.html
 wingman/config.local.yaml
 # Design 018: the score dashboard's passwords, made from grafana/.env.example.
 grafana/.env
+# Whole Wine registry copies carry the game's auth_token and account ids. One
+# (scripts/metalstorm-user.reg.bak) was committed in 3d4496f. Only the filtered
+# scripts/metalstorm-keybindings.reg belongs in the repo.
+user.reg*
+system.reg*
+userdef.reg*
+*.reg.bak
 # Design 018: the dashboard's change log, kept local.
 grafana/changes.yaml

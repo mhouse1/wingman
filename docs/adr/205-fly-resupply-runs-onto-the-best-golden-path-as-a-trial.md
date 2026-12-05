@@ -4,6 +4,44 @@
 |----------|------------|-----------------|
 | Draft    | 2026-11-28 | 1.9.5           |
 
+## Verdict (2026-11-30): the follow arm is off
+
+`terrain_service.golden_paths.follow.share` was 0 from 2026-11-30 05:10 to 07:10, first flown by the
+session after the operator's 02:12 `make r1` session. `GOLDENPATH:` kept logging. From 07:10 the
+trial flies again with a new follower,
+[ADR 206](206-follow-a-golden-path-only-when-it-is-on-the-way.md): only a path nearly on the way,
+handed back at the path's own re-arm point, its altitude followed. `tests/test_golden_follow.py`
+pins ADR 206's rule in the shipped config.
+
+**Once the follower moved the aircraft, it cost re-arms** (measured, `airspace-shadow.py --by-arm`,
+rounds permuted within each session, 20,000 draws):
+
+| Period | Follower | Re-arms in follow rounds | Re-arms in control rounds | p |
+|---|---|---|---|---|
+| 2026-11-28 11:32 to 11-29 06:16 (8 logs) | moved nothing ("Does the follower move the aircraft?") | 11 in 72 | 8 in 76 | 0.62 |
+| 2026-11-29 06:16 to 11-30 04:56 (11 logs) | compass checked against the track: reached the path leg in 25% of stretches with the roll, against 13% on control, and ended 515 m off the path, against 800 m | 11 in 111 | 23 in 99 | 0.034 |
+
+- In the second period the loss is in the runs the follower engaged: 8 re-arms in follow rounds
+  against 21 in control rounds (p 0.011). Runs it never engaged re-armed equally (3 of 83 and 2 of 46).
+- It is mostly the entry leg, the detour to the point 1.5 km before the path's re-arm end. Follow
+  runs with the roll that never reached the path leg re-armed 4 of 40 times, against 17 of 62
+  engaged control runs that never reached it.
+- Crashes per run did not separate: 39 of 148 against 26 of 119 (Fisher p 0.47).
+- The run-level test misleads here. On the first period it read z +2.27, from a follower that moved
+  nothing. Rounds are the unit the trial draws, so the script now tests rounds.
+
+**Two defects a new follower must fix** (measured on the 2026-11-30 01:37:37 run, Icebound Snow,
+`logs/wingman_20261130_021158.log`):
+
+- **The aim stops at the path's re-arm end.** That point is the fix 3 to 6 s before the confirmed
+  re-arm, so it can lie short of the ring. The handback is measured to the ring site's centre (800 m).
+  Here the path ended 1.2 km from the site, so the jet passed the aim with no handback. The follower
+  then commanded a full turn back (`rel=+151` to `+163`, `steering-rear-commit`) for 6 s, with no
+  marker in view, until the terrain warning. It happened in 5 of the 57 follow runs with the roll,
+  and none of the 5 re-armed.
+- **It follows in plan only.** It flew the path 540 to 830 m above it, and the marker left the view
+  at 01:37:46, 9 s after the engage.
+
 ## Decision
 
 This is the flown half of [Design 017](../hldd/017-terrain-map-from-flight-footage-hldd.md) phase 5.
@@ -59,7 +97,8 @@ found that arriving from the best side of the ring is worth about 9 more clean r
 - **D3 — a per-round trial (built).** The arm is drawn per round, `terrain_service.golden_paths.follow.share:
   0.5`, and tagged `golden_follow` (`follow` or `control`) in the round record. A `control` round
   flies as today and logs what the follower would have steered. The schema default is 0 (off), so
-  setting the share to 0 is the switch to turn it off. `wingman/config.yaml` sets 0.5.
+  setting the share to 0 is the switch to turn it off. `wingman/config.yaml` set 0.5 until
+  2026-11-30, and sets 0 since (Verdict).
 - **D4 — the jet sets how often a session re-arms, not the account.** Accounts differ only in
   their jets and jet levels (operator, 2026-11-29), and the jet changes between sessions on the
   same account. On 2026-11-28 the F-16 sessions re-armed 2 times in 59 runs, and the SU-34
@@ -136,7 +175,9 @@ All measured; the tables are in Design 017.
 | 2026-11-28 21:57-11-29 00:58, `make r` (30 rounds, ADR 202 cycle), SU-34 | as built | content 2026-10-28_08-50 | 12 | 18 | 0 arrivals (3 re-arms, all 1.8 to 5.7 km from the named ring) | 0 arrivals | 4 of 13 vs 5 of 15 |
 | 2026-11-29 00:58-03:44, `make r` session 2, SU-34 and SU-57 (24 rounds; ended by the operator's `z` in GAME_STARTING, `injected=False`) | as built | content 2026-10-28_08-50 | 8 | 16 | 1 of 4 | 3 of 3 | 3 of 13 vs 3 of 21; none within 10 s of the roll |
 | 2026-11-29 03:44-06:16, the operator's `make r2`, MIG-31 and others (19 rounds; ended by the operator's `z` in GAME_STARTING) | D2 keeps its engaged ring (`keep_ring_deg` 120) | content 2026-10-28_08-50 | 8 | 11 | 0 of 1 | 0 of 2 | 0 of 7 vs 2 of 11; follow stretches with the roll a median 26 s (11 s before), 0 of 7 reached the path leg, 4 ended with the run |
-| from 2026-11-29 06:16, the operator's `make r3` | and the compass trusted only within 90 deg of the track | content 2026-10-28_08-50 | | | | | |
+| 2026-11-29 06:16 to 11-30 04:56, 11 logs: the operator's `make r3`, then their sessions and the `make r1` loop from 19:33. F-4, SU-57, MIG-31, F-10O, Mirage 2000, J35 Draken, JAS39, F-15 | and the compass trusted only within 90 deg of the track | content 2026-10-28_08-50 | 113 | 99 | 2 of 7 | 4 of 19 | 39 of 148 vs 26 of 119; re-armed 11 of 148 vs 23 of 119 (Verdict) |
+| from 2026-11-30 05:39, the `make r1` loop's relaunch (pid 2538216) | follow arm off (`share: 0`) | content 2026-10-28_08-50 | - | - | - | - | To 06:10, the first 5 rounds: no `GOLDEN FOLLOW TRIAL:` or `GOLDENFOLLOW` line, 158 `GOLDENPATH:` lines, no error (measured). Round 2's lobby read the map as "JADRON" and the minimap identified Stormbreak (score 0.92) |
+| from the first session boundary of the operator's `make r2` loop (started 2026-11-30 06:58) | ADR 206's follower (`share: 0.5`) | content 2026-10-28_08-50 | - | - | - | - | Tracked in ADR 206 |
 | **total to 2026-11-29 00:58** | | | 56 | 49 | 0 arrivals | 0 arrivals | 15 of 50 (30%) vs 9 of 45 (20%), Fisher p 0.35 |
 
 **Watch item: the capture checks distance, not heading.** On 2026-11-29 at 06:32:36 (Stormbreak,

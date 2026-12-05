@@ -81,6 +81,8 @@ def distance_to_path(x: float, z: float, pts: np.ndarray) -> "tuple[float, int]"
 class GoldenArena:
     sites: tuple            # ((x, z), ...) by site index
     paths: tuple            # dicts: id, site, side, score, pinned, pts (rows t, x, z, alt)
+    site_alts: tuple = ()   # by site index: the median altitude of its re-arms, None when the file
+                            # predates it (ADR 206 D8, revised 2026-12-03)
 
     @classmethod
     def from_json(cls, data: dict) -> "GoldenArena":
@@ -93,7 +95,9 @@ class GoldenArena:
             paths.append({"id": p.get("id"), "site": int(p["site"]), "side": p.get("side"),
                           "score": p.get("score"), "pinned": bool(p.get("pinned")), "pts": wp,
                           "rearm": (float(rearm[0]), float(rearm[1])) if rearm else None})
-        sites = [(float(s[0]), float(s[1])) for s in data.get("sites") or []]
+        raw = data.get("sites") or []
+        sites = [(float(s[0]), float(s[1])) for s in raw]
+        site_alts = tuple(float(s[2]) if len(s) > 2 and s[2] is not None else None for s in raw)
         if not sites:
             # A file written before the sites were saved in it: each site where its paths re-armed.
             at = collections.defaultdict(list)
@@ -102,7 +106,11 @@ class GoldenArena:
                     at[int(p["site"])].append(p["rearm"][:2])
             sites = [tuple(np.median(np.asarray(at[i], dtype=np.float64), axis=0)) if at.get(i)
                      else (math.nan, math.nan) for i in range(max(at, default=-1) + 1)]
-        return cls(sites=tuple(sites), paths=tuple(paths))
+        return cls(sites=tuple(sites), paths=tuple(paths), site_alts=site_alts)
+
+    def site_alt(self, site: int) -> "float | None":
+        """The ring's height from its own re-arms, None when the file does not carry it."""
+        return self.site_alts[site] if 0 <= site < len(self.site_alts) else None
 
     def best_at(self, site: int) -> "dict | None":
         """The first path at this site in file order: pinned first, then the best score."""
@@ -121,6 +129,8 @@ class GoldenReading:
                                      # within DALT_NEAR_M of the path only
     paths_at_ring: int = 0
     ring_xz: "tuple[float, float] | None" = None   # the ring site's position; not logged
+    ring_paths: tuple = ()           # every path at the ring, best first (ADR 206 D7); not logged
+    ring_alt: "float | None" = None  # the ring's height from its re-arms (ADR 206 D8); not logged
 
     def log_text(self, map_name: str) -> str:
         head = (f"map={map_name} ring={self.ring} ring_m={self.ring_m:.0f} "
@@ -206,10 +216,12 @@ class GoldenPaths:
         ahead = [i for i in dist if off.get(i, math.inf) <= HEADED_MAX_DEG]
         ring = min(ahead or dist, key=dist.get)
         best = arena.best_at(ring)
+        ring_paths = tuple(p for p in arena.paths if p["site"] == ring)
         reading = GoldenReading(ring=ring, ring_m=dist[ring], ring_off_deg=off.get(ring),
                                 heading=None if hdg is None else SECTORS[sector_of(hdg)], best=best,
-                                paths_at_ring=sum(1 for p in arena.paths if p["site"] == ring),
-                                ring_xz=(float(arena.sites[ring][0]), float(arena.sites[ring][1])))
+                                paths_at_ring=len(ring_paths),
+                                ring_xz=(float(arena.sites[ring][0]), float(arena.sites[ring][1])),
+                                ring_paths=ring_paths, ring_alt=arena.site_alt(ring))
         if best is not None:
             reading.off_m, k = distance_to_path(x, z, best["pts"])
             if alt is not None and reading.off_m <= DALT_NEAR_M:

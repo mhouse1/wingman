@@ -202,6 +202,10 @@ class PerformanceTracker:
         self.account = account_tag()
         if self.account:
             self.run_id = f"{self.run_id}_{self.account}"
+        # Named at the start as well as in the run-file line at the end, so the
+        # log of a session that dies first still says which account flew it
+        # (scripts/round-scores.py; 2026-12-01, 24 rounds showed "no account").
+        logger.info("PerformanceTracker: session run_id %s", self.run_id)
         self._rounds           = 0
 
         # Per-round buffers — cleared after each on_enter_game_lobby() emission

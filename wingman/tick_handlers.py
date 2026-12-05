@@ -31,6 +31,7 @@ from .crop_region import get_crop
 from .config_schema import schema_default
 from .special_weapon import (
     AIMED_TRIGGERS,
+    HOLD_TRIGGERS,
     FuelEmptyWatch,
     SpecialWeaponPresser,
     resolve_profile,
@@ -63,6 +64,7 @@ from .behavior_tree import (
 from .engage_nav import RING_LONG, RING_MID, RING_SHORT, EngageNavigator, bin_rings
 from .golden_follow import FOLLOW
 from .icon_steering import find_ring_icons
+from .resupply import HandRearmWatch
 
 logger = logging.getLogger(__name__)
 
@@ -1395,6 +1397,18 @@ class AmmoEventsHandler:
             log_suppressed(logger, "hold_special_weapon", exc)
             return False
 
+    def _hold_special_weapon_for(self, ability: str, hold_s: float) -> bool:
+        """ADR 207: hold `q` for `hold_s` seconds (operator, 2026-11-30, the
+        Lightning F.53: "should be held down for 4 seconds"). The controller still
+        lets go early on takeover, leaving battle, exit or the writers' stop."""
+        try:
+            return bool(self._ctrl.hold_special_weapon(
+                lambda: None, float(hold_s), label=f"special_weapon_{ability}",
+                cap_reason=f"held for {float(hold_s):g} s"))
+        except Exception as exc:
+            log_suppressed(logger, "hold_special_weapon", exc)
+            return False
+
     def _special_weapon_charged(self, at) -> "bool | None":
         """ADR 199: True while the ring has `at` (default 1) or more lit sectors,
         False with fewer, None with no fresh read."""
@@ -1436,8 +1450,8 @@ class AmmoEventsHandler:
             # ADR 186: aimed on the pursuit's own pictures (Controller), not here.
             return False
         ability = sw.get("ability") or "special_weapon"
-        if trigger == "hold_to_empty" and self._special_hold_active():
-            # ADR 203: `q` is down already; the controller lets it go.
+        if trigger in HOLD_TRIGGERS and self._special_hold_active():
+            # ADR 203/207: `q` is down already; the controller lets it go.
             return False
         key = (ability, trigger)
         presser = self._special_pressers.get(key)
@@ -1470,6 +1484,9 @@ class AmmoEventsHandler:
         elif trigger == "hold_to_empty":
             # ADR 203: only with fuel to spend, read, so the release can see it run out.
             fired = self._fuel_above(float(sw.get("fuel_at") or 0))
+        elif trigger == "hold_for":
+            # ADR 207: on READY, for the row's own length; a row without one holds nothing.
+            fired = sw.get("hold_s") is not None
         else:
             fired = True
         if trigger == "charged":
@@ -1491,6 +1508,9 @@ class AmmoEventsHandler:
                     "charged" if trigger == "charged" else "READY")
         if trigger == "hold_to_empty":
             if not self._hold_special_weapon(ability, float(sw.get("fuel_at") or 0)):
+                return False
+        elif trigger == "hold_for":
+            if not self._hold_special_weapon_for(ability, float(sw["hold_s"])):
                 return False
         else:
             self._ctrl.activate_special_weapon()
@@ -2227,6 +2247,11 @@ class BehaviorTreeHandler:
             analyzer, minimap_cfg, stats_tracker=stats_tracker)
         self._last_selection = "none"
         self._ammo_events = ammo_events
+        # Design 017: re-arms flown by hand, confirmed live (_watch_hand_rearm). The line
+        # tells scripts/airspace-record.py this log's hand re-arms are its own lines, so it
+        # replays the tick lines only for logs written before the watch.
+        self._hand_rearms = HandRearmWatch()
+        logger.info("RESUPPLY: hand re-arm watch on (GAME_BATTLE_MANUAL, rack by weapon name)")
         # ADR 070: the evade entry event is emitted from the actuator wrapper —
         # the Controller holds no stats tracker, so this is the only seam.
         self._stats = stats_tracker
@@ -2480,7 +2505,9 @@ class BehaviorTreeHandler:
             if seen is not None:
                 logger.debug("GOLDENPATH: %s", seen.log_text(map_name))
             if follower is not None and self._ctrl.golden_follow_arm() is not None:
-                self._golden_follow_pending = (seen, fix.x, fix.z, heading)
+                # ADR 206 D8: the map's way-out table rides along, for the ring return's side guard.
+                self._golden_follow_pending = (seen, fix.x, fix.z, heading,
+                                               getattr(reading, "way_out", None))
         except Exception as exc:
             log_suppressed(logger, "golden_path", exc)
 
@@ -2493,10 +2520,10 @@ class BehaviorTreeHandler:
         if pending is None or follower is None:
             return
         try:
-            seen, x, z, heading = pending
+            seen, x, z, heading, way_out = pending
             if self._ctrl.padlock_state() is not False:
                 heading = None
-            self._golden_follow_act(follower.step(seen, x, z, heading))
+            self._golden_follow_act(follower.step(seen, x, z, heading, way_out=way_out))
         except Exception as exc:
             log_suppressed(logger, "golden_follow", exc)
 
@@ -2507,17 +2534,20 @@ class BehaviorTreeHandler:
             return
         arm = self._ctrl.golden_follow_arm()
         text = step.log_text()
-        if step.state == "follow":
+        if step.state in ("follow", "return"):
             logger.debug("GOLDENFOLLOW[%s]: %s", arm, text)
         else:
             logger.info("GOLDENFOLLOW[%s]: %s", arm, text)
         if arm != FOLLOW:
             return
-        if step.state == "release":
+        if step.state in ("release", "return-end"):
             self._ctrl.clear_golden_follow()
         else:
+            # ADR 206 D8: the ring return flies only while no marker is on screen.
             self._ctrl.set_golden_follow(
-                step.steer.error_norm if step.steer.kind == "steer" else None)
+                step.steer.error_norm if step.steer.kind == "steer" else None,
+                target_alt=step.target_alt, aim_m=step.steer.distance_m, down_ok=step.down_ok,
+                blind_only=step.leg == "ring")
 
     def _terrain_round_edge(self, current_game_state) -> None:
         """ADR 174: draw the round's arm where ADR 165 opens a round, on entering a
@@ -2673,6 +2703,49 @@ class BehaviorTreeHandler:
             log_suppressed(logger, "read_compass_heading", exc)
             return fmt_heading(None)
         return fmt_heading(heading, None if heading is not None else "unread")
+
+    def _weapon_name(self) -> "str | None":
+        """The selected weapon's name as the panel read it (ADR 180), None while unread."""
+        try:
+            weapon = self._analyzer.selected_weapon()
+        except Exception as exc:
+            log_suppressed(logger, "selected_weapon", exc)
+            return None
+        return " ".join(str(getattr(weapon, "name", "") or "").split()) or None
+
+    @staticmethod
+    def _weapon_field(name: "str | None") -> str:
+        """`name` for the BT line, spaces as '_', '-' while unread. A rack switch moves the
+        missile count as a re-arm does, and the name tells them apart (HandRearmWatch)."""
+        return "_".join(name.split()) if name else "-"
+
+    def _watch_hand_rearm(self, current_game_state, is_respawning: bool,
+                          weapon_name: "str | None") -> None:
+        """Design 017: confirm a re-arm flown by hand as wingman confirms its own, so a ring the
+        operator takes becomes a ring site. Wingman logs `RESUPPLY: confirmed ammo` only from its
+        own pursuit; 2026-12-01 03:46 and 03:47 the operator re-armed twice by hand at a ring
+        wingman had confirmed once, and the record never learned it."""
+        if current_game_state != GameState.GAME_BATTLE_MANUAL or is_respawning:
+            self._hand_rearms.reset()
+            return
+        try:
+            # The count before its read id: a read stored between the two is then
+            # counted late, never twice.
+            ammo = self._analyzer.get_ammo_missiles()
+            read_id = self._analyzer.get_ammo_missiles_read_seq()
+        except Exception as exc:
+            log_suppressed(logger, "hand_rearm", exc)
+            return
+        if not isinstance(ammo, int) or isinstance(ammo, bool):
+            ammo = None
+        if not isinstance(read_id, int):
+            read_id = None
+        now = time.time()
+        rearm = self._hand_rearms.observe(ammo, weapon_name, read_id=read_id, at=now)
+        if rearm is not None:
+            rose = now if rearm.rose_at is None else rearm.rose_at
+            logger.info("RESUPPLY: confirmed by hand ammo=%d was=%d wpn=%s rose=%.1fs",
+                        rearm.now, rearm.was, self._weapon_field(rearm.weapon), now - rose)
 
     def _measure_loom(self, current_game_state):
         """This tick's looming readings, in order; empty when none was taken.
@@ -3190,17 +3263,20 @@ class BehaviorTreeHandler:
                 self._warning_agreement.note("SHAPE")
             if self._hud is not None and current_game_state in _BATTLE_STATES:
                 self._hud.set_shape_reading(shape_reading, shape_warn, time.time())
+        weapon_name = self._weapon_name()
         logger.debug(
             "BT[%s]: selected=%s missiles=%s rings=%d/%d/%d absent=%.0fs "
             "respawn=%s alt=%s alt_rate=%s ttg=%s fuel=%s mission=%s padlock=%s "
-            "sky=%s tau=%s shape=%s hdg=%s",
+            "sky=%s tau=%s shape=%s hdg=%s wpn=%s",
             self._mode, selection, snap.missiles, snap.ring_short, snap.ring_mid,
             snap.ring_long, absent_s, snap.is_respawning, altitude,
             _fmt_rate(altitude_rate), _fmt_ttg(altitude, altitude_rate),
             snap.fuel_pct, snap.mission_running, self._ctrl.padlock_state(),
             _fmt_sky(snap.terrain_sky_frac), fmt_taus(loom_readings),
             fmt_shape(shape_reading), self._read_heading(frame, current_game_state),
+            self._weapon_field(weapon_name),
         )
+        self._watch_hand_rearm(current_game_state, snap.is_respawning, weapon_name)
         if self._climb_shadow is not None:
             # Outside GAME_BATTLE the Idle leaf would own selection, and the
             # freeze-on-None policy would otherwise carry a stale would-select
@@ -3409,10 +3485,13 @@ class WaitingFallbackHandler:
     """
 
     def __init__(self, analyzer, ctrl, mission_cfg, *, live_capture=None,
-                 timeout_s: float = 180.0, cancel_scan_interval_s: float = 3.0):
+                 timeout_s: float = 180.0, cancel_scan_interval_s: float = 3.0,
+                 lobby_manual=lambda: False):
         self._analyzer = analyzer
         self._ctrl = ctrl
         self._live_capture = live_capture
+        # SAF-001.5: true while the operator holds the lobby; no PLAY re-click.
+        self._lobby_manual = lobby_manual
         self._timeout_s = timeout_s
         self._cancel_scan_interval_s = cancel_scan_interval_s
 
@@ -3546,7 +3625,12 @@ class WaitingFallbackHandler:
             # Only re-click if PLAY/READY is actually visible — clicking PLAY while
             # matchmaking is in progress cancels it. If PLAY isn't visible the game
             # is still processing the previous click; leave it alone.
-            if visible_crop == "READY" and self._analyzer.squad_leave_pending():
+            if self._lobby_manual():
+                # SAF-001.5: the PLAY on screen is the operator's to click.
+                logger.debug("GAME_WAITING: CANCEL not found (%.1fs) — lobby manual, "
+                             "not re-clicking", elapsed_waiting)
+                self._last_reclick_ts = time.time()
+            elif visible_crop == "READY" and self._analyzer.squad_leave_pending():
                 # The red X is armed; a READY click now re-raises the dialog
                 # it needs out of the way.
                 logger.info(

@@ -153,7 +153,13 @@ STALL_ACTION_STATES = (GameState.GAME_UNKNOWN, GameState.GAME_STARTING_STALLED)
 
 # Scan order: most specific screen first. The batch stops at the first hit, so a
 # generic match must never pre-empt a precise one.
-STALL_RECOVERY_CROPS = ("STALL_PROFILE", "STALL_INVITE_PLAYERS", "STALL_PARTS_CRATE",
+# STALL_UPDATE_REQUIRED is first: nothing clears that dialog but a game update,
+# so its action ends the session (ADR 093 rev 2026-12-01). STALL_UPDATE_RELOAD,
+# the in-lobby reload prompt, is next: its action ends the session for a relaunch
+# (ADR 093 rev 2026-12-04).
+STALL_RECOVERY_CROPS = ("STALL_UPDATE_REQUIRED", "STALL_UPDATE_RELOAD",
+                        "STALL_PROFILE", "STALL_INVITE_PLAYERS",
+                        "STALL_SELECT_GAME_MODE", "STALL_PARTS_CRATE",
                         "STALL_CHOOSE_REWARDS", "STALL_RETRY", "STALL_EXIT_TO_DESKTOP",
                         "STALL_AIRCRAFT")
 
@@ -1517,6 +1523,10 @@ class GameStateAnalyzer:
         self._lobby_errand_active = None
         self._lobby_errand_pending = None
         self._lobby_errand_log_ts = 0.0
+        # SAF-001.5: set by main() to the controller's lobby manual. While it
+        # holds, the quick-scan reads the screen (CANCEL, UNREADY) so the FSM
+        # follows the operator, and clicks nothing.
+        self._lobby_manual = None
         self._play_seen_ts = 0.0           # the quick-scan's last PLAY read
         # ADR 102: consecutive PLAY reads while the FSM believes the match is
         # starting. Reset on leaving GAME_STARTING so a streak cannot span two
@@ -3954,6 +3964,14 @@ class GameStateAnalyzer:
     def lobby_errand_active(self) -> bool:
         return self._ask(self._lobby_errand_active, "lobby errand")
 
+    def set_lobby_manual(self, predicate) -> None:
+        """Install SAF-001.5's predicate: true while the operator holds the lobby.
+        A failing predicate counts as false, as the errand's does."""
+        self._lobby_manual = predicate
+
+    def lobby_manual_active(self) -> bool:
+        return self._ask(self._lobby_manual, "lobby manual")
+
     def play_seen_within(self, seconds: float) -> bool:
         """True when the lobby quick-scan read PLAY within the last `seconds`."""
         return time.time() - self._play_seen_ts <= seconds
@@ -4238,6 +4256,16 @@ class GameStateAnalyzer:
                 and "STALL_INVITE_PLAYERS" in self.crops
                 and "STALL_INVITE_PLAYERS" not in targets):
             targets.append("STALL_INVITE_PLAYERS")
+        # The SELECT GAME MODE screen, the same case: on 2026-12-04 15:57
+        # REVEAL_ALL's blind second click (it has to stay blind, ADR 196 D10)
+        # landed on the lobby's mode tile above PLAY and opened it. The FSM
+        # still says GAME_LOBBY, so the ADR 087 suppression held ESC back
+        # until the operator pressed it. ESC is the screen's own BACK.
+        if (self._lobby_blackout_since
+                and now - self._lobby_blackout_since >= self._stall_action_after_s
+                and "STALL_SELECT_GAME_MODE" in self.crops
+                and "STALL_SELECT_GAME_MODE" not in targets):
+            targets.append("STALL_SELECT_GAME_MODE")
         # Anomaly 005's reward crate also opens over a lobby the FSM calls
         # GAME_LOBBY: on 2026-11-19 05:14 a "+300 SILVER" crate sat there until
         # the 900 s liveness limit ended the session, ESC every 45 s doing
@@ -4453,6 +4481,13 @@ class GameStateAnalyzer:
                 lobby_stall_since = 0.0
                 self._lobby_blackout_since = 0.0
                 continue
+            # SAF-001.5: the operator has the lobby. Read CANCEL and UNREADY so
+            # the FSM follows a match they start; click, dismiss and count no
+            # stall. A menu of theirs is not a stall.
+            operator_holds = state not in BATTLE_STATES and self.lobby_manual_active()
+            if operator_holds:
+                lobby_stall_since = 0.0
+                self._lobby_blackout_since = 0.0
 
             executor = self.ocr_executor
             if executor is None:
@@ -4478,7 +4513,9 @@ class GameStateAnalyzer:
                 handled = False
                 play_clicked_this_cycle = False
 
-                if state == GameState.GAME_LOBBY:
+                if state == GameState.GAME_LOBBY and operator_holds:
+                    crops_to_scan = [c for c in ("CANCEL", "UNREADY") if c in lobby_crops]
+                elif state == GameState.GAME_LOBBY:
                     crops_to_scan = [] if event_refresh_holds_lobby else lobby_crops
                 elif state == GameState.GAME_WAITING:
                     crops_to_scan = [c for c in ("CANCEL",) if c in self.crops]
@@ -4708,7 +4745,9 @@ class GameStateAnalyzer:
                             play_clicked_this_cycle = True
                         break
 
-                    if not handled and lobby_futures:
+                    if operator_holds:
+                        pass   # SAF-001.5: reset above, before the reads
+                    elif not handled and lobby_futures:
                         if lobby_stall_since == 0.0:
                             lobby_stall_since = time.time()
                         if self._lobby_blackout_since == 0.0:
@@ -4741,6 +4780,7 @@ class GameStateAnalyzer:
                 current_state_for_popup_gate = self.game_state
                 do_popup_scan = (
                     bool(popup_crops)
+                    and not operator_holds          # SAF-001.5
                     and not play_clicked_this_cycle
                     and popup_cooldown_remaining <= 0.0
                     and time.time() - last_popup_scan_ts >= 5.0
@@ -4859,7 +4899,7 @@ class GameStateAnalyzer:
                         )
 
                 # --- Stall-recovery crops (ADR 084, gated on a real stall) ---
-                stall_targets = self._stall_recovery_targets(state)
+                stall_targets = [] if operator_holds else self._stall_recovery_targets(state)
                 if stall_targets and time.time() - last_stall_scan_ts >= self._stall_scan_interval_s:
                     with self._click_to_frame_lock:
                         stall_frame = self._click_to_latest_frame

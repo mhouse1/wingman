@@ -329,6 +329,58 @@ earlier hand-backs at +90 deg and 245, 177 and 175 kph. `climb.max_pitch_deg` is
 emergency on after the path has turned up, so the hold keeps pulling. Proposed, not made: in crash-recovery mode,
 hand back at the first fresh path at or above level whatever the averaged verdict says.
 
+## Amendment (2026-12-02): a climb already running when the chase starts is handed over, not stopped
+
+**Measured.** 2026-12-02 03:18 (Countdown, F-5, wingman flying). The ADR 204 nose step left the aircraft in a
+steep dive (HUD 1,399 m at 03:18:45.13, 1,156 m at 46.15). At 45.735 the map warning (ADR 174) started the
+emergency climb. At 45.92 the step's 6 s limit handed the airframe to the chase, and `_stop_holds_for_pursuit`
+(HLDD 015, 2026-09-26) stopped the climb at 45.974 (`pursuit took the airframe — climb stopped`). The next
+emergency climb started at 47.33 at 1,056 m, over map ground at 991 m, with the path at -33 deg. The black-box
+frame at 47.61 shows the explosion. Over 41 logs (2026-11-29 to 2026-12-02), 58 emergency climbs were stopped
+this way. Of the 29 stopped within 3 s of starting, 6 were followed by a death within 15 s.
+
+**Decision.** `_stop_holds_for_pursuit` hands a hard-emergency climb to the chase while `crash_recovery` is on
+and `recovery_max_s` is above 0. It waits up to 1 s for the hold's own poll to take the recovery
+(`_pursuit_recovery`, which only the hold writes), so the chase yields from its first cycle. It then logs
+`pursuit start — the hard-emergency climb keeps the airframe and the chase yields until it hands back (ADR 148)`.
+From then on the climb runs as decision 1's recovery, under the 2026-10-02 hand-back rules: crash cleared, a
+target in view under ADR 181, or the cap. A routine climb, or any climb with `crash_recovery` off, is still
+stopped. If the hold has neither taken the recovery nor ended within the wait, it is also stopped.
+
+**Not changed (separate changes).**
+- In the same logs, 5 emergency climbs ended `game state GAME_BATTLE_EJECT, releasing keys` within 0.5 s of
+  a mission's pursuit start. The hold polled between `eject_started` and the chase setting `_pursuing`.
+- The ADR 204 nose step's overshoot. It reached its band on 116 of 532 tries.
+
+**Tests.** `tests/test_pursuit_recovery.py` gains 3 tests. The first fails on the old code (`the chase's start
+ended the emergency climb`). The other two pin the climbs that are still stopped.
+
+**Gate and first run.** Built and gated in a worktree: `make lint` clean, `make test` 5,109 passed with 2 failed,
+the two `test_screenshot_corpus_untracked` checks a worktree's symlinked `test_screenshots` always fails. Copied
+into the main tree at 04:17, two rounds into the session started 04:05:49, which runs the code from before the
+change. The operator stopped that session with `z` at 05:08:01. The first session with the change is the
+`make r` launched at 05:09:05 (log from 05:09:10).
+
+**First live hand-over (measured, 2026-12-02 07:48, the session from 07:28:28).** Spawned level at 550 m. The
+pull-out alarm started the emergency climb at 07:48:08.059, and the mission started the chase at 08.883. The hold
+took the recovery at 09.062 (`hard emergency inside a pursuit`), the hand-over line followed at 09.075, and the
+chase yielded at 09.214. The path read level, so the 2026-10-02 rule handed the airframe back at 09.313
+(`crash_cleared`). The chase's search climb then took it from 553 m to 2,608 m, and there was no death.
+
+**Count to the operator's standby at 09:50 (measured).** These are a mission's chase starts during a climb
+that was still an emergency at that moment (cleared and escalated mid-hold tracked), with outcomes within 3 s.
+
+| | Before: 40 logs, 2026-11-29 to 12-02 04:05, 630 rounds | After: 05:09 to 09:50, 34 rounds |
+|---|---|---|
+| Chase starts during an emergency climb | 36 | 1 |
+| Stopped by the chase's start | 30 | 0 |
+| Lost to the state window | 3 | 0 |
+| Handed over | 0 | 1 |
+| Death within 15 s | 7 of 33 lost | 0 of 1 handed over |
+
+The before rate predicts about 2 cases in 34 rounds. Judging the deaths needs about 30 hand-overs, roughly 500
+rounds.
+
 ## References
 
 ADR 086 (dive recovery on time to ground), ADR 137 (emergency climb), ADR 141 (altitude floor), ADR 143 (died-armed

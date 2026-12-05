@@ -41,6 +41,11 @@ STALL_CASES = [
     ("STALL_PARTS_CRATE",     "STALL_PARTS_CRATE.png",     "PARTS"),
     # ADR 196 D7: the same crate with a "+300 SILVER" card (2026-11-19 05:14).
     ("STALL_PARTS_CRATE",     "STALL_PARTS_CRATE_SILVER.png", "SILVER"),
+    # The same crate with a "+1 IDEAL MANEUVERING TOKEN" card, after a CHOOSE
+    # REWARDS pick (2026-12-04 18:00, the stuck frame of 18:04:32).
+    ("STALL_PARTS_CRATE",     "STALL_PARTS_CRATE_TOKEN.png", "IDEALMANEUVER"),
+    # And a "+225 TOKEN DOUBLERS" card (2026-12-04 18:35, the stuck frame of 18:39:55).
+    ("STALL_PARTS_CRATE",     "STALL_PARTS_CRATE_DOUBLERS.png", "+225TOKEN"),
     # ADR 196 D9: the daily-reward window's COLLECT row (2026-11-20 02:44).
     ("EVENT_COLLECT",         "EVENT_COLLECT.png",         "COLLECT"),
     # Anomaly 006: the CHOOSE REWARDS overlay. The reference frame is a
@@ -51,6 +56,16 @@ STALL_CASES = [
     ("LEAVE",                 "LEAVE.png",                 "LEAVE"),
     # The INVITE PLAYERS screen a blind end-of-round click opened (2026-10-11).
     ("STALL_INVITE_PLAYERS",  "STALL_INVITE_PLAYERS.png",  "INVITEPLAYERS"),
+    # The SELECT GAME MODE screen REVEAL_ALL's blind second click opened
+    # from the lobby's mode tile (2026-12-04 15:57, the operator's 'v' frame).
+    ("STALL_SELECT_GAME_MODE", "STALL_SELECT_GAME_MODE.png", "SELECTGAMEMODE"),
+    # ADR 093 rev 2026-12-01: the game's "Update Required" dialog after server
+    # maintenance. Half-resolution capture scaled up to 1920x1200, with the
+    # Starform ID and client line blanked.
+    ("STALL_UPDATE_REQUIRED", "STALL_UPDATE_REQUIRED.png", "UPDATEREQUIRED"),
+    # ADR 093 rev 2026-12-04: the in-lobby "NEW UPDATES AVAILABLE! ... RELOAD NOW"
+    # prompt, the stuck frame of 2026-12-04 16:52:47 (the lobby behind it is blurred).
+    ("STALL_UPDATE_RELOAD",   "STALL_UPDATE_RELOAD.png",   "NEWUPDATESAVAILABLE"),
 ]
 
 

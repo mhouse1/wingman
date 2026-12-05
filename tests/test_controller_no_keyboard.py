@@ -1034,9 +1034,11 @@ def test_enter_in_battle_takes_over_for_the_round_with_no_commanded_flight(monke
     assert ctrl._auto_respawn_restart is False
 
 
-@pytest.mark.parametrize("state", [GameState.GAME_LOBBY, GameState.GAME_WAITING])
+@pytest.mark.parametrize("state", [GameState.GAME_END_B])
 def test_enter_outside_battle_takes_nothing(monkeypatch, state):
-    """In the lobby Enter is chat: no takeover, no hold, auto restart untouched."""
+    """On the end-of-round screen Enter does nothing: no takeover, no hold, auto
+    restart untouched. On the lobby screen (GAME_LOBBY to GAME_STARTING_STALLED)
+    it toggles lobby manual (SAF-001.5, tests/test_lobby_manual.py)."""
     from wingman.keybindings import MANUAL_TAKEOVER_KEY
     ctrl, analyzer = _held_ctrl(monkeypatch, state)
     assert ctrl._handle_maneuver_key_press(MANUAL_TAKEOVER_KEY) is False
@@ -1070,12 +1072,12 @@ def test_an_arrow_key_within_the_entry_grace_is_still_ignored(monkeypatch):
             ctrl._mission_lock.release()
 
 
-@pytest.mark.parametrize("state", [GameState.GAME_STARTING,
-                                   GameState.GAME_STARTING_STALLED,
-                                   GameState.GAME_UNKNOWN])
+@pytest.mark.parametrize("state", [GameState.GAME_UNKNOWN])
 def test_enter_before_the_battle_claims_the_round(monkeypatch, state):
-    """8 of the 24 dropped presses landed in the Good Luck countdown. The claim
-    moves nothing yet: the battle has not started."""
+    """2 of the 24 dropped presses landed in the GAME_UNKNOWN after a stall. The
+    claim moves nothing yet: the battle has not started. In GAME_STARTING and
+    GAME_STARTING_STALLED Enter is lobby manual (SAF-001.5), which a battle turns
+    into the same hold."""
     from wingman.keybindings import MANUAL_TAKEOVER_KEY
     ctrl, analyzer = _held_ctrl(monkeypatch, state)
     assert ctrl._handle_maneuver_key_press(MANUAL_TAKEOVER_KEY) is True
@@ -1166,7 +1168,7 @@ def test_a_claim_survives_a_stall_into_the_battle(monkeypatch):
         for trigger in ("starting_timeout", "starting_stalled_reclassify"):
             assert analyzer.trigger_event(trigger)
             ctrl.note_round_state(analyzer.game_state)
-            assert ctrl.manual_held_for_round()
+            assert ctrl.lobby_manual_active(), "SAF-001.5's hold, until the battle"
         assert analyzer.trigger_event("unknown_to_battle_detected")
         ctrl.note_round_state(analyzer.game_state)
         assert analyzer.game_state == GameState.GAME_BATTLE_MANUAL
@@ -1175,14 +1177,36 @@ def test_a_claim_survives_a_stall_into_the_battle(monkeypatch):
 
 
 def test_a_claim_ends_when_the_round_never_starts(monkeypatch):
-    """ADR 102: PLAY came back. The claim was for a round that did not happen,
-    so it must not silently hold the next one."""
+    """ADR 102: PLAY came back. A GAME_UNKNOWN claim was for a round that did
+    not happen, so it must not silently hold the next one."""
+    from wingman.keybindings import MANUAL_TAKEOVER_KEY
+    ctrl, analyzer = _real_fsm_ctrl(monkeypatch)
+    try:
+        assert analyzer.trigger_event("starting_timeout")
+        assert analyzer.trigger_event("starting_stalled_reclassify")
+        assert analyzer.game_state == GameState.GAME_UNKNOWN
+        ctrl._handle_maneuver_key_press(MANUAL_TAKEOVER_KEY)
+        assert ctrl.manual_held_for_round()
+        assert analyzer.trigger_event("unknown_to_lobby_detected")
+        ctrl.note_round_state(analyzer.game_state)
+        assert not ctrl.manual_held_for_round()
+    finally:
+        analyzer.cleanup()
+
+
+def test_enter_in_game_starting_keeps_the_lobby_when_the_round_never_starts(monkeypatch):
+    """2026-12-01 05:45:50: the operator cancelled matchmaking, so the screen
+    showed the lobby while the FSM read GAME_STARTING. Their Enter was a claim
+    that lapsed in GAME_LOBBY, and wingman queued again. It is lobby manual now,
+    which outlives the walk back (SAF-001.5)."""
     from wingman.keybindings import MANUAL_TAKEOVER_KEY
     ctrl, analyzer = _real_fsm_ctrl(monkeypatch)
     try:
         ctrl._handle_maneuver_key_press(MANUAL_TAKEOVER_KEY)
         assert analyzer.trigger_event("starting_play_visible")
         ctrl.note_round_state(analyzer.game_state)
+        assert analyzer.game_state == GameState.GAME_LOBBY
+        assert ctrl.lobby_manual_active()
         assert not ctrl.manual_held_for_round()
     finally:
         analyzer.cleanup()
@@ -1215,7 +1239,45 @@ def test_the_handback_and_the_end_of_the_round_release_the_hold(monkeypatch):
     analyzer.game_state = GameState.GAME_BATTLE_MANUAL
     assert ctrl._release_manual_if_active() is True
     assert not ctrl.manual_held_for_round()
+    ctrl._last_battle_enter_ts = 0.0     # a separate press, not auto-repeat
     ctrl._handle_maneuver_key_press(MANUAL_TAKEOVER_KEY)
     assert ctrl.manual_held_for_round()
+    assert ctrl._auto_respawn_restart is False
     ctrl.end_manual_round_hold("the round left battle (GAME_END_B)")
     assert not ctrl.manual_held_for_round()
+    # 2026-12-05 04:47:57 and 04:57:35: the takeover's switch outlived the hold,
+    # and the next round's stalled start launched no mission.
+    assert ctrl.is_auto_respawn_restart_enabled()
+
+
+def test_a_second_enter_hands_the_aircraft_back(monkeypatch):
+    """SAF-001.4: Enter is a toggle in battle. The second press does what the
+    handback key does: the hold ends, the FSM returns to GAME_BATTLE and the
+    mission starts."""
+    from wingman.keybindings import MANUAL_TAKEOVER_KEY
+    ctrl, analyzer = _held_ctrl(monkeypatch, GameState.GAME_BATTLE)
+    launched = []
+    monkeypatch.setattr(ctrl, "_start_default_mission", lambda: launched.append(1))
+    assert ctrl._handle_maneuver_key_press(MANUAL_TAKEOVER_KEY) is True
+    analyzer.game_state = GameState.GAME_BATTLE_MANUAL
+    ctrl._last_battle_enter_ts = 0.0     # a separate press, not auto-repeat
+    assert ctrl._handle_maneuver_key_press(MANUAL_TAKEOVER_KEY) is True
+    assert not ctrl.manual_held_for_round()
+    assert analyzer.trigger_calls == ["manual_takeover", "manual_force_battle"]
+    assert ctrl.is_auto_respawn_restart_enabled()
+    assert launched == [1]
+
+
+def test_a_held_enter_does_not_hand_the_aircraft_back(monkeypatch):
+    """The key's auto-repeat, within LOBBY_ENTER_REPEAT_S of the press that
+    took the aircraft, is not a second press."""
+    from wingman.keybindings import MANUAL_TAKEOVER_KEY
+    ctrl, analyzer = _held_ctrl(monkeypatch, GameState.GAME_BATTLE)
+    launched = []
+    monkeypatch.setattr(ctrl, "_start_default_mission", lambda: launched.append(1))
+    ctrl._handle_maneuver_key_press(MANUAL_TAKEOVER_KEY)
+    analyzer.game_state = GameState.GAME_BATTLE_MANUAL
+    assert ctrl._handle_maneuver_key_press(MANUAL_TAKEOVER_KEY) is True
+    assert ctrl.manual_held_for_round()
+    assert analyzer.trigger_calls == ["manual_takeover"]
+    assert launched == []

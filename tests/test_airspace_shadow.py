@@ -228,7 +228,67 @@ def test_roll_held_measures_from_the_last_hold():
     assert sh.arm_at([(5.0, "follow")], 1.0) is None
 
 
+def test_rearms_per_round_are_judged_within_each_session(tmp_path):
+    """The arm is drawn per round, so rounds are the unit, and the labels are permuted only within
+    a session: a session that re-arms often must not flatter the arm that flew more of it."""
+    def rounds(arm, n, rearms, engaged=None):
+        return [[arm, rearms, rearms if engaged is None else engaged] for _ in range(n)]
+    # Within each session follow matches control: no difference, whatever the pooled rates say.
+    same = {"a": rounds("follow", 4, 1) + rounds("control", 20, 1),
+            "b": rounds("follow", 20, 0) + rounds("control", 4, 0)}
+    w = sh.rearm_within_sessions(same, n_perm=500)["all"]
+    assert (w["follow"], w["follow_rounds"], w["control"], w["control_rounds"]) == (4, 24, 20, 24)
+    assert w["p"] == 1.0
+    # Follow rounds never re-arm, control rounds always do: separated beyond chance.
+    # A one-arm session adds nothing. The engaged column is judged on its own.
+    apart = {"a": rounds("follow", 10, 0) + rounds("control", 10, 1, engaged=0),
+             "c": rounds("follow", 6, 3)}
+    w = sh.rearm_within_sessions(apart, n_perm=2000)
+    assert w["all"]["follow_rounds"] == 10 and w["all"]["per_round_diff"] == -1.0 and w["all"]["p"] < 0.01
+    assert w["engaged"]["per_round_diff"] == 0.0 and w["engaged"]["p"] == 1.0
+    text = sh.report_by_arm(sh.summarise_by_arm([]) | {"within_sessions": w})
+    assert "Re-arms per round, all runs: follow 0 in 10 rounds, control 10 in 10 (-1.000 a round; p 0.000" in text
+    # rounds_of counts a round with no run, and puts each re-arm in the round it started in.
+    log = tmp_path / "w.log"
+    log.write_text(_line(0, "GOLDEN FOLLOW TRIAL: round 1 — follow arm")
+                   + _line(100, "GOLDEN FOLLOW TRIAL: round 2 — control arm"))
+    runs = [{"log": "w.log", "t0": ar._epoch(_line(150, "x")), "rearmed": True, "engaged": False}]
+    assert sh.rounds_of([str(log)], runs) == {"w.log": [["follow", 0, 0], ["control", 1, 0]]}
+
+
 def test_the_shipped_config_maps_every_logged_map_name_to_an_arena():
     arena_of, _, _ = ar.arenas_from_config("wingman/config.yaml")
     for name in ("STONE FOREST", "CRUCIBLE", "STORMBREAK", "ICEBOUND SNOW", "CRIMSON CANYON SUNRISE"):
         assert name in arena_of, name
+
+
+def test_a_release_logged_after_the_round_changed_still_closes_the_stretch(tmp_path):
+    """The follower's line carries the arm of the round it is logged in. On 2026-12-01 a follow
+    stretch engaged at 18:45:45 (round 9) and its release, "the resupply run is over", came at
+    18:47:34, 3 s into round 10, labelled [control]. Matched by label, the stretch stayed open
+    until the next engage 25 minutes later and read as a 1,604 s roll."""
+    lines = [_gp(10, 2, off_m=1100), _step(10, "follow", "engage", rel=-25), _roll(11, True),
+             _roll(14, False),
+             _step(119, "control", "release", reason="the resupply run is over"),
+             _gp(1600, 2, off_m=900), _step(1600, "control", "engage", rel=-17),
+             _step(1608, "control", "release", reason="the ring headed for is now 3")]
+    log = tmp_path / "wingman_late_release.log"
+    log.write_text("".join(lines), encoding="utf-8")
+    eps = sh.follow_episodes(str(log))
+    assert [(e["arm"], e["end"], e["t1"] - e["t0"]) for e in eps] == [
+        ("follow", "run_over", 109.0), ("control", "ring_changed", 8.0)]
+
+
+def test_a_round_that_ends_before_the_release_ends_the_stretch_at_its_last_step(tmp_path):
+    """At 02:38 on 2026-12-02 the follower steered for 23 s and the round ended; its release
+    ("the resupply run is over") came only when the next run started, minutes later, and the
+    stretch read 242 s. The next round's draw between two lines ends it at the last step."""
+    lines = [_trial(0, 1, "follow"), _gp(10, 2, off_m=1100), _step(10, "follow", "engage", rel=26),
+             _roll(11, True), _step(33, "follow", "follow", rel=12, reason="on-course"),
+             _trial(200, 2, "control"),
+             _step(252, "control", "release", reason="the resupply run is over")]
+    log = tmp_path / "wingman_round_end.log"
+    log.write_text("".join(lines), encoding="utf-8")
+    eps = sh.follow_episodes(str(log))
+    assert [(e["arm"], e["end"], e["t1"] - e["t0"], e["had_roll"]) for e in eps] == [
+        ("follow", "run_over", 23.0, True)]

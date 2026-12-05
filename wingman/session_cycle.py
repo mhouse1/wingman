@@ -89,3 +89,20 @@ class SessionCycle:
     def should_restart(self, finish_round_exit: bool) -> bool:
         """True when the session ended on the cycle's own stop."""
         return self.pending and finish_round_exit
+
+    def relaunch_for_reload(self, stop_requested: bool) -> bool:
+        """ADR 093 rev 2026-12-04: may the game's reload prompt end the session with a relaunch?
+
+        A fresh launch loads the update the prompt asks for, so the session exits
+        for ``make r`` to relaunch, as at the cycle's own stop. Not when:
+
+        - the cycle is off: no make loop is waiting on the exit code, or the
+          operator turned it off;
+        - no round has finished since this launch: the prompt came back after
+          a relaunch, which therefore did not load the update, and another
+          would loop;
+        - the operator's own ``z`` is pending: they asked to stop.
+        """
+        if not self.enabled or self.finished == 0:
+            return False
+        return self.pending or not stop_requested

@@ -96,7 +96,7 @@ _STR_LIST = Leaf(types=(list,), item_types=(str,))
 # ADR 173/186: what spends a special weapon; special_weapon.TRIGGERS is the same
 # tuple (tests/test_aimed_ability.py checks), kept here so the schema stays numpy-free.
 SPECIAL_WEAPON_TRIGGERS = ("incoming", "low_flares", "low_fuel", "gun_heat", "ready",
-                           "lead_aligned", "charged", "hold_to_empty")
+                           "lead_aligned", "charged", "hold_to_empty", "hold_for")
 _NUM_LIST = Leaf(types=(list,), item_types=NUMBER)
 _HSV = Leaf(types=(list,), item_types=(int,), length=3)
 
@@ -133,6 +133,8 @@ _JET_PROFILE = Section(children={
         "fuel_at": _num(0, 100),
         # lead_aligned (ADR 186): the colour of the ability's lead diamond.
         "lead": Leaf(types=(str,), choices=("green", "yellow")),
+        # hold_for (ADR 207): how long `q` is held, in seconds.
+        "hold_s": _num(0.1, 30),
     }, required=frozenset({"ability", "trigger"})),
     # Operator, 2026-11-16: the jet's auxiliary feature on `w` (was the wing
     # sweep), pressed once a life when the missile count reads `missiles_at` or
@@ -379,6 +381,8 @@ SCHEMA = Section(
                 # charged (ADR 199): the lit ring sectors at or above which it is
                 # pressed; 1 is any charge at all.
                 "charge_at": _int(1),
+                # hold_for (ADR 207): how long `q` is held, in seconds.
+                "hold_s": _num(0.1, 30),
             }, required=frozenset({"glyph", "trigger"}))),
             # ADR 186: an ability fired on its lead diamond.
             "aimed": Section(children={
@@ -1528,6 +1532,42 @@ SCHEMA = Section(
                     "kp": Leaf(types=NUMBER, minimum=0, default=0.6),
                     "min_hold_s": Leaf(types=NUMBER, minimum=0, default=0.15),
                     "max_hold_s": Leaf(types=NUMBER, minimum=0, default=0.8),
+                    # ADR 206 D1: engage only when the way via the path is at most this much
+                    # longer than straight to the path's re-arm point (m). inf is ADR 205's rule
+                    "max_detour_m": Leaf(types=NUMBER, minimum=0, default=500.0),
+                    # ADR 206 D1, held: let go once the aim is this far off the nose (deg);
+                    # over 180 turns it off (ADR 205's rule)
+                    "behind_deg": Leaf(types=NUMBER, minimum=0, maximum=360, default=90.0),
+                    # ADR 206 D5: the entry point counts as reached when the way flown between
+                    # two fixes passes within capture_m of it, not only a fix itself
+                    "capture_between_fixes": Leaf(types=(bool,), default=False),
+                    # ADR 206 D7: offer every golden path at the ring, not only the best one, and
+                    # take the one with the smallest detour
+                    "closest_path": Leaf(types=(bool,), default=False),
+                    # ADR 206 verdict (2026-12-04): false engages no golden path (D1 to D7);
+                    # the ring return (D8) flies alone
+                    "follow_paths": Leaf(types=(bool,), default=True),
+                    # ADR 206 D8: with no path engaged and no marker on screen, steer for the
+                    # ring site within ring_return_max_m (m), down toward its height only within
+                    # ring_return_descend_m (m) of it (Anomaly 017)
+                    "ring_return": Leaf(types=(bool,), default=False),
+                    "ring_return_max_m": Leaf(types=NUMBER, minimum=0, default=4000.0),
+                    "ring_return_descend_m": Leaf(types=NUMBER, minimum=0, default=1500.0),
+                    # ADR 206 D2: hand back this far along the path from its re-arm point (m);
+                    # 0 turns it off (ADR 205's rule)
+                    "rearm_handback_m": Leaf(types=NUMBER, minimum=0, default=300.0),
+                    # ADR 206 D3: the path's altitude, one nose pulse per flight-path sample
+                    "alt_tolerance_deg": Leaf(types=NUMBER, minimum=0, maximum=45, default=5.0),
+                    "alt_max_up_deg": Leaf(types=NUMBER, minimum=0, maximum=60, default=20.0),
+                    "alt_max_down_deg": Leaf(types=NUMBER, minimum=0, maximum=60, default=15.0),
+                    "alt_pulse_s": Leaf(types=NUMBER, minimum=0, maximum=2, default=0.5),
+                    "alt_min_gap_s": Leaf(types=NUMBER, minimum=0, default=3.0),
+                    # never down toward a path, or from a reading, under this (the HUD drops
+                    # the minus sign below 0 m)
+                    "alt_floor_m": Leaf(types=NUMBER, default=50.0),
+                    # ADR 206 D4: the follower also has the roll while the run seeks with
+                    # nothing on screen (no marker, no target, no marked objective)
+                    "roll_without_marker": Leaf(types=(bool,), default=False),
                 }),
             }),
             "steer_guard": Section(children={

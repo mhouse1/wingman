@@ -392,11 +392,35 @@ crops:
     - [0.9766, 0.0708]
   # The INVITE PLAYERS screen's title (2026-10-11 'v' screenshot). A click on a
   # lobby party slot's "+" opens it; ESC closes it.
+  # ADR 093 rev 2026-12-01: MetalStorm's "Update Required" dialog over the login
+  # screen (after the 2026-12-01 server maintenance). Its title; wingman ends the
+  # session and closes the game rather than clicking DOWNLOAD.
+  STALL_UPDATE_REQUIRED:
+    coords:
+    - [0.4, 0.405]
+    - [0.6, 0.449]
+    text: [UPDATEREQUIRED, UPDATEREQUIR, PDATEREQUIRED]
+  # ADR 093 rev 2026-12-04: the game's "NEW UPDATES AVAILABLE! ... RELOAD NOW"
+  # dialog over the lobby, raised mid-session (2026-12-04 16:48). Its title;
+  # wingman clicks nothing, closes the game and lets make r relaunch it, which
+  # loads the update.
+  STALL_UPDATE_RELOAD:
+    coords:
+    - [0.385, 0.43]
+    - [0.615, 0.468]
+    text: [NEWUPDATESAVAILABLE, UPDATESAVAILABLE, NEWUPDATESAVAIL]
   STALL_INVITE_PLAYERS:
     coords:
     - [0.0417, 0.0067]
     - [0.1484, 0.045]
     text: [INVITEPLAYERS, INVITEPLAY, VITEPLAYERS]
+  STALL_SELECT_GAME_MODE:
+    # 2026-12-04 15:57: REVEAL_ALL's blind second click landed on the lobby's
+    # mode tile above PLAY and opened this screen; ESC (BACK) closes it.
+    coords:
+    - [0.0417, 0.0067]
+    - [0.175, 0.045]
+    text: [SELECTGAMEMODE, GAMEMODE]
   STALL_MULTI_PLAYER:
     # 2026-11-02: the game moved the red X from the bottom party bar to the
     # PARTY panel at the right, the grey bar under INVITE TO PARTY
@@ -455,11 +479,17 @@ crops:
   # thresholded from the archived reference frame).
   # SILVER (ADR 196 D7): the same crate with a "+300 SILVER" card in the same
   # place stranded GAME_LOBBY for 15 min on 2026-11-19 05:14.
+  # IDEAL, MANEUVER: a "+1 IDEAL MANEUVERING TOKEN" card after a CHOOSE REWARDS
+  # pick stranded the lobby on 2026-12-04 18:00; the crop reads its first line
+  # as '+UIDEALMANEUVERINC'. TOKEN and '+': a "+225 TOKEN DOUBLERS" card did the
+  # same at 18:35 ('+225TOKENDOOUBIERS'). Every card label starts with "+N", so
+  # '+' catches the next reward type too: on 170 archived lobby, popup and
+  # blackout frames this crop read a '+' only on crate cards (11 frames).
   STALL_PARTS_CRATE:
     coords:
     - [0.0901, 0.325]
     - [0.2641, 0.3425]
-    text: [PARTS, UNIVERSAL, SILVER]
+    text: [PARTS, UNIVERSAL, SILVER, IDEAL, MANEUVER, TOKEN, '+']
   STALL_PARTS_CRATE_DISMISS:
     coords:
     - [0.6365, 0.5608]
@@ -717,7 +747,14 @@ special_weapon: {enabled: true, sectors: 16, min_lit_sectors: 14, min_lit_when_c
     # unknown_trigger, the icon stayed READY. The glyph scores 1.00 on the `v`
     # screenshot of 17:55:10, 0.46 or less against every other glyph (ADR 203).
     boost_hold: {glyph: test_screenshots/special_weapon/glyphs/boost_hold.png,
-      trigger: hold_to_empty, fuel_at: 0}},
+      trigger: hold_to_empty, fuel_at: 0},
+    # Operator, 2026-11-30 (the Lightning F.53, a jet climbing on a plume): "the
+    # special ability ... should be held down for 4 seconds". Held from READY for
+    # hold_s. Tapped under unknown_trigger, the icon dropped 1.5-6 s after the last
+    # tap, not on the next read. The glyph scores 1.00 on the `v` screenshot of 19:36:30, 0.24 or less
+    # against every other glyph (ADR 207).
+    vertical_boost: {glyph: test_screenshots/special_weapon/glyphs/vertical_boost.png,
+      trigger: hold_for, hold_s: 4.0}},
   # ADR 186: an ability fired on its lead (trigger lead_aligned). The diamond is
   # searched within search_px of the crosshair (px at 1200 high), counts from
   # min_score (the four diamonds of 2026-11-17 scored 0.79-0.83, nothing else in
@@ -2648,11 +2685,26 @@ terrain_service:
   # Design 020 Phase 7 (ADR 176, shadow): the chase's own pitch and roll command projected
   # through the height map on every steering tick, logged as STEERGUARD:. Flies nothing yet.
   steer_guard: {enabled: true, pitch_deg_s: 10, turn_deg_s: 12, decide_s: 3.0, max_fix_age_s: 2.0}
-  # Design 017 phase 5: GOLDENPATH: shadow lines, and ADR 205's follower flying resupply runs
-  # onto the best golden path in half the rounds (`golden_follow` tag; share 0 turns it off).
+  # Design 017 phase 5: GOLDENPATH: shadow lines, and the follower flying resupply runs onto
+  # the best golden path in half the rounds (`golden_follow` tag; share 0 turns it off).
+  # ADR 205's follower cost re-arms (11 in 111 follow rounds against 23 in 99, p 0.034), and
+  # was off from 05:10 to 07:10 on 2026-11-30. ADR 206's flies from then: only a path at most
+  # max_detour_m out of the way, handed back at the path's re-arm point, its altitude followed.
+  # ADR 206 D4 (2026-12-01): it also has the roll while the run seeks with nothing on screen.
+  # ADR 206 D5 (2026-12-01): a pass beside the entry point between two fixes reaches the path.
+  # ADR 206 D6 (2026-12-02): the roll tap doubled (kp 0.6 -> 1.2, max_hold_s 0.8 -> 1.2). The
+  # turn is about linear in tap time, and 0.6 corrected 14% of the heading error per fix.
+  # ADR 206 D7 (2026-12-02): every golden path at the ring is offered, not only the best, and
+  # the one with the smallest detour is taken (replayed: 459 of 819 runs engaged, against 160).
+  # ADR 206 D8 (2026-12-03, Anomaly 017): with no path engaged and no marker on screen, steer for
+  # the ring site and down toward its height, instead of the search circling blind above it.
+  # ADR 206 verdict (2026-12-04): golden paths off (follow_paths: false). Over 218 rounds since
+  # D8, the follow arm re-armed 49 times in 111 rounds against 79 in 107 (p 0.012), the loss in
+  # the runs a path engaged (24 against 62). The ring return stays in the trial alone.
   golden_paths:
     enabled: true
-    follow: {share: 0.5}
+    follow: {share: 0.5, roll_without_marker: true, capture_between_fixes: true,
+             kp: 1.2, max_hold_s: 1.2, closest_path: true, ring_return: true, follow_paths: false}
   # The game's map names (MATCH:) to their data. ICEBOUND = arctic-3 and STORMBREAK =
   # seastacks are inferred from the minimaps; a wrong pairing shows as weak-match fixes.
   # Variants share their day geometry (measured: under 0.02% of cells differ); ICEBOUND

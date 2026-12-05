@@ -69,6 +69,18 @@ def test_a_file_without_sites_takes_each_from_where_its_paths_rearmed(tmp_path):
     assert len(a.paths) == 2                              # the path at no site is dropped
     assert np.isnan(a.sites[0][0])                        # site 0 has no path, so no position
     assert a.sites[1] == pytest.approx((3000.0, 100.0))
+    assert a.site_alt(1) is None                          # and no height of its own
+
+
+def test_the_reading_carries_the_rings_own_height_from_the_file(tmp_path):
+    """ADR 206 D8 (revised 2026-12-03): the ring's height is its re-arms' median, [x, z, alt]."""
+    golden = GoldenPaths(_golden(tmp_path, [_east_path(3, 0, 0.7)],
+                                 sites=((3000.0, 0.0, 1164.0), (-3000.0, 0.0))))
+    for k, x in enumerate((-2100.0, -1800.0, -1500.0)):
+        golden.note_fix("TEST MAP", T0 + 1.5 * k, x, 50.0)
+    seen = golden.observe("TEST MAP", -1500.0, 50.0, 1620.0)
+    assert seen.ring == 0 and seen.ring_alt == pytest.approx(1164.0)
+    assert "1164" not in seen.log_text("TEST MAP")
 
 
 def test_the_ring_headed_for_is_the_nearest_one_ahead_not_the_nearest(tmp_path):

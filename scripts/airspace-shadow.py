@@ -188,8 +188,10 @@ def rounds_by_arm(paths: list) -> collections.Counter:
 def _end_kind(reason: "str | None") -> str:
     if reason is None:
         return "open"
-    if "m from the ring" in reason:
-        return "handback"
+    if "m from the ring" in reason or "re-arm point" in reason:
+        return "handback"           # the ring site's centre, or (ADR 206) the path's own re-arm point
+    if "no longer on the way" in reason:
+        return "off_way"            # ADR 206: the path's aim fell behind the aircraft
     if "ring headed for is now" in reason or "deg off the nose" in reason:
         return "ring_changed"       # the shadow named another ring, or (since keep_ring_deg) the ring fell behind
     if "resupply run is over" in reason:
@@ -227,17 +229,32 @@ def follow_episodes(path: str) -> list:
                     "on_side1": None if p1 is None else p1["on_side"],
                     "had_roll": roll_held(fol["roll"], first["t"], end_t) is not None})
 
+    round_starts = [t for t, _ in fol["arms"]]
+
+    def round_ended_since(t0: float, t1: float) -> bool:
+        k = bisect.bisect_right(round_starts, t0)
+        return k < len(round_starts) and round_starts[k] <= t1
+
     for s in fol["steps"]:
+        # A run cut short by the round's end logs its release only when the next run starts
+        # (02:38 on 2026-12-02: 23 s of steering read as 242 s). A new round's draw between two
+        # lines ends the stretch at its last step.
+        if cur is not None and round_ended_since(cur["steps"][-1]["t"], s["t"]):
+            close(cur["steps"][-1]["t"], "the round ended: the resupply run is over", cur["steps"][-1])
+            cur = None
+            if s["state"] == "release":
+                continue
         if s["state"] == "engage":
             if cur is not None:
                 close(s["t"], None, cur["steps"][-1])
             cur = {"steps": [s]}
+        elif cur is not None and s["state"] == "release":
+            # Whatever arm the release names: a line carries the arm of the round it is logged
+            # in, and a run's release can land after the next round's draw (2026-12-01 18:47:34).
+            close(s["t"], s["reason"], cur["steps"][-1])
+            cur = None
         elif cur is not None and s["arm"] == cur["steps"][0]["arm"]:
-            if s["state"] == "release":
-                close(s["t"], s["reason"], cur["steps"][-1])
-                cur = None
-            else:
-                cur["steps"].append(s)
+            cur["steps"].append(s)
     if cur is not None:
         close(cur["steps"][-1]["t"], None, cur["steps"][-1])
     return out
@@ -293,6 +310,60 @@ def summarise_by_arm(runs: list, rounds: "collections.Counter | None" = None) ->
                     "crash_near_roll": sum(1 for r in crashed
                                            if r["roll_gap_s"] is not None and r["roll_gap_s"] <= FOLLOW_NEAR_S)}
     out["unassigned_runs"] = sum(1 for r in runs if r["arm"] is None)
+    return out
+
+
+def rounds_of(logs: list, runs: list) -> dict:
+    """Each log's trial rounds in order, as [arm, re-arms, re-arms in runs the follower engaged].
+    A round with no resupply run counts, with none: the arm is drawn per round, runs or not."""
+    out = {}
+    for log in logs:
+        arms = parse_follow(log)["arms"]
+        out[os.path.basename(log)] = (arms, [[a, 0, 0] for _, a in arms])
+    for r in runs:
+        arms, rounds = out.get(r["log"], ([], []))
+        k = bisect.bisect_right([t for t, _ in arms], r["t0"]) - 1
+        if k >= 0 and r["rearmed"]:
+            rounds[k][1] += 1
+            rounds[k][2] += 1 if r["engaged"] else 0
+    return {log: rounds for log, (_, rounds) in out.items() if rounds}
+
+
+def rearm_within_sessions(sessions: dict, n_perm: int = 20000, seed: int = 1) -> dict:
+    """ADR 205 Validation 3: re-arms per round on each arm, for all runs and for the runs the
+    follower engaged. The arm is drawn per round, and a round's runs are not independent, so the
+    test permutes the arm labels across each session's rounds (the jet and the account change
+    between sessions) and gives a two-sided p. A run-level test read z +2.27 on 2026-11-28/29 when
+    the follower moved nothing; by rounds that was p 0.62. This read stopped the follow arm on
+    2026-11-30: 11 re-arms in 113 follow rounds against 23 in 99, p 0.030 (from 2026-11-29 06:16)."""
+    import random
+    rng = random.Random(seed)
+    sess = [rounds for rounds in sessions.values()
+            if {r[0] for r in rounds} >= set(ARMS)]          # a one-arm session says nothing
+    out = {}
+    for name, col in (("all", 1), ("engaged", 2)):
+        def diff(labelled):
+            tot = {a: [0, 0] for a in ARMS}
+            for arm, n in labelled:
+                if arm in tot:
+                    tot[arm][0] += n
+                    tot[arm][1] += 1
+            return tot, tot["follow"][0] / tot["follow"][1] - tot["control"][0] / tot["control"][1]
+        if not sess:
+            out[name] = None
+            continue
+        tot, obs = diff((r[0], r[col]) for rounds in sess for r in rounds)
+        hits = 0
+        for _ in range(n_perm):
+            labelled = []
+            for rounds in sess:
+                arms = [r[0] for r in rounds]
+                rng.shuffle(arms)
+                labelled += [(a, r[col]) for a, r in zip(arms, rounds, strict=True)]
+            hits += abs(diff(labelled)[1]) >= abs(obs) - 1e-12
+        out[name] = {"follow": tot["follow"][0], "follow_rounds": tot["follow"][1],
+                     "control": tot["control"][0], "control_rounds": tot["control"][1],
+                     "per_round_diff": round(obs, 3), "p": round(hits / n_perm, 3)}
     return out
 
 
@@ -413,6 +484,11 @@ def report_by_arm(s: dict) -> str:
                    + ", ".join(f"{arm} {n}" for arm, n in far.items()) + ".")
     if s["unassigned_runs"]:
         out.append(f"\n{s['unassigned_runs']} runs before any trial line (no arm).")
+    for name, w in (s.get("within_sessions") or {}).items():
+        if w is not None:
+            out.append(f"\nRe-arms per round, {name} runs: follow {w['follow']} in {w['follow_rounds']} rounds, "
+                       f"control {w['control']} in {w['control_rounds']} ({w['per_round_diff']:+.3f} a round; "
+                       f"p {w['p']:.3f}, arms permuted across rounds within each session).")
     return "\n".join(out)
 
 
@@ -423,14 +499,15 @@ def _m(v, unit="") -> str:
 def report_episodes(s: dict) -> str:
     out = ["| Stretches the follower engaged | Count | Median length, s | Reached the path leg "
            "| Off its aim point at the start, end (deg, medians) | Off the best path at the start, end (m, medians) "
-           "| Median closed, m | On the best heading at the end | Ended: handback / ring changed / run over / open |",
+           "| Median closed, m | On the best heading at the end | Ended: handback / ring changed / off the way / run over / open |",
            "|---|---|---|---|---|---|---|---|---|"]
     for name, g in s.items():
         e = g["ends"]
         out.append(f"| {name} | {g['episodes']} | {_m(g['median_s'])} | {_pct(g['path_leg'], g['episodes'])} | "
                    f"{_m(g['rel0'])}, {_m(g['rel1'])} | {_m(g['off0'])}, {_m(g['off1'])} (of {g['with_off']}) | "
                    f"{_m(g['closed'])} | {_pct(g['on_side1'], g['with_off'])} | "
-                   f"{e.get('handback', 0)} / {e.get('ring_changed', 0)} / {e.get('run_over', 0)} / "
+                   f"{e.get('handback', 0)} / {e.get('ring_changed', 0)} / {e.get('off_way', 0)} / "
+                   f"{e.get('run_over', 0)} / "
                    f"{e.get('open', 0) + e.get('other', 0)} |")
     return "\n".join(out)
 
@@ -451,6 +528,7 @@ def main() -> int:
     by_arm = None
     if args.by_arm:
         by_arm = summarise_by_arm(runs, rounds_by_arm(logs))
+        by_arm["within_sessions"] = rearm_within_sessions(rounds_of(logs, runs))
         by_arm["episodes"] = summarise_episodes([e for log in logs for e in follow_episodes(log)])
         print("\n" + report_by_arm(by_arm))
         print("\n" + report_episodes(by_arm["episodes"]))

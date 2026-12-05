@@ -19,7 +19,8 @@ def _flat(height=0.0):
     return HeightMap(np.full((1600, 1600), height, np.float32), 16.0, -12800.0)
 
 
-def _entry(rearm_t=100.0, crash_t=None, gap_at=None, alt=600.0, life=0, by_hand=False, extra_rearms=()):
+def _entry(rearm_t=100.0, crash_t=None, gap_at=None, alt=600.0, life=0, by_hand=False, extra_rearms=(),
+           held=False):
     """One log's extraction: a life flying east at 200 m/s, a tick every 1.5 s, re-arming at rearm_t."""
     ts = np.arange(40.0, 160.0, 1.5)
     if gap_at is not None:
@@ -28,7 +29,8 @@ def _entry(rearm_t=100.0, crash_t=None, gap_at=None, alt=600.0, life=0, by_hand=
     samples = np.column_stack([ts, x, np.zeros_like(ts), np.full_like(ts, alt), np.full_like(ts, life),
                                np.zeros_like(ts)])
     k = np.argmin(np.abs(ts - rearm_t))
-    rearms = np.array([[ts[k], x[k], 0.0, alt, float(by_hand)]] + [list(r) for r in extra_rearms])
+    rearms = np.array([[ts[k], x[k], 0.0, alt, float(by_hand), float(held)]]
+                      + [list(r) + [0.0] * (6 - len(r)) for r in extra_rearms])
     crashes = np.zeros((0, 5)) if crash_t is None else np.array([[crash_t, 0.0, 0.0, 0.0, 1.0]])
     return ("wingman_x.log", {"first_t": 0.0, "lives": 1,
                               "arenas": {"a": {"samples": samples, "crashes": crashes, "rearms": rearms}}})
@@ -85,6 +87,28 @@ def test_a_rearm_flown_by_hand_away_from_a_confirmed_site_is_kept_but_unconfirme
     rows = gp.candidates_for("a", [_entry(by_hand=True, extra_rearms=confirmed)], _flat())[0]
     hand = next(r for r in rows if r["manual"] and r["t"] > 50.0)
     assert hand["unconfirmed"] is False
+
+
+def test_hand_flown_rearms_on_one_weapon_make_a_ring_site_and_a_rack_switch_does_not():
+    """2026-12-01 03:46:50 and 03:47:42, Crimson Canyon: two re-arms by hand at a ring where wingman
+    had confirmed one. A re-arm needs a second within 1,200 m to make a site, and a hand-flown one
+    could not be it: a rack switch moves the count too. With the same weapon read across the rise
+    (`held`, airspace-record.py) it counts as wingman's own does."""
+    def entries(*rows):
+        return [("x.log", {"arenas": {"a": {"rearms": np.array(rows, dtype=float)}}})]
+    held = [(1.0, 3164.0, -2394.0, 400.0, 1.0, 1.0), (2.0, 3392.0, -2700.0, 430.0, 1.0, 1.0)]
+    unheld = [r[:5] + (0.0,) for r in held]
+    lone = (0.5, 3370.0, -2980.0, 483.0, 0.0, 0.0)                    # wingman's one re-arm there
+    assert len(gp.confirmed_sites("a", entries(*held))) == 1
+    assert gp.confirmed_sites("a", entries(*unheld)) == []
+    assert gp.confirmed_sites("a", entries(lone, unheld[0])) == []
+    site, = gp.confirmed_sites("a", entries(lone, held[0]))
+    assert site[3] == 2
+
+
+def test_a_hand_flown_rearm_on_one_weapon_is_not_marked_unconfirmed():
+    row, = gp.candidates_for("a", [_entry(by_hand=True, held=True)], _flat())[0]
+    assert row["verdict"] == "candidate" and row["manual"] and row["unconfirmed"] is False
 
 
 def test_any_way_out_takes_a_turn_where_the_climb_alone_would_hit():
@@ -159,9 +183,12 @@ def test_the_golden_file_carries_its_ring_sites_for_the_live_shadow(tmp_path):
     gp.write_golden(path, "a", rows, sites=[(10.0, 20.0, 1500.0, 4), (30.0, 40.0, 1600.0, 2)])
     with open(path) as fh:
         data = json.load(fh)
-    assert data["sites"] == [[10.0, 20.0], [30.0, 40.0]]
+    # ADR 206 D8 (revised 2026-12-03): each site carries its re-arms' median altitude, the ring's
+    # height for the ring return.
+    assert data["sites"] == [[10.0, 20.0, 1500.0], [30.0, 40.0, 1600.0]]
     arena = GoldenArena.from_json(data)
     assert arena.sites == ((10.0, 20.0), (30.0, 40.0)) and arena.best_at(1)["id"] == 0
+    assert arena.site_alt(0) == 1500.0 and arena.site_alt(1) == 1600.0 and arena.site_alt(2) is None
 
 
 def _run_log(tmp_path):
@@ -204,7 +231,7 @@ def test_a_cache_entry_from_before_runs_were_kept_loads_with_no_runs(tmp_path):
                                                "counts": {}, "manual": {}, "arenas": ["a"]}),
                         **{"samples:a": np.zeros((0, 6)), "crashes:a": np.zeros((0, 5)), "rearms:a": np.zeros((0, 4))})
     _, entry = gp.ar._load_cache(str(path))
-    assert entry["arenas"]["a"]["runs"].shape == (0, 3) and entry["arenas"]["a"]["rearms"].shape == (0, 5)
+    assert entry["arenas"]["a"]["runs"].shape == (0, 3) and entry["arenas"]["a"]["rearms"].shape == (0, 6)
 
 
 def test_run_outcomes_read_a_resupply_run_and_how_it_ended(tmp_path):

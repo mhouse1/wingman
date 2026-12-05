@@ -130,7 +130,7 @@ def analyzer():
         a.cleanup()
 
 
-def _hdg(analyzer, caplog, state, padlock):
+def _bt_field(analyzer, caplog, state, padlock, field):
     with open(CONFIG_PATH, encoding="utf-8") as f:
         bt_cfg = yaml.safe_load(f)["behavior_tree"]
     ctrl = MagicMock()
@@ -141,7 +141,11 @@ def _hdg(analyzer, caplog, state, padlock):
     lines = [r.getMessage() for r in caplog.records
              if r.getMessage().startswith("BT[") and "selected=" in r.getMessage()]
     assert len(lines) == 1
-    return re.search(r" hdg=(\S+)", lines[0]).group(1)
+    return re.search(rf" {field}=(\S+)", lines[0]).group(1)
+
+
+def _hdg(analyzer, caplog, state, padlock):
+    return _bt_field(analyzer, caplog, state, padlock, "hdg")
 
 
 def test_the_bt_line_carries_the_heading_in_battle(analyzer, caplog):
@@ -159,3 +163,13 @@ def test_no_heading_outside_battle_or_while_health_is_not_being_read(analyzer, c
     caplog.clear()
     analyzer._game_battle_alive = False
     assert _hdg(analyzer, caplog, GameState.GAME_BATTLE, False) == "n/a"
+
+
+def test_the_bt_line_carries_the_selected_weapon_in_manual_flight_too(analyzer, caplog):
+    """A re-arm flown by hand is found from the missile count, and a rack switch moves that count
+    too (2026-12-01 03:46 and 03:47, Crimson Canyon: two re-arms by hand at a ring the record never
+    learned). The weapon's name on the same line tells them apart (scripts/airspace-record.py)."""
+    assert _bt_field(analyzer, caplog, GameState.GAME_BATTLE_MANUAL, False, "wpn") == "-"   # not read yet
+    caplog.clear()
+    analyzer._weapon_name.note_text("AIM-54 Phoenix")
+    assert _bt_field(analyzer, caplog, GameState.GAME_BATTLE_MANUAL, False, "wpn") == "AIM-54_Phoenix"

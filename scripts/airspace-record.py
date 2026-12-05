@@ -24,6 +24,9 @@ Crash samples come from deaths whose DEATH CARD found no kill card (``wingman/ki
 the last fix within 4 s before the death, carried to the death along the last step, at the
 last clean altitude carried at its rate. Re-arm points are the last fix 3 to 6 s before
 ``RESUPPLY: confirmed ammo``, at the last clean altitude read before it (Design 020's method).
+A re-arm flown by hand is ``RESUPPLY: confirmed by hand`` (wingman/resupply.py HandRearmWatch,
+confirmed live in GAME_BATTLE_MANUAL since 2026-12-01), placed the same way from the first read of
+the risen count. A log written before the watch has its tick lines replayed through the same watch.
 
 Usage:
     uv run --active python scripts/airspace-record.py [LOG ...] [--since YYYY-MM-DD]
@@ -56,6 +59,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 from wingman.airspace import (Crash, HeightMap, Rearm, Sample, arena_keys,  # noqa: E402
                               build_record, mesh_check)
+from wingman.resupply import HandRearmWatch  # noqa: E402
 
 PRE_DEATH_S = 8.0
 BRACKET_S = 2.0
@@ -67,6 +71,10 @@ RESCUE_WINDOW_S = 3.0          # a rejected reading's altitude is kept if a clea
 RESCUE_AGREE_M = 150.0         # agrees within this (about 100 m/s of climb over 1.5 s)
 MAX_MISSILES = 12              # a missile count above this is a misread ('75' seen in manual flight)
 _RE_MISSILES = re.compile(r"\bmissiles=(\d+|None)")
+_RE_WEAPON = re.compile(r"\bwpn=(\S+)")   # the selected weapon on the same line, since 2026-12-01
+_RE_HAND = re.compile(r"RESUPPLY: confirmed by hand .*\brose=(\d+(?:\.\d+)?)s")
+HAND_WATCH_LINE = "RESUPPLY: hand re-arm watch on"
+HAND_SAME_S = 15.0             # a count rise found by hand this soon before a confirmed one is it
 REJECT_PAIR_S = 0.05          # the filter's warning and its PADLOCK line share a millisecond
 BATTLE = {"GAME_BATTLE", "GAME_BATTLE_MANUAL", "GAME_BATTLE_EJECT"}
 
@@ -107,12 +115,17 @@ class LogEvents:
         self.matches: list = []        # t
         self.rearms: list = []         # t
         self.missiles: list = []       # (t, count or None) from the BT[active] tick line
+        self.hand_rearms: list = []    # t a re-arm flown by hand rose, from its live line
+        self.hand_replayed: list = []  # the same, from the tick lines of a log written before the watch
+        self.hand_watch = False        # the log was written with the watch on
         self.first_t: "float | None" = None
 
 
 def parse_log(path: str) -> LogEvents:
     ev = LogEvents(path)
     reject_t = None
+    state = None
+    watch = HandRearmWatch()
     with open(path, errors="replace") as fh:
         for line in fh:
             if not _is_line(line):
@@ -141,6 +154,7 @@ def parse_log(path: str) -> LogEvents:
                 m = _RE_STATE.search(line)
                 if m:
                     ev.states.append((_epoch(line), m.group(1)))
+                    state = m.group(1)
             elif "RespawnLatency: OCR edge" in line:
                 t = _epoch(line)
                 m = _RE_EDGE.search(line)
@@ -151,11 +165,26 @@ def parse_log(path: str) -> LogEvents:
             elif "MATCH: " in line:
                 ev.matches.append(_epoch(line))
             elif "BT[active]: selected=" in line:
+                t = _epoch(line)
                 m = _RE_MISSILES.search(line)
+                count = None if not m or m.group(1) == "None" else int(m.group(1))
                 if m:
-                    ev.missiles.append((_epoch(line), None if m.group(1) == "None" else int(m.group(1))))
+                    ev.missiles.append((t, count))
+                w = _RE_WEAPON.search(line)
+                if w and (state != "GAME_BATTLE_MANUAL" or "respawn=True" in line):
+                    watch.reset()
+                elif w:
+                    rearm = watch.observe(count, None if w.group(1) == "-" else w.group(1), at=t)
+                    if rearm is not None:
+                        ev.hand_replayed.append(rearm.rose_at)
             elif "RESUPPLY: confirmed ammo" in line:
                 ev.rearms.append(_epoch(line))
+            elif "RESUPPLY: confirmed by hand" in line:
+                m = _RE_HAND.search(line)
+                if m:
+                    ev.hand_rearms.append(_epoch(line) - float(m.group(1)))
+            elif HAND_WATCH_LINE in line:
+                ev.hand_watch = True
             if ev.first_t is None:
                 ev.first_t = _epoch(line)
     _rescue_altitudes(ev.readings)
@@ -333,8 +362,10 @@ def extract(ev: LogEvents, arena_of: dict, life_base: int):
 
     # Design 020's ring sites: the last fix and altitude at least REARM_LEAD_S before the
     # confirmation, which lands on the climb-out. Read after the fix instead, the 11-18 to 11-26
-    # sites sat about 350 m above Design 020's at the same places.
-    for t, by_hand in [(t, False) for t in ev.rearms] + [(t, True) for t in manual_rearms(ev, tl)]:
+    # sites sat about 350 m above Design 020's at the same places. Wingman's confirmation comes
+    # about two reads (REARM_LEAD_S) after the first read of the new count, so a re-arm by hand,
+    # dated by that first read, is placed from REARM_LEAD_S after it.
+    for t, by_hand, held in hand_and_own_rearms(ev, tl):
         k = bisect.bisect_right(fix_t, t - REARM_LEAD_S) - 1
         if k < 0 or t - ev.fixes[k][0] > REARM_FIX_WINDOW_S:
             continue
@@ -343,7 +374,7 @@ def extract(ev: LogEvents, arena_of: dict, life_base: int):
         r = _nearest_clean(rt, ev.readings, tf, REARM_ALT_WINDOW_S)
         if arena is None or r is None:
             continue
-        out[arena]["rearms"].append(Rearm(tf, x, z, ev.readings[r][1], by_hand))
+        out[arena]["rearms"].append(Rearm(tf, x, z, ev.readings[r][1], by_hand, held))
     return out, counts, manual, tl.lives
 
 
@@ -368,6 +399,26 @@ def manual_rearms(ev: LogEvents, tl: Timeline) -> list:
                 out.append(last[2])            # the first read of the new count
             stable = (n, life)
         last = (n, life, t)
+    return out
+
+
+def hand_and_own_rearms(ev: LogEvents, tl: Timeline) -> list:
+    """[(t, by_hand, held)] for every re-arm, t as the placement above takes it.
+
+    Wingman's own are its confirmations. A re-arm flown by hand is `held` when HandRearmWatch
+    confirmed it: the log's live lines, or, for a log written before the watch, its tick lines
+    replayed through the same watch (wpn= from 2026-12-01; an older log holds none). t is the
+    first read of the risen count plus REARM_LEAD_S, where wingman's confirmation would be. The
+    other count rises in manual flight stay, not held, as paths but not ring sites: the watch saw
+    a rack switch, a respawn's full racks or a misread in them, or the log could not tell (a
+    weapon held on one name across the rise was not enough: 2026-12-01 06:57:45, a rocket pod's
+    falling count after a switch; 06:56:28, a respawn)."""
+    confirmed = ev.hand_rearms if ev.hand_watch else ev.hand_replayed
+    out = [(t, False, False) for t in ev.rearms]
+    out += [(t + REARM_LEAD_S, True, True) for t in confirmed]
+    for t in manual_rearms(ev, tl):
+        if not any(-HAND_SAME_S <= tc - t <= HAND_SAME_S for tc in confirmed):
+            out.append((t, True, False))
     return out
 
 
@@ -424,8 +475,10 @@ def _fmt_q(q: dict, unit: str = "m") -> str:
 CACHE_DIR = "test_screenshots/terrain/airspace-samples"
 CACHE_VERSION = 6               # 2: hand-flown re-arms; 3: re-arms carry `manual`; 4: nearest clean
                                 # altitude for a re-arm; 5: rejected readings with an agreeing altitude kept;
-                                # 6: resupply runs and their outcomes (runs, run_track)
-_COLUMNS = {"samples": 6, "crashes": 5, "rearms": 5,      # t,x,z,alt,life,manual | t,x,z,alt,age | t,x,z,alt,manual
+                                # 6: resupply runs and their outcomes (runs, run_track). Re-arms gained
+                                # `held` on 2026-12-01 with no bump: older logs carry no wpn=, so a
+                                # re-read would give 0, and _width pads their rows with 0
+_COLUMNS = {"samples": 6, "crashes": 5, "rearms": 6,      # t,x,z,alt,life,manual | t,x,z,alt,age | t,x,z,alt,manual,held
             "runs": 3, "run_track": 4}                     # t0,t_stop,outcome | run,t,x,z
 
 
@@ -445,8 +498,8 @@ def extract_log(path: str, arena_of: dict) -> "dict | None":
                                 dtype=np.float64).reshape(-1, 6),
             "crashes": np.array([(c.t, c.x, c.z, c.alt, c.fix_age_s) for c in d["crashes"]],
                                 dtype=np.float64).reshape(-1, 5),
-            "rearms": np.array([(r_.t, r_.x, r_.z, r_.alt, float(r_.manual)) for r_ in d["rearms"]],
-                               dtype=np.float64).reshape(-1, 5),
+            "rearms": np.array([(r_.t, r_.x, r_.z, r_.alt, float(r_.manual), float(r_.held))
+                                for r_ in d["rearms"]], dtype=np.float64).reshape(-1, 6),
             "runs": np.array(r["runs"], dtype=np.float64).reshape(-1, 3),
             "run_track": np.array(r["run_track"], dtype=np.float64).reshape(-1, 4)}
     return {"first_t": ev.first_t, "span": [ev.fixes[0][0], ev.fixes[-1][0]], "lives": lives,
@@ -643,7 +696,8 @@ def main(argv=None) -> int:
             dest["samples"] += [Sample(r[0], r[1], r[2], r[3], int(r[4]) + life_base, bool(r[5]))
                                 for r in d["samples"]]
             dest["crashes"] += [Crash(*r) for r in d["crashes"]]
-            dest["rearms"] += [Rearm(r[0], r[1], r[2], r[3], bool(r[4])) for r in d["rearms"]]
+            dest["rearms"] += [Rearm(r[0], r[1], r[2], r[3], bool(r[4]), len(r) > 5 and bool(r[5]))
+                               for r in d["rearms"]]
         life_base += int(entry["lives"])
     print("logs: " + ", ".join(f"{k} {notes[k]}" for k in ("parsed", "cached", "kept", "vanished") if notes[k])
           + " (kept: from the cache, the log since deleted)")

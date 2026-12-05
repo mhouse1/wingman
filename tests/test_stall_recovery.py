@@ -87,6 +87,10 @@ class TestStallGate:
         screen is identified by its title and the action is one ESC, the same
         ESC that already closed it once the ADR 093 ceiling passed.
 
+        STALL_SELECT_GAME_MODE (2026-12-04) meets it the same way: identified
+        by its title, closed with one ESC, its BACK. REVEAL_ALL's blind second
+        click opened it from the lobby's mode tile above PLAY.
+
         STALL_PARTS_CRATE (Anomaly 005, ADR 196 D7) meets it too: the screen
         is identified by its reward-card text, and the action is one click on
         the crate's '?' that opens a reward already owned and commits nothing.
@@ -100,7 +104,7 @@ class TestStallGate:
         targets = analyzer._stall_recovery_targets(GameState.GAME_LOBBY)
         assert set(targets) == {"STALL_PROFILE", "STALL_EXIT_TO_DESKTOP",
                                 "STALL_CHOOSE_REWARDS", "STALL_INVITE_PLAYERS",
-                                "STALL_PARTS_CRATE"}, \
+                                "STALL_SELECT_GAME_MODE", "STALL_PARTS_CRATE"}, \
             f"lobby blackout must open exactly these crops, got {targets}"
         for invasive in ("STALL_RETRY", "STALL_AIRCRAFT"):
             assert invasive not in targets, \
@@ -110,6 +114,14 @@ class TestStallGate:
         """Every button on that screen sends or cancels an invite."""
         src = Path("wingman/main.py").read_text(encoding="utf-8")
         branch = src[src.index('if crop == "STALL_INVITE_PLAYERS":'):]
+        branch = branch[:branch.index("return")]
+        assert "ctrl.press_escape(" in branch
+        assert "click_crop" not in branch
+
+    def test_select_game_mode_is_closed_with_escape_not_a_click(self):
+        """Its only button changes the queued mode; ESC is its BACK."""
+        src = Path("wingman/main.py").read_text(encoding="utf-8")
+        branch = src[src.index('if crop == "STALL_SELECT_GAME_MODE":'):]
         branch = branch[:branch.index("return")]
         assert "ctrl.press_escape(" in branch
         assert "click_crop" not in branch
@@ -876,6 +888,17 @@ class TestRewardCrateInALobbyBlackout:
 
     def test_the_label_reads_silver_crates(self):
         assert "SILVER" in load_config()["crops"]["STALL_PARTS_CRATE"]["text"]
+
+    def test_the_label_reads_maneuvering_token_crates(self):
+        """2026-12-04 18:00: a '+1 IDEAL MANEUVERING TOKEN' card stranded the lobby."""
+        text = load_config()["crops"]["STALL_PARTS_CRATE"]["text"]
+        assert "IDEAL" in text and "MANEUVER" in text
+
+    def test_the_label_reads_any_plus_card(self):
+        """2026-12-04 18:35: '+225 TOKEN DOUBLERS', the third card type to strand the
+        lobby. Every card label starts with '+N', so '+' covers the next one."""
+        text = load_config()["crops"]["STALL_PARTS_CRATE"]["text"]
+        assert "+" in text and "TOKEN" in text
 
     def test_the_silver_label_sits_in_the_crate_label_crop(self):
         """The fixture is rows 380-420, x 160-520 of the 05:14:59 frame; the

@@ -40,7 +40,10 @@ _INSIDE_BAND = (0.55, 0.78)
 _OUTSIDE_BAND = (1.22, 1.45)
 
 TRIGGERS = ("incoming", "low_flares", "low_fuel", "gun_heat", "ready", "lead_aligned",
-            "charged", "hold_to_empty")
+            "charged", "hold_to_empty", "hold_for")
+# Triggers that hold `q` down rather than tap it: hold_to_empty until the fuel reads
+# empty (ADR 203), hold_for for the row's `hold_s` seconds (ADR 207).
+HOLD_TRIGGERS = ("hold_to_empty", "hold_for")
 # Triggers the pursuit answers on its own pictures (aimed_ability.py), several
 # times a second, not the battle tick: the ability has to be aimed first (ADR 186).
 AIMED_TRIGGERS = ("lead_aligned",)

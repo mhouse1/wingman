@@ -138,19 +138,34 @@ RELATIONS:
 [REQUIREMENT]
 UID: SAF-001.4
 STATUS: Draft
-TITLE: A takeover by MANUAL_TAKEOVER_KEY holds until the round ends
+TITLE: A takeover by MANUAL_TAKEOVER_KEY holds until the round ends or Enter again
 STATEMENT: >>>
 When the operator presses MANUAL_TAKEOVER_KEY (Enter) in GAME_BATTLE,
 GAME_BATTLE_EJECT or GAME_BATTLE_MANUAL, wingman shall be in GAME_BATTLE_MANUAL
 whether or not it was commanding flight, and shall stay there through every
 respawn, without re-commanding flight, until the game state leaves the battle
-states or the operator presses the handback key (MISSION_J20_KEY, 'u'). When the
-operator presses it in GAME_STARTING, GAME_STARTING_STALLED or GAME_UNKNOWN,
-wingman shall start no mission for the coming round and shall enter
-GAME_BATTLE_MANUAL, under the same hold, when that round reaches GAME_BATTLE;
-the claim ends if the state reaches GAME_LOBBY, GAME_WAITING or GAME_END_B first.
+states, the operator presses the handback key (MISSION_J20_KEY, 'u'), or the
+operator presses MANUAL_TAKEOVER_KEY again in GAME_BATTLE_MANUAL; the handback
+by either key starts the mission. A press within half a second of the previous
+press is the key's auto-repeat and changes nothing. When the hold ends, the
+respawn return the takeover suspended is restored. When the
+operator presses it in GAME_UNKNOWN, wingman shall start no mission for the
+coming round and shall enter GAME_BATTLE_MANUAL, under the same hold, when that
+round reaches GAME_BATTLE; the claim ends if the state reaches GAME_LOBBY,
+GAME_WAITING or GAME_END_B first. A press in GAME_LOBBY, GAME_WAITING,
+GAME_STARTING or GAME_STARTING_STALLED is SAF-001.5's, whose hold hands the
+coming round to the operator the same way.
 <<<
 RATIONALE: >>>
+**Amended 2026-12-05 — a second Enter hands the aircraft back, and the hold's
+end restores the respawn return.** Operator, 2026-12-05: "pressing 'enter'
+should enter manual mode until 'enter' is pressed again"; manual still ends with
+the round. On 2026-12-05 the takeover's suspended respawn return outlived the
+hold twice (04:47:57 and 04:57:35): both following rounds started through
+GAME_UNKNOWN after a stalled Good Luck, where the health-alive restart is what
+starts the mission, and it read the suspension. Each life flew with no mission,
+straight across the map boundary.
+
 **Amended 2026-11-01 — Enter works from the countdown on, with no entry grace.**
 From 2026-10-30 to 2026-11-01, 24 of 73 Enter presses were dropped, and 21 of
 those were followed by another press within 20 s. 12 fell in the entry grace, 11
@@ -165,10 +180,56 @@ mode until the round exits, respawn should not kick it out of manual". Enter is
 the deliberate "I fly this round" key; i/j/k/l and the arrow keys keep SAF-001's
 return on respawn, so a reflexive grab still hands the aircraft back after a
 death and an unattended session does not need attending (the 2026-08-30
-experiment). In GAME_LOBBY and GAME_WAITING Enter is ordinary input (lobby chat).
+experiment). From GAME_LOBBY to GAME_STARTING_STALLED the game shows the lobby,
+and Enter there toggles lobby manual (SAF-001.5, amended 2026-12-01), which a
+battle turns into this hold.
 The handback key stays the operator's way out. Rounds flown this way carry
 manual_takeover_count above 0, and Design 018 charts them apart from wingman's
 own.
+<<<
+RELATIONS:
+- TYPE: Parent
+  VALUE: SAF-001
+
+[REQUIREMENT]
+UID: SAF-001.5
+STATUS: Draft
+TITLE: MANUAL_TAKEOVER_KEY in the lobby hands the operator the lobby
+STATEMENT: >>>
+When the operator presses MANUAL_TAKEOVER_KEY (Enter) in GAME_LOBBY,
+GAME_WAITING, GAME_STARTING or GAME_STARTING_STALLED (the states in which the
+game shows the lobby), wingman shall hold the lobby for the operator: in those
+states it shall click nothing and press no key, and shall still read the screen
+so that the game state follows a match the operator starts or cancels. The hold
+ends when the operator
+presses MANUAL_TAKEOVER_KEY again in any state outside the battle states, or
+presses MISSION_J20_KEY, MISSION_ACS_KEY or AUTO_MISSION_KEY. A press within
+half a second of the previous press is the key's auto-repeat and changes
+nothing. If the state reaches GAME_BATTLE while the hold is in place, the round
+is the operator's under SAF-001.4's hold.
+<<<
+RATIONALE: >>>
+Operator, 2026-11-30: "during game_lobby we may want to manually control the
+game ... if user presses 'enter' while in GAME_LOBBY it enters manual control,
+pressing 'enter' again resumes wingman automated control". In the lobby wingman
+clicks PLAY and READY, dismisses popups, presses ESC every 45 s, visits the
+squadron leaderboard, and treats an unrecognised screen as a stall to recover
+from, so an operator working the menus has every action contested. Detection
+continues while clicks stop, because a match the operator starts must still
+move the state machine to battle, where SAF-001.4 keeps the aircraft theirs.
+
+**Amended 2026-12-01 — every state that shows the lobby.** The hold first started
+in GAME_LOBBY alone, and its first live use failed. Twice the operator cancelled
+matchmaking and pressed Enter with the lobby on screen while the state machine
+still read GAME_STARTING, because ADR 102 waits for six PLAY reads. Each press
+became SAF-001.4's claim, the claim lapsed in GAME_LOBBY, and wingman clicked
+PLAY 3 s later. Three more presses in GAME_WAITING were ignored as chat. The
+operator goes by the screen, so the hold starts wherever the screen is the lobby.
+
+Enter is also the lobby chat key. A chat opened and sent with Enter toggles the
+hold twice and leaves wingman where it was; the log names each toggle. On the
+operator's desktop display Enter needs ctrl+alt (ADR 099), so typing there
+does not toggle it.
 <<<
 RELATIONS:
 - TYPE: Parent

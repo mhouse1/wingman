@@ -48,7 +48,7 @@ terrain from flight footage, with a survey mission to fly each arena in passes. 
 | Free-airspace record | Built offline, 2026-11-26: `wingman/airspace.py` and `scripts/airspace-record.py`, from 88 logs (2026-11-18 to 11-26). 25 to 31% of the canyon arenas trusted, 1% or less of the island arenas |
 | Planner query | Built and scored offline, 2026-11-26 (`AirspaceQuery`, `scripts/airspace-score.py`): it cannot gate paths yet. "Not known" is coverage, not terrain; the mesh's "ground" is the signal ("Phase 2 results") |
 | Golden paths | Accepted automatically and scored, 2026-11-27 (operator; "Automatic golden paths, scored"): 171 on four arenas, each scored by the chance of a clean re-arm from its side of its ring. Ring sites on the same four. Icebound got its first ring site and 6 candidates on 2026-11-27 (11:24 rebuild), Stormbreak a ring site with no candidates yet |
-| Path follower | Not built. Offline, 2026-11-27 ("Phase 5a"): taking the best-scoring side into the ring wingman chose re-armed cleanly more often on held-out days (z 2.83 within each ring); choosing the ring by score did not. In shadow since 2026-11-27 ("Phase 5b"): `GOLDENPATH:` names the ring a resupply run heads for, the best path into it and how far off the aircraft is. Offline, 2026-11-28 ("Phase 5b results"): 2 of 20 arrivals came in on the best path's heading; the ring is known 10 to 20 s out. Steering toward a point on the map built and checked offline, 2026-11-28 (`wingman/map_steer.py`, [ADR 205](../adr/205-fly-resupply-runs-onto-the-best-golden-path-as-a-trial.md) D1); the follower and its per-round trial (ADR 205 D2 and D3) built the same day (`wingman/golden_follow.py`, `GOLDENFOLLOW:` lines, share 0.5), first flown from the 2026-11-28 relaunch below |
+| Path follower | Not built. Offline, 2026-11-27 ("Phase 5a"): taking the best-scoring side into the ring wingman chose re-armed cleanly more often on held-out days (z 2.83 within each ring); choosing the ring by score did not. In shadow since 2026-11-27 ("Phase 5b"): `GOLDENPATH:` names the ring a resupply run heads for, the best path into it and how far off the aircraft is. Offline, 2026-11-28 ("Phase 5b results"): 2 of 20 arrivals came in on the best path's heading; the ring is known 10 to 20 s out. Steering toward a point on the map built and checked offline, 2026-11-28 (`wingman/map_steer.py`, [ADR 205](../adr/205-fly-resupply-runs-onto-the-best-golden-path-as-a-trial.md) D1); the follower and its per-round trial (ADR 205 D2 and D3) built the same day (`wingman/golden_follow.py`, `GOLDENFOLLOW:` lines, share 0.5), first flown from the 2026-11-28 relaunch below. **Off from 05:10 to 07:10 on 2026-11-30** ("Phase 5, flown"): once it moved the aircraft it cost re-arms, 11 in 111 follow rounds against 23 in 99 (p 0.034). Replaced by [ADR 206](../adr/206-follow-a-golden-path-only-when-it-is-on-the-way.md)'s follower, in the trial from 07:10: only a path at most 500 m out of the way, handed back at the path's re-arm point, its altitude followed. To 2026-12-01 it had the roll in 7 of 15 follow stretches, and moved the jet only then (4 of 7 reached the path leg). ADR 206 D4 (2026-12-01) also gives it the roll while a run seeks with nothing on screen, the case in 66 of the 157 ticks it was locked out |
 | 3D scene export | Built, 2026-11-26: `export_scene.py` writes the `.glb`, a top-down picture and a plotly page for each arena. No desktop 3D viewer is installed on VEDA |
 | Live view of the jet | Built, 2026-11-26: `make airspace-view` shows the jet flying through the scene in a browser, live from `wingman.log` or replayed from an archived log ("Seeing it in 3D") |
 
@@ -617,6 +617,45 @@ rejected re-arms.
   site that wingman's own confirmed re-arms mark (78 are), and ring sites come from confirmed re-arms
   only.
 - 9 of the 78 became candidates. Most failed the way-out rule.
+- **2026-12-01: a ring flown only by hand never became a site.** At 03:46:46 and 03:47:39 on Crimson
+  Canyon the operator re-armed twice by hand at a ring near (3,390, -2,800). Wingman had confirmed one
+  re-arm there in 118 on the arena, and a site needs two within 1,200 m, so the ring had no site and
+  no golden path (measured).
+  - **Fix:** the tick line now carries the selected weapon (`wpn=`, ADR 180's panel read).
+  - A hand-flown re-arm is `held` when one weapon name reads from 4.5 s before the count's rise to
+    3 s after it, on both sides; an OCR slip counts as the same name (`weapon_held`).
+  - A held re-arm counts toward ring sites as wingman's own does, and is not marked `unconfirmed`.
+  - Letting any hand-flown re-arm back a lone confirmed one was rejected: it would add 19 sites across
+    the arenas, several 1,800 to 2,800 m up.
+  - Logs before the change carry no name, so this ring needs one more re-arm there, by hand or by
+    wingman. With the two re-arms of 03:46 and 03:47 held, Crimson Canyon gains a site at
+    (3,390, -2,811) from 3 re-arms.
+- **2026-12-01, later: the name rule above was wrong; re-arms by hand are now confirmed live.** The
+  operator's session from 06:52 flew its first three rounds by hand with `wpn=` on the tick lines
+  (measured):
+  - The record already had the flight. The manual flight logged position fixes and altitudes as
+    wingman's own does (161 fixes and 168 altitudes in round 1), so only the re-arm confirmation was
+    missing.
+  - `weapon_held` passed 9 count rises. 5 were not re-arms: a switch to the rocket pod with its count
+    falling as it fired (06:57:45, 07:05:08, 07:11:16, 07:11:22), and a respawn's full racks
+    (06:56:28, "DIED ARMED"). One name either side of the rise did not tell them apart.
+  - **Fix:** `HandRearmWatch` (`wingman/resupply.py`) confirms a re-arm by hand as `MissileUrgency`
+    confirms wingman's own. A count read on 3 OCR reads must sit above the count last confirmed on
+    the same rack. The rack is the panel name: a different name on two reads is a new rack with no
+    count. An unread count, the respawn screen, or leaving GAME_BATTLE_MANUAL starts the watch over,
+    and a count over 12 (rocket pods) is no read.
+  - The re-arm is dated by its first read above the old count, not its confirmation: by hand it may
+    be fired at once (07:10:39, 1 rose to 6 and fell to 5; 3 confirmed 11 s later).
+  - It runs live in the BT tick and logs `RESUPPLY: confirmed by hand ammo= was= wpn= rose=`. That
+    is not `confirmed ammo`, so wingman's own re-arm counts and trials do not change.
+  - `scripts/airspace-record.py` takes those lines as `held` re-arms. A log written before the
+    watch (no `RESUPPLY: hand re-arm watch on` line) has its tick lines replayed through the same
+    class. The other count rises stay as unconfirmed paths.
+  - On the 06:52 log the watch confirmed 4: three within 210 to 610 m of existing Crimson Canyon
+    sites, and one at (3,527, -3,442), 490 m from wingman's lone re-arm at the ring above. With that
+    log, Crimson Canyon gains a sixth site at (3,448, -3,211).
+  - Not covered: a re-arm taken with the rocket pod selected, because its count is no read, as in
+    wingman's own rule.
 
 **The way-out rule stays the climb, and it binds because of how wingman flies (measured, all cuts with
 8 or more waypoints).**
@@ -830,6 +869,31 @@ is the trial that answers it. Its first piece, steering toward a point on the ma
 agreed in sign with the turn actually flown on 298 of 313 commands in the 15 s before a re-arm (95%;
 offline, 103 logs).
 
+### Phase 5, flown (2026-11-28 to 11-30): the follower costs re-arms
+
+[ADR 205](../adr/205-fly-resupply-runs-onto-the-best-golden-path-as-a-trial.md) flew the follower
+in a random half of the rounds over 19 logs. Its Verdict has the tables. In short, all measured:
+
+- Until 2026-11-29 06:16 the follower did not move the aircraft, and re-arms did not differ between
+  the arms (p 0.62, by rounds within sessions).
+- From then on, with the compass checked against the track, it did move the aircraft. Its stretches
+  reached the path leg twice as often as control's and ended nearer the path. Re-arms fell: 11 in
+  111 follow rounds against 23 in 99 control rounds (p 0.034). Crashes did not separate.
+- Most of the loss is on the leg to the entry point, the detour before the path begins.
+- Two defects: the aim stops at the path's re-arm end, which can lie 1 km or more short of the
+  ring, and then turns the jet back. And the path is followed in plan only, 500 m or more above it,
+  so the marker leaves the view.
+
+So the follow arm went off (`share: 0`) at 05:10. Phase 5a's gain from the best side, about 9
+points, is not worth a detour that loses more than that. Phase 6 waits as before.
+
+[ADR 206](../adr/206-follow-a-golden-path-only-when-it-is-on-the-way.md) is the next follower, in the
+trial from 07:10. It engages only a path at most 500 m out of the way and lets go once the path's aim
+falls behind. It hands back at the path's own re-arm point and follows the path's altitude.
+Replayed over the trial's 341 runs at a ring with a path (`scripts/airspace-follow.py`), it engages
+68 where ADR 205 engaged 228, at a median detour of 298 m against 1,166 m. It never aims behind on
+the path leg.
+
 ## Runs
 
 | Started | Run | Code state | Game | What it is for | Result |
@@ -848,6 +912,9 @@ offline, 103 logs).
 | 2026-11-28 05:34 | `make r3` (/iterate; acct3) | the same wingman code, plus the offline `airspace-shadow.py` ("Phase 5b results") | the same | More `GOLDENPATH:` lines on a third account | Up at 05:34:56 (pid 4081704). First match Crucible, Air Superiority, 05:35:18; Crucible's golden file read at 05:55:07 (18 paths, 3 ring sites). Gate for the offline script: lint clean, 4,964 passed, 1 failed (`test_shutdown_watchdog`, a full-suite-only timer count, passes alone 3 of 3; not touched by this change); the rerun passed, 4,965. **acct3 seldom flies a resupply run** (measured, to 07:05): 3 runs in 12 rounds and 46 lines, against 66 runs in 30 rounds on the 00:54 acct1 session. Its jet reads 4 missiles on most ticks and 0 on only 14, where acct1's read 2, and 0 on 1,267, so its lives end before the missiles run out (inferred). Golden files read live on Crucible, Countdown, Stone Forest (103 paths), Icebound Snow (pooled, 6 paths) and Stormbreak (no paths), with no read error. Ended at 08:23:42 by the operator's `z` in `GAME_STARTING` (`injected=False`): 26 rounds, 0 confirmed re-arms, 255 `GOLDENPATH:` lines (measured) |
 | 2026-11-28 08:23 | operator `make r1` (watched read-only) | plus `wingman/map_steer.py` and `scripts/airspace-steer.py` (offline; ADR 205 D1, not wired) | the same | The operator's own run | Started 15 s after the r3 stop. 2 rounds, no resupply run, no error; ended at 08:45:22 by the operator's `z` in `GAME_STARTING` (`injected=False`), and `:3` closed |
 | 2026-11-28 08:46 | `make r1` (/iterate; acct1) | the same as 08:23, before the follower | the same | Shadow and control data on acct1 while the follower is built | Up at 08:46:37 (pid 323348). Crimson Canyon's golden file read at 08:50:13. Ended at 09:32:05 by the operator's Backspace (standby, flying by hand): 7 rounds, 5 manual takeovers, 3 resupply runs, no re-arm, 39 `GOLDENPATH:` lines, no golden-path error (measured). The operator flew on in standby until MetalStorm exited at 10:22:39, and `:3` closed. Not relaunched |
+| 2026-11-30 07:35 | operator `make r2` loop (watched read-only by /iterate; their `make r` of 06:49 and `make r2` of 06:58 stopped before it) | ADR 206's follower at `share: 0.5` | the same | First session of ADR 206 | 15 rounds to 09:21, ended by the operator's `z` in GAME_STARTING. 3 engagements (2 follow, 1 control), detour 163 to 430 m; 2 altitude up pulses; no golden-follow error (measured). Both follow engagements were shot down by enemies; no run reached the path leg. Re-arms 0 in 8 follow rounds and 5 in 7 control rounds, none in engaged runs (ADR 206 table) |
+| 2026-11-30 11:21 | operator loops and short sessions to 18:09, then the operator's `make r1` loop from 18:34 (watched read-only by /iterate from 19:19) | ADR 206 as at 07:35; SAF-001.5 from 18:34 | the same | ADR 206 data | Two 30-round sessions (Lightning F.53) and five short ones. Pooled over the 9 ADR 206 logs: re-arms follow 7 in 47 rounds and control 9 in 38 (p 0.55); no golden-follow error. First live path legs: a down pulse on the path leg at 12:16:29, the -15 deg clamp at 14:41:24, and D2's handback at 15:52:21. **Entry-leg defect** (measured): the marker seek dived the jet between up pulses, 1,657 to 1,124 m under a path at 1,800 m (12:02:51 to 12:02:58). Fixed in the working tree at 19:52 (ADR 206 D3 revised); first flown from the 18:34 loop's relaunch after round 30 |
+| 2026-11-29 19:33 | operator `make r1` loop (watched read-only by /iterate from 2026-11-30 04:56) | the follower with the compass check (ADR 205), then from its relaunch after the 02:12 session the follow arm off (`share: 0`) | the same | The trial's later sessions, then the first session without the follow arm | Sessions at 19:33, 23:05 and 02:12 (J35 Draken on most rounds). The trial read over these and 8 earlier logs stopped the follow arm ("Phase 5, flown"). Next session's check: no `GOLDEN FOLLOW TRIAL:` line, `GOLDENPATH:` still logged |
 | 2026-11-27 05:33 | `make r1` (/iterate) | the same, plus scored automatic golden paths | the same | Relaunch | **A mistake:** the 05:32 `z` passes through `GAME_STARTING_STALLED` on the way out, and was read as a matchmaking timeout, so this relaunch went against the operator's stop. The operator pressed `z` again at 05:49:39 and it ended. Not relaunched |
 
 ## The full map

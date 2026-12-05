@@ -9,6 +9,7 @@ Usage: uv run pytest tests/test_tick_handlers.py -q
 import time
 from types import SimpleNamespace
 
+import pytest
 
 from wingman.analyzer import GameState
 from wingman.telemetry import TelemetrySignal, TelemetrySnapshot
@@ -54,12 +55,12 @@ class _CtrlStub:
         self.clicks.append(kw.get("region_name"))
 
 
-def _handler(analyzer, ctrl=None, **cfg):
+def _handler(analyzer, ctrl=None, lobby_manual=lambda: False, **cfg):
     base = {"waiting_fallback_min_elapsed_s": 0.0, "waiting_fallback_score_threshold": 2,
             "waiting_fallback_consecutive_required": 1, "waiting_fallback_diff_threshold": 0.08}
     base.update(cfg)
     return WaitingFallbackHandler(analyzer, ctrl or _CtrlStub(), base,
-                                  cancel_scan_interval_s=0.0)
+                                  cancel_scan_interval_s=0.0, lobby_manual=lobby_manual)
 
 
 class TestArming:
@@ -157,6 +158,17 @@ class TestPlayReclick:
         a = _AnalyzerStub(play_crop="READY", leave_pending=True)
         ctrl = _CtrlStub()
         h = _handler(a, ctrl, waiting_fallback_enabled=False, play_reclick_missed_interval=0.0)
+        h.on_state_change(GameState.GAME_WAITING)
+        h.tick(object(), GameState.GAME_WAITING)
+        assert ctrl.clicks == []
+
+    @pytest.mark.parametrize("crop", ["PLAY", "READY"])
+    def test_nothing_is_reclicked_during_lobby_manual(self, crop):
+        """SAF-001.5: the button on screen is the operator's to click."""
+        a = _AnalyzerStub(play_crop=crop)
+        ctrl = _CtrlStub()
+        h = _handler(a, ctrl, lobby_manual=lambda: True, waiting_fallback_enabled=False,
+                     play_reclick_missed_interval=0.0)
         h.on_state_change(GameState.GAME_WAITING)
         h.tick(object(), GameState.GAME_WAITING)
         assert ctrl.clicks == []

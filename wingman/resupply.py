@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 
 from .icon_steering import RingIcon
+from .weapon_name import same_weapon
 
 
 @dataclass(frozen=True)
@@ -603,6 +604,101 @@ class MissileUrgency:
 
     def snapshot(self, *, rearmed: bool = False, rearm_seen: bool = False) -> MissilePriority:
         return MissilePriority(self._missiles_spent, self._empty, rearmed, rearm_seen)
+
+
+@dataclass(frozen=True)
+class HandRearm:
+    was: int        # the count confirmed on the rack before the rise
+    now: int        # the count it rose to
+    weapon: str     # the rack's name as first read
+    rose_at: "float | None" = None  # `at` of the first read above `was` in the run that ended here
+
+
+class HandRearmWatch:
+    """Re-arms flown by hand (GAME_BATTLE_MANUAL), confirmed as MissileUrgency
+    confirms wingman's own: a count on `confirm_reads` OCR reads in a row, above
+    the count last confirmed on the same rack, both at most `max_count`.
+
+    Wingman knows its rack because it presses the switch itself. By hand the
+    operator does, so the rack is the weapon panel's name (ADR 180), and a new
+    rack starts with no count: another rack's count is not a re-arm (2026-12-01
+    06:57:45, a rocket pod's falling count read as one). The rack must stay
+    selected from the lower count to the higher one, so a rack refilled at the
+    ring and selected later is not dated to the switch.
+
+    - A name unread, or unlike the rack's on a single read (OCR slips such as
+      "KIM-ZE spew"), skips the read. A different name read twice running is a
+      new rack.
+    - An unread count forgets the rack's count: the count is unread through a
+      death, and the next life's full racks are not a re-arm (2026-12-01
+      06:56:28, a respawn read as one). The caller also resets on the respawn
+      screen and outside GAME_BATTLE_MANUAL.
+    - A count above `max_count` is no read, as in MissileUrgency: rocket pods
+      and the gun counter carry 70 and more.
+    - The re-arm is dated by its first read above the old count, not by the
+      confirmation: by hand the operator may fire the new missiles at once, and
+      the count that confirms comes later and further from the ring (2026-12-01
+      07:10:39, 1 rose to 6 and was fired to 5; 3 confirmed 11 s later).
+    """
+
+    def __init__(self, confirm_reads: int = 3, max_count: int = MISSILE_COUNT_MAX) -> None:
+        self._confirm_reads = max(1, int(confirm_reads))
+        self._max_count = int(max_count)
+        self.reset()
+
+    def reset(self) -> None:
+        self._rack: "str | None" = None
+        self._other: "str | None" = None    # a different name read once
+        self._confirmed: "int | None" = None
+        self._candidate: "int | None" = None
+        self._reads = 0
+        self._read_id = None
+        self._rose_at: "float | None" = None
+
+    def observe(self, ammo: "int | None", weapon: "str | None",
+                read_id: "int | None" = None, at: "float | None" = None) -> "HandRearm | None":
+        """One tick's count and weapon name, read at `at`; the re-arm it confirms, else None.
+
+        `read_id` as in MissileUrgency.observe: a count seen again under the same
+        id is one OCR read polled twice and does not advance the confirmation."""
+        if ammo is None:
+            self._confirmed = self._rose_at = None
+            self._candidate, self._reads = None, 0
+            return None
+        name = " ".join(str(weapon or "").replace("_", " ").split())
+        if not name:
+            return None
+        if self._rack is None or same_weapon(name, self._rack):
+            self._rack = self._rack or name
+            self._other = None
+        elif self._other is not None and same_weapon(name, self._other):
+            self._rack, self._other = name, None
+            self._confirmed = self._rose_at = None
+            self._candidate, self._reads = None, 0
+        else:
+            self._other = name
+            return None
+        ammo = int(ammo)
+        if ammo < 0 or ammo > self._max_count:
+            self._candidate, self._reads = None, 0
+            return None
+        if self._confirmed is None or ammo <= self._confirmed:
+            self._rose_at = None
+        elif self._rose_at is None:
+            self._rose_at = at
+        new_read = read_id is None or read_id != self._read_id
+        self._read_id = read_id
+        if ammo != self._candidate:
+            self._candidate, self._reads = ammo, 1
+        elif new_read:
+            self._reads += 1
+        if self._reads < self._confirm_reads or ammo == self._confirmed:
+            return None
+        was, rose_at = self._confirmed, self._rose_at
+        self._confirmed, self._rose_at = ammo, None
+        if was is not None and ammo > was:
+            return HandRearm(was, ammo, self._rack, rose_at)
+        return None
 
 
 def resupply_preempts(*, priority: MissilePriority,
