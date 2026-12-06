@@ -22,6 +22,7 @@ _SPEC.loader.exec_module(V)
 _GOOD_LUCK = "\n".join(V.POSITIVE_LOG_PATTERNS_REQUIRED)
 _LEGACY = "\n".join(V.EJECT_FLOWS["eject_and_dive"]["required"])
 _PURSUIT = "\n".join(V.EJECT_FLOWS["pursuit"]["required"])
+_ACS = "\n".join(V.EJECT_FLOWS["acs_handoff"]["required"])
 _LEGACY_END = "Controller: eject_and_dive complete"
 _PURSUIT_END = "Controller: pursue_and_engage — stopped externally (reason=respawn_detected)"
 
@@ -72,6 +73,21 @@ def test_neither_flow_present_fails_and_names_both():
     failures, _ = _run(_GOOD_LUCK)
     message = next(f for f in failures if "no complete eject flow" in f)
     assert "eject_and_dive" in message and "pursuit" in message
+
+
+def test_the_acs_handoff_passes_when_the_pursuit_is_stopped():
+    """2026-12-06: mission_acs handed the aircraft to pursuit on P1_040, before
+    the missiles ran out, and the replay's shutdown stopped it."""
+    failures, summary = _run(
+        _GOOD_LUCK, _ACS,
+        "Controller: pursue_and_engage — stopped externally (reason=shutdown)")
+    assert failures == []
+    assert summary["eject_flow_completed"] == ["acs_handoff"]
+
+
+def test_an_acs_handoff_without_the_pursuit_starting_fails():
+    failures, _ = _run(_GOOD_LUCK, V.EJECT_FLOWS["acs_handoff"]["required"][0], _PURSUIT_END)
+    assert any("no complete eject flow" in f for f in failures), failures
 
 
 def test_the_flows_do_not_borrow_each_others_markers():

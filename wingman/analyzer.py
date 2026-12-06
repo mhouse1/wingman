@@ -145,6 +145,19 @@ def battle_hud_evidence(health: "int | None", speed: "int | None",
 LOBBY_PLAY_RETRY_S = 10.0
 EVENT_REFRESH_RECHECK_S = 30.0
 
+# ADR 208: "Click to Continue" is looked for every CLICK_TO_INTERVAL_S, and
+# every CLICK_TO_FAST_INTERVAL_S once a battle's health readout has shown no
+# digits for CLICK_TO_FAST_AFTER_BLANK_S: the HUD goes when the round ends.
+CLICK_TO_INTERVAL_S = 5.0
+CLICK_TO_FAST_INTERVAL_S = 1.0
+CLICK_TO_FAST_AFTER_BLANK_S = 1.0
+
+# ADR 209: what the click-through reads on each frame after the last "Click to
+# Continue" page, in one parallel batch. Any of the lobby buttons means the
+# lobby is up.
+AFTER_ROUND_CROPS = ("PLAY", "READY", "UNREADY", "click_to", "FINAL_CONTINUE")
+LOBBY_BUTTONS = frozenset(("PLAY", "READY", "UNREADY"))
+
 # ADR 084: states where the FSM has lost the screen and a recovery action is
 # warranted. Deliberately EXCLUDES GAME_LOBBY / GAME_WAITING — unlike the popup
 # crops, these actions leave squads and close modals next to an "Exit" button,
@@ -1956,6 +1969,17 @@ class GameStateAnalyzer:
         so PLAY/READY is read and clicked within one OCR batch (about 0.3 s)
         rather than up to 1.3 s later.
         """
+        self._lobby_quick_scan_wake.set()
+
+    def offer_lobby_frame(self, frame) -> None:
+        """ADR 209: hand the lobby scan a frame that shows the lobby and start
+        its next cycle now. The click-through calls it once a fresh frame reads
+        PLAY, READY or UNREADY, so PLAY is clicked on that frame instead of on
+        the main loop's next one, up to 1.5 s older. The click itself, and every
+        rule that can hold it back, stay in the lobby scan."""
+        with self._click_to_frame_lock:
+            self._click_to_latest_frame = frame
+            self._click_to_frame_ts = time.time()
         self._lobby_quick_scan_wake.set()
 
     def claim_lobby_click(self) -> bool:
@@ -3877,14 +3901,31 @@ class GameStateAnalyzer:
                 self._background_ocr_running = False
                 return
 
+    def _click_to_scan_due(self, now: float, last_scan_ts: float) -> bool:
+        """ADR 208: whether the click_to poller looks this wake-up. Every
+        CLICK_TO_INTERVAL_S; sooner in a battle state whose health readout has
+        shown no digits for CLICK_TO_FAST_AFTER_BLANK_S (the round has ended,
+        or the aircraft is down)."""
+        if now - last_scan_ts >= CLICK_TO_INTERVAL_S:
+            return True
+        blank_since = self._health_no_digits_since
+        return (self.game_state in BATTLE_STATES and blank_since > 0.0
+                and now - blank_since >= CLICK_TO_FAST_AFTER_BLANK_S)
+
     def _run_click_to_in_background(self):
         """Poll for 'Click to Continue' on a low-frequency independent schedule.
 
-        Runs every 5 seconds in its own daemon thread so it never delays the
-        high-priority respawn/incoming OCR cycle.
+        Runs in its own daemon thread so it never delays the high-priority
+        respawn/incoming OCR cycle: every CLICK_TO_INTERVAL_S, and every
+        CLICK_TO_FAST_INTERVAL_S while the battle HUD is blank (ADR 208,
+        `_click_to_scan_due`).
         """
-        interval = 5.0
-        while not self._click_to_stop.wait(timeout=interval):
+        last_scan_ts = 0.0
+        while not self._click_to_stop.wait(timeout=CLICK_TO_FAST_INTERVAL_S):
+            now = time.time()
+            if not self._click_to_scan_due(now, last_scan_ts):
+                continue
+            last_scan_ts = now
             state = self.game_state
             if state in (GameState.GAME_UNKNOWN, GameState.GAME_STARTING, GameState.GAME_WAITING):
                 continue
@@ -5744,6 +5785,25 @@ class GameStateAnalyzer:
         except Exception as e:
             logger.warning("Analyzer: Play button scan failed: %s", e)
             return None
+
+    def read_after_round(self, frame) -> frozenset:
+        """ADR 209: the names of the `AFTER_ROUND_CROPS` a frame shows, read in
+        one parallel batch. No side effects: the lobby scan does its own reads
+        of the lobby buttons, with their bookkeeping, once the lobby is up."""
+        executor = self.ocr_executor
+        if executor is None or frame is None:
+            return frozenset()
+        try:
+            futures = {
+                crop: executor.submit(_process_text_region,
+                                      _crop_for_ocr(frame, self.crops[crop][:4]),
+                                      self.crops[crop].text or [])
+                for crop in AFTER_ROUND_CROPS if crop in self.crops
+            }
+            return frozenset(crop for crop, fut in futures.items() if fut.result(timeout=30)[0])
+        except Exception as e:
+            logger.warning("Analyzer: after-round read failed: %s", e)
+            return frozenset()
 
     def scan_region_for_leave(self, frame) -> bool:
         """Synchronously scan the LEAVE crop — the squad-leave confirmation

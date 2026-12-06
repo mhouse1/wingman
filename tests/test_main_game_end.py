@@ -1,15 +1,21 @@
 import logging
+import threading
 from types import SimpleNamespace
 
-from wingman.main import GAME_END_MAX_CLICKS, _click_through_game_end
+from wingman.main import (FINAL_CONTINUE_MAX_CLICKS, FINAL_CONTINUE_RECLICK_S,
+                          GAME_END_MAX_CLICKS, LOBBY_WAIT_S, _click_through_game_end,
+                          _OneAtATime)
 from wingman.round_performance import MAX_READS, PanelRead, RoundPerformance
 
 
 class _FakeController:
     def __init__(self):
         self.calls = []
+        self.second_click = threading.Event()
 
     def click_crop(self, coords, block=False, count=1, region_name=None):
+        if len(self.calls) == 1:
+            self.second_click.set()
         self.calls.append(
             {
                 "coords": coords,
@@ -20,24 +26,57 @@ class _FakeController:
         )
 
 
-def _analyzer(prompt_reads=(), continue_showing=False, events=None):
+def _analyzer(prompt_reads=(), continue_showing=False, events=None, after=None):
     """An analyzer whose prompt re-reads return `prompt_reads` in order, then
-    False. `events` collects FSM triggers."""
+    False. After the pages each frame shows CONTINUE while `continue_showing`
+    says so (True: one frame; a list: its reads in order), then the lobby.
+    `after` instead lists what each read after the pages shows, then the lobby.
+    `events` collects FSM triggers; `offered` the frames handed to the lobby
+    scan, each with the triggers fired by then."""
     reads = list(prompt_reads)
+    if after is None:
+        shows = [True] if continue_showing is True else list(continue_showing or [])
+        after = [{"FINAL_CONTINUE"} if shown else {"PLAY"} for shown in shows]
+    after = [frozenset(a) for a in after]
     events = [] if events is None else events
+    offered = []
     return SimpleNamespace(
         crops={"click_to": object(), "FINAL_CONTINUE": object(), "PLAY": object()},
         trigger_event=lambda name: events.append(name),
         scan_region_for_click_to=lambda _frame: reads.pop(0) if reads else False,
-        scan_region_for_final_continue=lambda _frame: continue_showing,
+        read_after_round=lambda _frame: after.pop(0) if after else frozenset({"PLAY"}),
+        offer_lobby_frame=lambda frame: offered.append((frame, list(events))),
         events=events,
+        offered=offered,
     )
 
 
-def _run(ctrl, analyzer, grab_frame=lambda: object(), **kw):
+class _Clock:
+    """A sleep that moves a clock on instead of waiting."""
+
+    def __init__(self):
+        self.now = 0.0
+        self.sleeps = []
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+    def __call__(self):
+        return self.now
+
+
+def _page_frames(ctrl):
+    """A grab whose frame is the number of clicks sent when it was grabbed: the
+    page it shows."""
+    return lambda: len(ctrl.calls)
+
+
+def _run(ctrl, analyzer, grab_frame=lambda: object(), clock=None, **kw):
+    clock = _Clock() if clock is None else clock
     _click_through_game_end(
         ctrl=ctrl, analyzer=analyzer, logger=logging.getLogger("test"),
-        settle_seconds=0.0, sleep_fn=lambda _seconds: None, grab_frame=grab_frame, **kw)
+        settle_seconds=0.0, sleep_fn=clock.sleep, clock=clock, grab_frame=grab_frame, **kw)
 
 
 def _regions(ctrl):
@@ -95,12 +134,16 @@ def test_every_read_is_of_a_fresh_frame():
     frames = iter(range(100))
     analyzer = _analyzer()
     analyzer.scan_region_for_click_to = \
-        lambda frame, _reads=[True, True, False]: (seen.append(frame), _reads.pop(0))[1]
-    analyzer.scan_region_for_final_continue = lambda frame: (seen.append(frame), True)[1]
+        lambda frame, _reads=[True, True, False, False]: (seen.append(frame), _reads.pop(0))[1]
+    analyzer.read_after_round = \
+        lambda frame, _reads=[{"FINAL_CONTINUE"}, {"PLAY"}]: (
+            seen.append(frame), frozenset(_reads.pop(0)))[1]
 
     _run(ctrl, analyzer, grab_frame=lambda: next(frames))
 
-    assert seen == [0, 1, 2, 3]            # three prompt re-reads, then CONTINUE
+    # Three prompt re-reads and the miss read again, then CONTINUE and the lobby.
+    assert seen == [0, 1, 2, 3, 4, 5]
+    assert _regions(ctrl) == ["click_to_continue"] * 3 + ["FINAL_CONTINUE"]
 
 
 def test_without_a_frame_only_the_first_click_goes_out():
@@ -185,21 +228,59 @@ def test_a_raising_on_complete_does_not_lose_the_lobby_transition():
 # -- the PERFORMANCE panel (operator, 2026-10-26) ------------------------------------
 
 def test_the_panel_is_read_after_the_first_click_and_handed_on():
-    """The first click brings the panel up; it is read before the second."""
+    """The first click brings the panel up; its frames are grabbed before the second."""
     ctrl = _FakeController()
     analyzer = _analyzer(prompt_reads=[True, False])
     reading = RoundPerformance(163, 1, 2, 0)
     reads, handed = [], []
 
     def _read(frame):
-        reads.append(len(ctrl.calls))
+        reads.append(frame)
         return PanelRead(reading, "1/2/0", "163")
 
-    _run(ctrl, analyzer, read_performance=_read, on_performance=handed.append)
+    _run(ctrl, analyzer, grab_frame=_page_frames(ctrl), read_performance=_read,
+         on_performance=handed.append)
 
-    assert reads == [1, 1], "two frames read alike, both between the first two clicks"
+    assert reads == [1, 1], "two frames read alike, both grabbed between the first two clicks"
     assert handed == [reading]
     assert _regions(ctrl) == ["click_to_continue"] * 2
+
+
+def test_the_second_click_does_not_wait_for_the_reads():
+    """ADR 208: the clicking waits for the reader's frames, not for its OCR. The
+    spare frame's read here waits for the second click; were the clicking waiting
+    on the read, the second click would never come."""
+    ctrl = _FakeController()
+    reading = RoundPerformance(163, 1, 2, 0)
+    seen_second_click = []
+
+    calls = []
+
+    def _read(_frame):
+        calls.append(_frame)
+        if len(calls) == 2:            # the spare: read only once the second click is out
+            seen_second_click.append(ctrl.second_click.wait(timeout=5.0))
+        return PanelRead(reading, "1/2/0", "163")
+
+    handed = []
+    _run(ctrl, _analyzer(prompt_reads=[True, False]), grab_frame=_page_frames(ctrl),
+         read_performance=_read, on_performance=handed.append)
+
+    assert seen_second_click == [True]
+    assert handed == [reading]
+
+
+def test_the_reading_is_booked_before_the_lobby():
+    """MissionStatsTracker books it against the round the lobby closes."""
+    ctrl = _FakeController()
+    events = []
+    reading = RoundPerformance(163, 1, 2, 0)
+
+    _run(ctrl, _analyzer(prompt_reads=[True, False], events=events),
+         read_performance=lambda _f: PanelRead(reading, "1/2/0", "163"),
+         on_performance=lambda r: events.append(("booked", r)))
+
+    assert events == [("booked", reading), "continue_clicked"]
 
 
 def test_a_panel_not_read_is_handed_on_as_none():
@@ -243,24 +324,24 @@ _READ = PanelRead(RoundPerformance(163, 1, 2, 0), "1/2/0", "163")
 _NO_KDA = PanelRead(None, "")
 
 
-def _reader(ctrl, first, later):
+def _reader(first, later):
     """Answers `first` for the first click's frames and `later` after it, noting
-    how many clicks had gone out at each read."""
+    the page of each frame read (frames from `_page_frames`)."""
     at = []
 
-    def _read(_frame):
-        at.append(len(ctrl.calls))
-        return first if len(ctrl.calls) == 1 else later
+    def _read(frame):
+        at.append(frame)
+        return first if frame == 1 else later
     return _read, at
 
 
 def test_an_unread_panel_is_looked_for_on_each_later_page_in_shadow(caplog):
     ctrl = _FakeController()
-    read, at = _reader(ctrl, first=_NO_KDA, later=_READ)
+    read, at = _reader(first=_NO_KDA, later=_READ)
     handed = []
 
     with caplog.at_level(logging.INFO):
-        _run(ctrl, _analyzer(prompt_reads=[True, True, False]),
+        _run(ctrl, _analyzer(prompt_reads=[True, True, False]), grab_frame=_page_frames(ctrl),
              read_performance=read, on_performance=handed.append)
 
     assert at == [1] * MAX_READS + [2, 3], "every frame after click 1, then pages 2 and 3"
@@ -273,9 +354,10 @@ def test_an_unread_panel_is_looked_for_on_each_later_page_in_shadow(caplog):
 
 def test_a_read_panel_is_not_looked_for_again():
     ctrl = _FakeController()
-    read, at = _reader(ctrl, first=_READ, later=_READ)
+    read, at = _reader(first=_READ, later=_READ)
 
-    _run(ctrl, _analyzer(prompt_reads=[True, True, False]), read_performance=read)
+    _run(ctrl, _analyzer(prompt_reads=[True, True, False]), grab_frame=_page_frames(ctrl),
+         read_performance=read)
 
     assert at == [1, 1]
 
@@ -289,15 +371,16 @@ def test_the_frames_read_are_kept_with_what_was_read():
         names.append(name)
 
     ctrl = _FakeController()
-    read, _ = _reader(ctrl, first=_READ, later=_READ)
-    _run(ctrl, _analyzer(prompt_reads=[True, False]), read_performance=read, save_frame=keep)
+    read, _ = _reader(first=_READ, later=_READ)
+    _run(ctrl, _analyzer(prompt_reads=[True, False]), grab_frame=_page_frames(ctrl),
+         read_performance=read, save_frame=keep)
     assert [n.split("_", 2)[2] for n in names] == ["p1_f1_read-163-1-2-0"]
 
     names.clear()
     ctrl = _FakeController()
-    read, _ = _reader(ctrl, first=_NO_KDA, later=_NO_KDA)
-    _run(ctrl, _analyzer(prompt_reads=[True, True, False]), read_performance=read,
-         save_frame=keep)
+    read, _ = _reader(first=_NO_KDA, later=_NO_KDA)
+    _run(ctrl, _analyzer(prompt_reads=[True, True, False]), grab_frame=_page_frames(ctrl),
+         read_performance=read, save_frame=keep)
     assert [n.split("_", 2)[2] for n in names] == [
         f"p1_f{k}_nokda" for k in range(1, MAX_READS + 1)] + ["p2_nokda", "p3_nokda"]
     assert len({n.split("_p")[0] for n in names}) == 1, "one stamp for the round"
@@ -309,11 +392,12 @@ def test_no_round_waiting_reads_nothing(caplog):
     """A second click-through of the same end screens, started by ADR 087's lobby
     scan: nothing is read, booked or saved, and no ROUND PERFORMANCE line goes out."""
     ctrl = _FakeController()
-    read, at = _reader(ctrl, first=_NO_KDA, later=_READ)
+    read, at = _reader(first=_NO_KDA, later=_READ)
     handed, names = [], []
 
     with caplog.at_level(logging.INFO):
-        _run(ctrl, _analyzer(prompt_reads=[True, True, False]), read_performance=read,
+        _run(ctrl, _analyzer(prompt_reads=[True, True, False]), grab_frame=_page_frames(ctrl),
+             read_performance=read,
              on_performance=handed.append, save_frame=lambda _f, n: names.append(n),
              round_awaits=lambda: False)
 
@@ -325,11 +409,11 @@ def test_no_round_waiting_reads_nothing(caplog):
 
 def test_a_round_waiting_is_read():
     ctrl = _FakeController()
-    read, at = _reader(ctrl, first=_READ, later=_READ)
+    read, at = _reader(first=_READ, later=_READ)
     handed = []
 
-    _run(ctrl, _analyzer(prompt_reads=[True, False]), read_performance=read,
-         on_performance=handed.append, round_awaits=lambda: True)
+    _run(ctrl, _analyzer(prompt_reads=[True, False]), grab_frame=_page_frames(ctrl),
+         read_performance=read, on_performance=handed.append, round_awaits=lambda: True)
 
     assert (at, handed) == ([1, 1], [_READ.reading])
 
@@ -359,3 +443,132 @@ def test_a_podium_that_outlasts_three_frames_still_leaves_the_panel_to_read():
 
     assert handed == [_READ.reading]
     assert [n.split("_", 2)[2] for n in names] == ["p1_f4_read-163-1-2-0"]
+
+
+# -- ADR 209: GAME_END_B ends when the lobby is seen ---------------------------------
+
+def test_the_frame_that_shows_the_lobby_goes_to_the_lobby_scan_after_the_transition():
+    ctrl = _FakeController()
+    frames = iter(range(100))
+    analyzer = _analyzer(after=[{"FINAL_CONTINUE"}, set(), set(), {"READY"}])
+
+    _run(ctrl, analyzer, grab_frame=lambda: next(frames))
+
+    # Frames 0 and 1: the prompt's miss and its re-read; 2 to 5 after the pages.
+    assert analyzer.offered == [(5, ["continue_clicked"])], \
+        "frame 5 read READY; the lobby scan gets it once the FSM is in GAME_LOBBY"
+    assert _regions(ctrl) == ["click_to_continue", "FINAL_CONTINUE"]
+
+
+def test_the_state_stays_until_the_lobby_shows():
+    """The FSM said GAME_LOBBY while the end screens were still up whenever a
+    click-through ended early, and only ADR 087's 5 s rescue noticed."""
+    ctrl = _FakeController()
+    events = []
+    analyzer = _analyzer(events=events,
+                         after=[{"FINAL_CONTINUE"}] + [set()] * 10 + [{"PLAY"}])
+    reads_left = []
+    original = analyzer.read_after_round
+
+    def _read(frame):
+        reads_left.append(list(events))
+        return original(frame)
+    analyzer.read_after_round = _read
+
+    _run(ctrl, analyzer)
+
+    assert all(seen == [] for seen in reads_left), "no transition while watching"
+    assert events == ["continue_clicked"]
+
+
+def test_continue_is_clicked_again_only_after_the_recheck():
+    """2026-12-05/06: the frames ADR 208 saved a second after each click all
+    showed the scoreboard fading out, and PLAY came no sooner for the re-click."""
+    ctrl = _FakeController()
+    kept = []
+    analyzer = _analyzer(after=[{"FINAL_CONTINUE"}] * 12)
+
+    _run(ctrl, analyzer, save_end_screen=lambda _f, name: kept.append(name))
+
+    assert _regions(ctrl) == ["click_to_continue", "FINAL_CONTINUE", "FINAL_CONTINUE"], \
+        f"12 reads 0.3 s apart: a second click {FINAL_CONTINUE_RECLICK_S} s after the first"
+    assert [n.split("_", 2)[2] for n in kept] == ["continue_after_1"]
+    assert analyzer.events == ["continue_clicked"]
+
+
+def test_with_no_lobby_in_time_the_lobby_scan_takes_over(caplog):
+    """A popup over the lobby (PILOT LEVEL UP, a quest reward) is the lobby
+    scan's popup batch's to clear, as it was before ADR 209."""
+    ctrl = _FakeController()
+    clock = _Clock()
+    analyzer = _analyzer(after=[{"FINAL_CONTINUE"}] * 200)
+
+    with caplog.at_level(logging.WARNING):
+        _run(ctrl, analyzer, clock=clock)
+
+    assert _regions(ctrl).count("FINAL_CONTINUE") == FINAL_CONTINUE_MAX_CLICKS
+    assert f"no lobby {LOBBY_WAIT_S:.0f}s after the pages" in caplog.text
+    assert LOBBY_WAIT_S <= clock.now < LOBBY_WAIT_S + 1.0
+    assert analyzer.events == ["continue_clicked"]
+    assert analyzer.offered == []
+
+
+def test_a_prompt_read_once_missing_is_read_again():
+    """2026-12-05/06: one missed read ended the pages in 3 of 57 rounds with the
+    end screens still up; they took 26 to 81 s from the prompt to PLAY, against a
+    median of 16 s."""
+    ctrl = _FakeController()
+    analyzer = _analyzer(prompt_reads=[True, False, True, False, False])
+
+    _run(ctrl, analyzer)
+
+    assert _regions(ctrl) == ["click_to_continue"] * 3
+
+
+def test_a_prompt_that_comes_back_after_the_pages_is_clicked():
+    ctrl = _FakeController()
+    analyzer = _analyzer(after=[{"click_to"}, {"FINAL_CONTINUE"}, {"PLAY"}])
+
+    _run(ctrl, analyzer)
+
+    assert _regions(ctrl) == ["click_to_continue", "click_to_continue", "FINAL_CONTINUE"]
+
+
+def test_the_prompt_clicks_stay_within_the_cap():
+    ctrl = _FakeController()
+    analyzer = _analyzer(prompt_reads=[True] * GAME_END_MAX_CLICKS,
+                         after=[{"click_to"}] * 5)
+
+    _run(ctrl, analyzer)
+
+    assert _regions(ctrl) == ["click_to_continue"] * GAME_END_MAX_CLICKS
+
+
+def test_nothing_is_clicked_on_a_frame_that_shows_the_lobby():
+    """CONTINUE's click point lies inside the PLAY and READY crops."""
+    ctrl = _FakeController()
+    analyzer = _analyzer(after=[{"FINAL_CONTINUE", "PLAY"}])
+
+    _run(ctrl, analyzer)
+
+    assert _regions(ctrl) == ["click_to_continue"]
+
+
+def test_one_click_through_at_a_time():
+    """2026-12-05/06: ADR 087's rescue started a second click-through over a
+    running one, and CONTINUE was clicked twice 15 ms apart."""
+    release = threading.Event()
+    ran = []
+    runner = _OneAtATime("click-through")
+
+    def _target(tag):
+        ran.append(tag)
+        release.wait(timeout=5.0)
+
+    assert runner.start(_target, args=("first",))
+    assert not runner.start(_target, args=("second",))
+    release.set()
+    runner._thread.join(timeout=5.0)
+    assert runner.start(_target, args=("third",))
+    runner._thread.join(timeout=5.0)
+    assert ran == ["first", "third"]

@@ -31,7 +31,7 @@ from .controller_config import ControllerConfig
 from .controller import Controller, REGION_CLICK_TO_CONTINUE, set_focus_guard
 from .close_button import GenericCloseRecovery, click_region
 from .crop_region import CropCoords
-from .analyzer import GameStateAnalyzer, POPUP_DISMISS_STATES
+from .analyzer import GameStateAnalyzer, LOBBY_BUTTONS, POPUP_DISMISS_STATES
 from .state import GameState, GameEvent, BATTLE_STATES
 from .config_local import (local_path as local_config_path, merge as merge_config,
                            overlay_keys, read_overlay)
@@ -145,18 +145,43 @@ FINISH_ROUND_SETTLE_S = 3.0
 GAME_END_MAX_CLICKS = 7
 GAME_END_CLICK_INTERVAL_S = 0.5
 
+# ADR 209 (supersedes ADR 208 D1): after the last "Click to Continue" page the
+# click-through watches fresh frames every LOBBY_POLL_S until one shows the
+# lobby, at most LOBBY_WAIT_S. CONTINUE is clicked when first seen and again only
+# if it still shows FINAL_CONTINUE_RECLICK_S after the last click, at most
+# FINAL_CONTINUE_MAX_CLICKS times. ADR 208 clicked again after 1 s: on
+# 2026-12-05/06 every frame it saved showed the scoreboard fading out, and PLAY
+# came no sooner (median 7.1 s re-clicked against 7.6 s with one click).
+LOBBY_POLL_S = 0.3
+LOBBY_WAIT_S = 12.0
+FINAL_CONTINUE_RECLICK_S = 3.0
+FINAL_CONTINUE_MAX_CLICKS = 3
+# ADR 209: a prompt read that misses is read again this long later before the
+# pages are taken as done. One miss ended them on 2026-12-05/06 while the end
+# screens were still up, in 3 of 57 rounds; those took 26, 62 and 81 s from the
+# prompt to PLAY, against a median of 16 s.
+PROMPT_RECHECK_S = 0.3
+# Where the frames of a CONTINUE clicked again are kept.
+END_SCREEN_DIR = "test_screenshots/end_screens"
+
+# ADR 208: the longest the clicking waits for the PERFORMANCE reader to have its
+# frames, and for its reading to be booked before the lobby.
+PANEL_WAIT_S = 15.0
+PANEL_BOOK_WAIT_S = 10.0
+
 
 def _note_round_performance(read_performance, grab_frame, sleep_fn, on_performance, logger,
-                            save_frame=None, stamp=""):
+                            save_frame=None, stamp="", on_ready=None):
     """Read the PERFORMANCE panel the first click brings up, log the round's
     figures and hand them to `on_performance` (None when they were not read).
-    Returns them.
+    Returns them. `on_ready()` fires once the reader no longer needs the screen
+    (ADR 208, `read_round`).
 
     AI-005-1: an unread round's line says why, with what OCR returned on each
     frame. With `save_frame`, a read round keeps the first frame that read its
     figures (the corpus's check on accuracy) and an unread one every frame read."""
     try:
-        reading, reads = read_round(read_performance, grab_frame, sleep_fn)
+        reading, reads = read_round(read_performance, grab_frame, sleep_fn, on_ready=on_ready)
     except Exception:
         logger.exception("ROUND PERFORMANCE: read failed")
         reading, reads = None, []
@@ -279,21 +304,130 @@ def _note_squadron_ranking(reading, why: str, navigation, logger, record, save_f
         save_frame(frame, name)
 
 
+class _PanelReading:
+    """ADR 208: the round's PERFORMANCE panel, read on a thread of its own. The
+    clicking waits only until the reader has its frames (`wait_for_frames`);
+    the reading is booked before the lobby (`wait_for_booking`), and later
+    pages are looked at in shadow only once it is known to have failed."""
+
+    def __init__(self, read_performance, grab_frame, sleep_fn, on_performance, logger,
+                 save_frame, stamp):
+        self._args = (read_performance, grab_frame, sleep_fn, on_performance, logger)
+        self._read_performance = read_performance
+        self._save_frame = save_frame
+        self._stamp = stamp
+        self._logger = logger
+        self._frames_taken = threading.Event()
+        self._booked = threading.Event()
+        self._unread = False
+        self._thread = threading.Thread(target=self._run, name="round-performance",
+                                        daemon=True)
+
+    def start(self) -> "_PanelReading":
+        self._thread.start()
+        return self
+
+    def _run(self):
+        try:
+            self._unread = _note_round_performance(
+                *self._args, save_frame=self._save_frame, stamp=self._stamp,
+                on_ready=self._frames_taken.set) is None
+        finally:
+            self._frames_taken.set()
+            self._booked.set()
+
+    def wait_for_frames(self, timeout: float) -> None:
+        if not self._frames_taken.wait(timeout):
+            self._logger.warning("ROUND PERFORMANCE: the reader still had no frames after "
+                                 "%.0fs; clicking on (ADR 208)", timeout)
+
+    def wait_for_booking(self, timeout: float) -> None:
+        if not self._booked.wait(timeout):
+            self._logger.warning("ROUND PERFORMANCE: not booked %.0fs after the last click "
+                                 "(ADR 208)", timeout)
+
+    def known_read(self) -> bool:
+        return self._booked.is_set() and not self._unread
+
+    def look_at_later_pages(self, pages) -> None:
+        """AI-005-1's shadow look, for a round whose panel was not read."""
+        if not (self._booked.is_set() and self._unread):
+            return
+        for page, frame in pages:
+            _look_for_the_panel(self._read_performance, frame, page, self._save_frame,
+                                self._stamp, self._logger)
+
+
+def _watch_for_the_lobby(ctrl, analyzer, logger, grab_frame, sleep_fn, clock,
+                         prompt_clicks_left, save_frame, stamp):
+    """ADR 209: after the pages, read fresh frames `LOBBY_POLL_S` apart until one
+    shows a lobby button, and return that frame; None after `LOBBY_WAIT_S`.
+
+    Meanwhile a "Click to Continue" prompt that comes back is clicked (up to
+    `prompt_clicks_left`), and CONTINUE is clicked when first seen and again
+    only once `FINAL_CONTINUE_RECLICK_S` has passed since its last click, at most
+    `FINAL_CONTINUE_MAX_CLICKS`. A frame showing CONTINUE when it is clicked
+    again is kept with `save_frame`. Every click is on a frame that does not
+    show the lobby: CONTINUE's click point lies inside the PLAY and READY crops.
+    """
+    started = clock()
+    continue_clicks = 0
+    last_continue = None
+    while True:
+        frame = grab_frame()
+        if frame is None:
+            return None
+        seen = analyzer.read_after_round(frame)
+        if seen & LOBBY_BUTTONS:
+            logger.info("End-of-round: lobby seen (%s) %.1fs after the pages (ADR 209)",
+                        "/".join(sorted(seen & LOBBY_BUTTONS)), clock() - started)
+            return frame
+        now = clock()
+        if "click_to" in seen and prompt_clicks_left > 0:
+            logger.info("End-of-round: 'Click to Continue' is back, clicking it (ADR 209)")
+            ctrl.click_crop(analyzer.crops["click_to"], block=True, count=1,
+                            region_name=REGION_CLICK_TO_CONTINUE)
+            prompt_clicks_left -= 1
+        elif "FINAL_CONTINUE" in seen and continue_clicks < FINAL_CONTINUE_MAX_CLICKS and (
+                last_continue is None or now - last_continue >= FINAL_CONTINUE_RECLICK_S):
+            if continue_clicks:
+                logger.info("End-of-round: CONTINUE still showing %.1fs after click %d, "
+                            "clicking again (ADR 209)", now - last_continue, continue_clicks)
+                if save_frame is not None:
+                    save_frame(frame, f"{stamp}_continue_after_{continue_clicks}")
+            ctrl.click_crop(analyzer.crops["FINAL_CONTINUE"], block=True, count=1,
+                            region_name="FINAL_CONTINUE")
+            continue_clicks += 1
+            last_continue = now
+        if now - started >= LOBBY_WAIT_S:
+            logger.warning("End-of-round: no lobby %.0fs after the pages (%d CONTINUE "
+                           "clicks); the lobby scan takes it from here (ADR 209)",
+                           LOBBY_WAIT_S, continue_clicks)
+            return None
+        sleep_fn(LOBBY_POLL_S)
+
+
 def _click_through_game_end(ctrl, analyzer, logger, settle_seconds: float = 0.8,
                             sleep_fn=time.sleep, on_complete=None, grab_frame=None,
                             read_performance=None, on_performance=None, save_frame=None,
-                            round_awaits=None):
-    """Click through GAME_END prompt and force transition to GAME_LOBBY.
+                            round_awaits=None, save_end_screen=None, clock=time.monotonic):
+    """Click through the end screens and take the FSM to GAME_LOBBY once the
+    lobby is seen.
 
     Clicks the center prompt one click at a time. Before every click after the
-    first, the prompt is re-read on a fresh frame from `grab_frame`, and the
-    clicking stops as soon as it is gone. The lower-right CONTINUE button is
-    then clicked only if a fresh frame shows it; the lobby quick-scan handles a
-    CONTINUE that appears later. Without a frame nothing can be re-read, so only
+    first, the prompt is re-read on a fresh frame from `grab_frame`. A miss is
+    read again `PROMPT_RECHECK_S` later, and the pages are done only after two
+    misses in a row (ADR 209). Without a frame nothing can be re-read, so only
     the first click goes out.
 
-    The state is flipped whether or not CONTINUE was clicked, so the analyzer
-    exits GAME_END_B even if OCR polling is currently skipping in that state.
+    Then the screen is watched until it shows the lobby (ADR 209,
+    `_watch_for_the_lobby`): CONTINUE and a returning prompt are clicked there.
+    The state stays GAME_END_B until then, so the FSM says GAME_LOBBY only with
+    the lobby on screen, and the lobby scan is handed the frame that shows it
+    (`offer_lobby_frame`) and woken to click PLAY. If no lobby shows within
+    `LOBBY_WAIT_S`, the state goes to GAME_LOBBY anyway and the lobby scan's
+    popup batch takes over, as before ADR 209. `save_end_screen(frame, name)`
+    keeps a frame of a CONTINUE clicked again.
 
     `on_complete` fires once the last click of the sequence has gone out, so a
     caller waiting to exit at the lobby can time its settle from a click rather
@@ -301,23 +435,36 @@ def _click_through_game_end(ctrl, analyzer, logger, settle_seconds: float = 0.8,
 
     The first click brings up the PERFORMANCE panel. With `read_performance`
     (`read_panel` for one frame), the round's score and K/D/A are read off it
-    before the second click and handed to `on_performance` (operator,
-    2026-10-26). When they were not read, each later page is looked at for the
-    KDA too, in shadow (AI-005-1). `save_frame(frame, name)` keeps the frames.
-    `round_awaits()` says whether a round waits for its reading; when it says
-    no (a second click-through of the same end screens), nothing is read
-    (AI-005-3).
+    on a thread of its own and handed to `on_performance` (operator,
+    2026-10-26) before the state flips. The second click waits only until the
+    reader has grabbed its frames, not until it has read them (ADR 208). When
+    they were not read, each later page is looked at for the KDA too, in shadow
+    (AI-005-1), after the lobby transition. `save_frame(frame, name)` keeps the
+    frames. `round_awaits()` says whether a round waits for its reading; when
+    it says no (a second click-through of the same end screens), nothing is
+    read (AI-005-3).
     """
     clicks = 0
-    unread = False
+    panel = None
+    later_pages = []
+    settle_left = settle_seconds
     stamp = time.strftime("%Y%m%d_%H%M%S")
     while clicks < GAME_END_MAX_CLICKS:
         if clicks:
             frame = grab_frame() if grab_frame is not None else None
-            if frame is not None and unread and clicks >= 2:
-                _look_for_the_panel(read_performance, frame, clicks, save_frame, stamp, logger)
-            if frame is None or not analyzer.scan_region_for_click_to(frame):
+            if (frame is not None and panel is not None and clicks >= 2
+                    and not panel.known_read()):
+                later_pages.append((clicks, frame))
+            if frame is None:
                 break
+            if not analyzer.scan_region_for_click_to(frame):
+                sleep_fn(PROMPT_RECHECK_S)
+                frame = grab_frame()
+                if frame is None or not analyzer.scan_region_for_click_to(frame):
+                    settle_left = max(0.0, settle_seconds - PROMPT_RECHECK_S)
+                    break
+                logger.info("End-of-round: 'Click to Continue' read again after a miss "
+                            "(ADR 209)")
         ctrl.click_crop(
             analyzer.crops["click_to"],
             block=True,
@@ -332,25 +479,45 @@ def _click_through_game_end(ctrl, analyzer, logger, settle_seconds: float = 0.8,
                             "panel, so none is read (a second click-through of the same end "
                             "screens; AI-005-3)")
             else:
-                unread = _note_round_performance(read_performance, grab_frame, sleep_fn,
-                                                 on_performance, logger,
-                                                 save_frame=save_frame, stamp=stamp) is None
-    sleep_fn(settle_seconds)
-    frame = grab_frame() if grab_frame is not None else None
-    if frame is not None and analyzer.scan_region_for_final_continue(frame):
-        ctrl.click_crop(
-            analyzer.crops["FINAL_CONTINUE"],
-            block=True,
-            count=1,
-            region_name="FINAL_CONTINUE",
-        )
+                panel = _PanelReading(read_performance, grab_frame, sleep_fn, on_performance,
+                                      logger, save_frame, stamp).start()
+                panel.wait_for_frames(PANEL_WAIT_S)
+    sleep_fn(settle_left)
+    lobby_frame = None
+    if grab_frame is not None:
+        lobby_frame = _watch_for_the_lobby(ctrl, analyzer, logger, grab_frame, sleep_fn, clock,
+                                           GAME_END_MAX_CLICKS - clicks, save_end_screen, stamp)
+    if panel is not None:
+        panel.wait_for_booking(PANEL_BOOK_WAIT_S)
     analyzer.trigger_event("continue_clicked")
+    if lobby_frame is not None:
+        analyzer.offer_lobby_frame(lobby_frame)
     if on_complete is not None:
         try:
             on_complete()
         except Exception:
             logger.exception("_click_through_game_end: on_complete failed")
     logger.info("\033[93m📋 Final continue click complete → GAME_LOBBY\033[0m")
+    if panel is not None:
+        panel.look_at_later_pages(later_pages)
+
+
+class _OneAtATime:
+    """ADR 209: runs a target on a daemon thread unless the last one it started
+    is still running. On 2026-12-05/06 ADR 087's rescue started a second
+    click-through over a running one, and CONTINUE was clicked twice 15 ms apart."""
+
+    def __init__(self, name: str):
+        self._name = name
+        self._thread: "threading.Thread | None" = None
+
+    def start(self, target, args=(), kwargs=None) -> bool:
+        if self._thread is not None and self._thread.is_alive():
+            return False
+        self._thread = threading.Thread(target=target, args=args, kwargs=kwargs or {},
+                                        name=self._name, daemon=True)
+        self._thread.start()
+        return True
 
 
 # Popups whose detection crop is not the button to click: the crop the click goes
@@ -1712,6 +1879,13 @@ def main():
         def save_performance_frame(frame, name):
             return save_round_frame(ROUND_PERFORMANCE_DIR, frame, name)
 
+    # ADR 208/209: a CONTINUE still showing when it is clicked again, kept as a
+    # check on the 3 s re-click. Live only, as the reads.
+    save_end_screen = None
+    if not replay_mode and not capture_mode:
+        def save_end_screen(frame, name):
+            return save_round_frame(END_SCREEN_DIR, frame, name)
+
     # Design 018 Phase 3, ADR 166: the squadron's rank and trophies, read off the
     # game's squadron leaderboard in the lobby between rounds. Live only: a
     # replay's lobby is archived screenshots with no menu behind them.
@@ -1752,6 +1926,7 @@ def main():
 
     # Mission restart state machine
     last_click_to_alert_ts = 0.0
+    click_through = _OneAtATime("click-through")   # ADR 209
     game_end_b_since = 0.0    # timestamp of GAME_END_B entry; used by stall timeout guard
     # ADR 094: when the final continue click landed. Written by the click-through
     # daemon thread, read by the deferred-exit check. A one-element list because
@@ -2452,17 +2627,18 @@ def main():
                     live_capture.evaluate(frame, analyzer.game_state.name, now_s)
                     live_capture.evaluate(frame, analyzer.game_state.name, now_s + 1e-6)
                 ctrl.cancel_mission()
-                threading.Thread(
-                    target=_click_through_game_end,
-                    args=(ctrl, analyzer, logger),
-                    kwargs={"on_complete": _note_final_continue,
-                            "grab_frame": cap.grab_from_thread,
-                            "read_performance": read_round_performance,
-                            "on_performance": stats_tracker.record_round_performance,
-                            "save_frame": save_performance_frame,
-                            "round_awaits": stats_tracker.round_awaits_reading},
-                    daemon=True,
-                ).start()
+                if not click_through.start(
+                        _click_through_game_end,
+                        args=(ctrl, analyzer, logger),
+                        kwargs={"on_complete": _note_final_continue,
+                                "grab_frame": cap.grab_from_thread,
+                                "read_performance": read_round_performance,
+                                "on_performance": stats_tracker.record_round_performance,
+                                "save_frame": save_performance_frame,
+                                "round_awaits": stats_tracker.round_awaits_reading,
+                                "save_end_screen": save_end_screen}):
+                    logger.info("End-of-round: a click-through is already running; not "
+                                "starting another (ADR 209)")
 
             if replay_capture is not None and replay_capture.is_finished(grace_s=args.replay_exit_after):
                 logger.info("Replay finished (grace %.1fs) — exiting main loop", args.replay_exit_after)
