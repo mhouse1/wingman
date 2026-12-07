@@ -101,6 +101,22 @@ and D8, eight sessions (`airspace-shadow.py --by-arm`, rounds permuted within se
     16 vs 11 (+0.13 a round, p 0.33). Crashes per run 12 of 55 (22%) vs 7 of 38 (18%). No verdict
     yet.
 
+## Verdict on the ring return (2026-12-06): off, by Validation 3
+
+Over the 325 rounds from 2026-12-04 19:11 to 12-06 09:40 (`airspace-shadow.py --by-arm`, no
+config change), the follow arm re-armed 41 times in 167 rounds against 64 in 158: -0.16 a round,
+p 0.032. Validation 3's rule applies, and the ring return goes off (`ring_return: false`). The
+long blind searches on both arms sat a median of about 1,100 m above the ring. The trial's
+follow arm now flies the ring descent of
+[ADR 210](210-an-empty-rack-search-comes-down-to-the-rings-height.md) instead.
+
+**Later data weakens the re-arm half** (measured). The last session with the ring return on,
+2026-12-06 10:38 to 13:50 (the operator's `make r2`, 30 rounds), went the other way: follow 17
+re-arms in 17 rounds, control 9 in 13. Pooled, from 2026-12-04 19:11 to 12-06 13:50, it is 58 in
+186 against 73 in 174 (-0.11 a round, p 0.144). The rule tripped at the 09:40 cutoff, and does not
+hold with this session added. The ring return stays off for the other reason: its 16 long blind
+searches all had it steering and still sat a median of about 1,400 m above the ring.
+
 ## Decision
 
 This replaces the follower of [ADR 205](205-fly-resupply-runs-onto-the-best-golden-path-as-a-trial.md)

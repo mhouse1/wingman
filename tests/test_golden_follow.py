@@ -488,13 +488,14 @@ def test_d8_the_tick_hands_the_maps_way_out_to_the_ring_return(tmp_path, monkeyp
     assert err is None, "the left roll toward the closing side was withheld"
 
 
-def test_d8_the_shipped_config_returns_to_the_ring():
+def test_d8_the_ring_return_keeps_its_shipped_reach_while_switched_off():
+    """ADR 210 (2026-12-06) switched the ring return off: its arm re-armed less (p 0.032)."""
     import yaml
     from pathlib import Path
     from wingman.config_schema import schema_default
     cfg = yaml.safe_load((Path(__file__).resolve().parents[1] / "wingman" / "config.yaml").read_text())
     f = GoldenFollower(cfg["terrain_service"]["golden_paths"]["follow"])
-    assert f.ring_return and f.ring_return_max_m == 4000.0 and f.ring_return_descend_m == 1500.0
+    assert not f.ring_return and f.ring_return_max_m == 4000.0 and f.ring_return_descend_m == 1500.0
     assert schema_default("terrain_service.golden_paths.follow.ring_return") is False
 
 
@@ -504,15 +505,15 @@ def test_d8_the_shipped_config_returns_to_the_ring():
 # times in 111 rounds against 79 in 107 (p 0.012, rounds permuted within sessions). In the runs a
 # golden path engaged it was 24 against 62 (p < 0.001); in the runs none did, 25 against 17.
 
-def test_the_shipped_config_follows_no_golden_path_but_returns_to_the_ring():
+def test_the_shipped_config_follows_no_golden_path_and_no_longer_returns_to_the_ring():
     import yaml
     from pathlib import Path
     from wingman.config_schema import schema_default
     cfg = yaml.safe_load((Path(__file__).resolve().parents[1] / "wingman" / "config.yaml").read_text())
     follow = cfg["terrain_service"]["golden_paths"]["follow"]
     f = GoldenFollower(follow)
-    assert follow["share"] == 0.5, "the trial still draws: the ring return against the marker seek"
-    assert f.follow_paths is False and f.ring_return is True
+    assert follow["share"] == 0.5, "the trial still draws: the ring descent (ADR 210) now"
+    assert f.follow_paths is False and f.ring_return is False
     assert schema_default("terrain_service.golden_paths.follow.follow_paths") is True
 
 

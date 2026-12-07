@@ -104,3 +104,34 @@ def test_an_offered_frame_is_the_lobby_scans_next_and_wakes_it(analyzer):
     assert analyzer._click_to_latest_frame is frame
     assert analyzer._click_to_frame_ts > NOW
     assert analyzer._lobby_quick_scan_wake.is_set()
+
+
+def _lobby_frame(analyzer, crop, grey):
+    import numpy as np
+    from wingman.crop_region import get_crop
+    frame = np.zeros((1200, 1920, 3), dtype=np.uint8)
+    region = get_crop(frame, *analyzer.crops[crop][:4])
+    region[...] = grey                 # get_crop returns a view of the frame
+    return frame
+
+
+@pytest.mark.parametrize("crop", ["PLAY", "READY"])
+def test_a_lit_button_is_lit_and_a_greyed_one_is_not(analyzer, crop):
+    """2026-12-06 frames: p90 grey 255 lit, 188 greyed while the lobby loads."""
+    assert analyzer.lobby_button_lit(_lobby_frame(analyzer, crop, 255), crop)
+    assert not analyzer.lobby_button_lit(_lobby_frame(analyzer, crop, 188), crop)
+
+
+def test_no_frame_or_crop_is_not_lit(analyzer):
+    assert not analyzer.lobby_button_lit(None, "PLAY")
+    assert not analyzer.lobby_button_lit(_lobby_frame(analyzer, "PLAY", 255), "NO_SUCH_CROP")
+
+
+def test_the_archived_lobbies_read_lit_where_present(analyzer):
+    import cv2
+    from constants import PROJECT_ROOT
+    path = PROJECT_ROOT / "test_screenshots/integration_test/P1_000_LOBBY_PLAY.png"
+    frame = cv2.imread(str(path)) if path.exists() else None
+    if frame is None or frame.mean() < 3:
+        pytest.skip("archived lobby screenshot not present")
+    assert analyzer.lobby_button_lit(frame, "PLAY")

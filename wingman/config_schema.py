@@ -1568,6 +1568,25 @@ SCHEMA = Section(
                     # ADR 206 D4: the follower also has the roll while the run seeks with
                     # nothing on screen (no marker, no target, no marked objective)
                     "roll_without_marker": Leaf(types=(bool,), default=False),
+                    # ADR 210: on the follow arm, an empty-rack search with no marker on screen
+                    # comes down to the nearest ring's height plus ring_descent_margin_m (m), once
+                    # it is ring_descent_start_above_m (m) over that, the ring within
+                    # ring_descent_max_ring_m (m). The descent is no faster than the altitude over
+                    # ring_descent_ttg_s (s), never steeper than ring_descent_max_down_deg, one
+                    # pulse of ring_descent_pulse_s (s) per flight-path sample at most every
+                    # ring_descent_min_gap_s (s), no pull under ring_descent_min_pull_kph, and
+                    # stops after ring_descent_max_s (s). The control arm logs it. Named guesses.
+                    "ring_descent": Leaf(types=(bool,), default=False),
+                    "ring_descent_margin_m": Leaf(types=NUMBER, minimum=0, default=300.0),
+                    "ring_descent_start_above_m": Leaf(types=NUMBER, minimum=0, default=200.0),
+                    "ring_descent_max_ring_m": Leaf(types=NUMBER, minimum=0, default=6000.0),
+                    "ring_descent_ttg_s": Leaf(types=NUMBER, minimum=31, default=45.0),
+                    "ring_descent_max_down_deg": Leaf(types=NUMBER, minimum=0, maximum=45,
+                                                      default=20.0),
+                    "ring_descent_pulse_s": Leaf(types=NUMBER, minimum=0, maximum=2, default=0.6),
+                    "ring_descent_min_gap_s": Leaf(types=NUMBER, minimum=0, default=2.5),
+                    "ring_descent_min_pull_kph": Leaf(types=NUMBER, minimum=0, default=450.0),
+                    "ring_descent_max_s": Leaf(types=NUMBER, minimum=0, default=90.0),
                 }),
             }),
             "steer_guard": Section(children={
@@ -1585,6 +1604,10 @@ SCHEMA = Section(
         "soft_limit_mb": _int(1),
         "hard_limit_mb": _int(1),
     }),
+        # Operator cue: a sound when manual mode starts (2026-12-06). "" is off.
+        "sound": Section(children={
+            "manual_cue": Leaf(types=(str,), default=""),
+        }),
         # ADR 094 — finish-round-then-exit hotkey.
         "finish_round_then_exit": Section(children={
             "close_game": BOOL,

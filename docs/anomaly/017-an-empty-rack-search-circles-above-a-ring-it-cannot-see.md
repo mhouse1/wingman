@@ -147,3 +147,51 @@ the ring return steering by the map:
 
   Reaching 6 km would steer about 27 stretches by the map to cover 2. Revisit it if the
   4 to 6 km band keeps producing long searches.
+
+## Not resolved (2026-12-06, measured)
+
+The operator's 'v' screenshot at 09:39:44 (`tests/test-output/screenshot_20261206_093944.png`)
+shows it again. Crimson Canyon, F-14, Phoenix 0/6, control arm. The emergency climb at 09:39:05
+lifted the aircraft from 1,750 to 2,650 m. It then circled at about 2,450 m for 59 s above ring
+heights near 410 m, and the round ended at 09:40:11 with no re-arm.
+
+Over the 325 rounds from 2026-12-04 19:11 to 12-06 09:40, the ring return did not fix it either:
+
+| Arm | Rounds | Re-arms | Searches of 20 s or more, no marker | Of them steered by the ring return | Ended by a death or the round's end |
+|---|---|---|---|---|---|
+| Follow (ring return) | 167 | 41 | 16 | 16 | 10 |
+| Control | 158 | 64 | 10 | 0 | 7 |
+
+- The follow arm re-armed less (p 0.032), so the ring return is off
+  ([ADR 206](../adr/206-follow-a-golden-path-only-when-it-is-on-the-way.md), verdict of 2026-12-06).
+- On both arms the aircraft sat a median of about 1,100 m above the ring. The longest
+  follow-arm searches were 1,800 to 3,300 m above it. Steering toward the ring by the map does not
+  help while the aircraft is that high.
+- The "Open" climb is the cause. 22 of the 26 searches had an emergency climb in the 40 s before
+  or during them, and 18 of those handed back with the path still climbing. The aircraft zoomed
+  on by 1,000 to 1,500 m, and nothing brought it down.
+
+The next fix is [ADR 210](../adr/210-an-empty-rack-search-comes-down-to-the-rings-height.md):
+a descent to the ring's height, paced by time to ground, on the trial's follow arm.
+
+| Session | Code | Follow rounds | Control rounds | Searches of 20 s or more (follow / control) | Median height above the ring (follow / control) | Re-arms (follow / control) |
+|---|---|---|---|---|---|---|
+| 2026-12-06 13:51 to 15:14, the operator's `make r2` (acct2); the operator's `z` in GAME_UNKNOWN after 12 rounds | ADR 210 | 5 | 7 | 0 / 1 | - / ring unknown (no fix) | 0 in 5 / 2 in 7 |
+
+**First session with ADR 210** (measured, 12 rounds). The descent never flew on the follow arm:
+in its 5 rounds the racks emptied in only one (round 7), and that search had no position fix.
+The control arm logged 3 descent starts. Nothing about the descent can be judged yet. The 3
+crashes in 6 follow-arm runs came with no descent flying.
+
+- The trial line names ADR 210, and the control arm logs the descent. At 14:01:59 it started at
+  1,110 m for ring 5 (385 m, target 685 m) and asked for a down pulse on a +50 deg zoom. It ended
+  3 s later when the nearest ring changed to one about 1,773 m high (target 2,073 m) and the
+  aircraft was already under it. Following the nearest ring can end a descent early. Aiming
+  for the lowest ring within reach is a candidate if this recurs.
+- Rounds 4 and 6 (follow) never emptied the racks. Round 7 (follow, Stone Forest) searched 22 s
+  with no marker at 650 to 1,340 m, with no position fix at all (`fix=none(weak-match)` on every
+  reading). With no fix there is no ring height, and the descent cannot act. It re-armed at
+  14:35:10.
+- **No fix is rare in long searches.** All 28 searches of 20 s or more since 2026-12-04 19:11
+  had a fix on 63 to 100% of their terrain readings, each with a ring reading (scratchpad
+  `fix_cover.py`). So no fallback for a missing fix is needed yet.

@@ -163,6 +163,15 @@ FINAL_CONTINUE_MAX_CLICKS = 3
 PROMPT_RECHECK_S = 0.3
 # Where the frames of a CONTINUE clicked again are kept.
 END_SCREEN_DIR = "test_screenshots/end_screens"
+# ADR 209: after the lobby is seen, this many more frames are kept, LOBBY_POLL_S
+# apart, around the lobby scan's PLAY click. On 2026-12-06 two of the first 11
+# first PLAY clicks, each 0.3 s after the lobby was seen, did not take; the
+# frames say whether the lobby was still coming up when the click landed.
+LOBBY_AFTER_FRAMES = 3
+# ADR 209 D5: the lobby goes to the lobby scan only once its PLAY or READY button
+# is lit (`GameStateAnalyzer.lobby_button_lit`). The first click, 0.3 s after the
+# lobby first showed, did not take in 3 of the first 12 rounds on 2026-12-06: the
+# frames show the button greyed while the lobby loads, for up to 3 s.
 
 # ADR 208: the longest the clicking waits for the PERFORMANCE reader to have its
 # frames, and for its reading to be booked before the lobby.
@@ -361,7 +370,9 @@ class _PanelReading:
 def _watch_for_the_lobby(ctrl, analyzer, logger, grab_frame, sleep_fn, clock,
                          prompt_clicks_left, save_frame, stamp):
     """ADR 209: after the pages, read fresh frames `LOBBY_POLL_S` apart until one
-    shows a lobby button, and return that frame; None after `LOBBY_WAIT_S`.
+    shows a lit PLAY or READY button, or UNREADY, and return that frame; None
+    after `LOBBY_WAIT_S`. A lobby still loading shows its button greyed (D5).
+    The first frame that showed a lobby button is kept with `save_frame`.
 
     Meanwhile a "Click to Continue" prompt that comes back is clicked (up to
     `prompt_clicks_left`), and CONTINUE is clicked when first seen and again
@@ -373,17 +384,27 @@ def _watch_for_the_lobby(ctrl, analyzer, logger, grab_frame, sleep_fn, clock,
     started = clock()
     continue_clicks = 0
     last_continue = None
+    first_seen = None
     while True:
         frame = grab_frame()
         if frame is None:
             return None
         seen = analyzer.read_after_round(frame)
         if seen & LOBBY_BUTTONS:
-            logger.info("End-of-round: lobby seen (%s) %.1fs after the pages (ADR 209)",
-                        "/".join(sorted(seen & LOBBY_BUTTONS)), clock() - started)
-            return frame
+            if first_seen is None:
+                first_seen = clock()
+                if save_frame is not None:
+                    save_frame(frame, f"{stamp}_lobby_first_seen")
+            buttons = [b for b in ("PLAY", "READY") if b in seen]
+            if "UNREADY" in seen or any(analyzer.lobby_button_lit(frame, b) for b in buttons):
+                logger.info("End-of-round: lobby seen (%s) %.1fs after the pages, %.1fs after "
+                            "it first showed (ADR 209)", "/".join(sorted(seen & LOBBY_BUTTONS)),
+                            clock() - started, clock() - first_seen)
+                return frame
         now = clock()
-        if "click_to" in seen and prompt_clicks_left > 0:
+        if seen & LOBBY_BUTTONS:
+            pass   # a greyed lobby button: nothing is clicked on it (D4, D5)
+        elif "click_to" in seen and prompt_clicks_left > 0:
             logger.info("End-of-round: 'Click to Continue' is back, clicking it (ADR 209)")
             ctrl.click_crop(analyzer.crops["click_to"], block=True, count=1,
                             region_name=REGION_CLICK_TO_CONTINUE)
@@ -498,8 +519,22 @@ def _click_through_game_end(ctrl, analyzer, logger, settle_seconds: float = 0.8,
         except Exception:
             logger.exception("_click_through_game_end: on_complete failed")
     logger.info("\033[93m📋 Final continue click complete → GAME_LOBBY\033[0m")
+    if lobby_frame is not None and save_end_screen is not None:
+        _keep_the_lobby_frames(lobby_frame, grab_frame, sleep_fn, save_end_screen, stamp)
     if panel is not None:
         panel.look_at_later_pages(later_pages)
+
+
+def _keep_the_lobby_frames(lobby_frame, grab_frame, sleep_fn, save_frame, stamp) -> None:
+    """ADR 209: keep the frame that showed the lobby and `LOBBY_AFTER_FRAMES`
+    more, `LOBBY_POLL_S` apart, named by tenths of a second after it."""
+    save_frame(lobby_frame, f"{stamp}_lobby_seen")
+    for k in range(1, LOBBY_AFTER_FRAMES + 1):
+        sleep_fn(LOBBY_POLL_S)
+        frame = grab_frame()
+        if frame is None:
+            return
+        save_frame(frame, f"{stamp}_lobby_seen_plus{round(10 * k * LOBBY_POLL_S):02d}")
 
 
 class _OneAtATime:
@@ -1379,6 +1414,9 @@ def main():
             capture_with_overlay=capture_with_overlay,
             simulate_os_input=replay_mode,
             disable_hotkeys=(replay_mode or capture_mode),
+            manual_cue=("" if (replay_mode or capture_mode) else
+                        (cfg.get("sound", {}) or {}).get(
+                            "manual_cue", schema_default("sound.manual_cue"))),
         ),
         analyzer=analyzer,
         capture=cap,

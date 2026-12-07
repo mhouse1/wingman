@@ -95,8 +95,14 @@ class PerceptionFake:
     def inject_respawn_ocr_result(self, detected, confidence, method="ocr") -> None:
         self.__dict__.setdefault("injected_respawn", []).append((detected, confidence, method))
 
-    def note_lobby_click(self) -> None:
-        self._last_lobby_play_click_ts = time.time()
+    def offer_lobby_frame(self, frame, clear_retry: bool = False) -> None:
+        self.__dict__.setdefault("offered_lobby_frames", []).append((frame, clear_retry))
+
+    def read_after_round(self, frame) -> frozenset:
+        return frozenset()
+
+    def lobby_button_lit(self, frame, crop: str) -> bool:
+        return False
 
     def wake_lobby_scan(self) -> None:
         self.__dict__["lobby_scan_wakes"] = self.__dict__.get("lobby_scan_wakes", 0) + 1

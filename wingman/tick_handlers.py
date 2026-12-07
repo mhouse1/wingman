@@ -62,7 +62,7 @@ from .behavior_tree import (
     tree_status_text,
 )
 from .engage_nav import RING_LONG, RING_MID, RING_SHORT, EngageNavigator, bin_rings
-from .golden_follow import FOLLOW
+from .golden_follow import FOLLOW, reading_ring_alt
 from .icon_steering import find_ring_icons
 from .resupply import HandRearmWatch
 
@@ -2504,6 +2504,10 @@ class BehaviorTreeHandler:
             seen = golden.observe(map_name, fix.x, fix.z, altitude)
             if seen is not None:
                 logger.debug("GOLDENPATH: %s", seen.log_text(map_name))
+            if seen is not None and self._ctrl.golden_follow_arm() is not None:
+                # ADR 210: the nearest ring's height, for the ring descent.
+                self._ctrl.set_ring_height(seen.ring, reading_ring_alt(seen), seen.ring_m,
+                                           closing=bool(getattr(reading, "way_out", None)))
             if follower is not None and self._ctrl.golden_follow_arm() is not None:
                 # ADR 206 D8: the map's way-out table rides along, for the ring return's side guard.
                 self._golden_follow_pending = (seen, fix.x, fix.z, heading,

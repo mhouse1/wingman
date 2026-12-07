@@ -50,7 +50,7 @@ terrain from flight footage, with a survey mission to fly each arena in passes. 
 | Golden paths | Accepted automatically and scored, 2026-11-27 (operator; "Automatic golden paths, scored"): 171 on four arenas, each scored by the chance of a clean re-arm from its side of its ring. Ring sites on the same four. Icebound got its first ring site and 6 candidates on 2026-11-27 (11:24 rebuild), Stormbreak a ring site with no candidates yet |
 | Path follower | Not built. Offline, 2026-11-27 ("Phase 5a"): taking the best-scoring side into the ring wingman chose re-armed cleanly more often on held-out days (z 2.83 within each ring); choosing the ring by score did not. In shadow since 2026-11-27 ("Phase 5b"): `GOLDENPATH:` names the ring a resupply run heads for, the best path into it and how far off the aircraft is. Offline, 2026-11-28 ("Phase 5b results"): 2 of 20 arrivals came in on the best path's heading; the ring is known 10 to 20 s out. Steering toward a point on the map built and checked offline, 2026-11-28 (`wingman/map_steer.py`, [ADR 205](../adr/205-fly-resupply-runs-onto-the-best-golden-path-as-a-trial.md) D1); the follower and its per-round trial (ADR 205 D2 and D3) built the same day (`wingman/golden_follow.py`, `GOLDENFOLLOW:` lines, share 0.5), first flown from the 2026-11-28 relaunch below. **Off from 05:10 to 07:10 on 2026-11-30** ("Phase 5, flown"): once it moved the aircraft it cost re-arms, 11 in 111 follow rounds against 23 in 99 (p 0.034). Replaced by [ADR 206](../adr/206-follow-a-golden-path-only-when-it-is-on-the-way.md)'s follower, in the trial from 07:10: only a path at most 500 m out of the way, handed back at the path's re-arm point, its altitude followed. To 2026-12-01 it had the roll in 7 of 15 follow stretches, and moved the jet only then (4 of 7 reached the path leg). ADR 206 D4 (2026-12-01) also gives it the roll while a run seeks with nothing on screen, the case in 66 of the 157 ticks it was locked out |
 | 3D scene export | Built, 2026-11-26: `export_scene.py` writes the `.glb`, a top-down picture and a plotly page for each arena. No desktop 3D viewer is installed on VEDA |
-| Live view of the jet | Built, 2026-11-26: `make airspace-view` shows the jet flying through the scene in a browser, live from `wingman.log` or replayed from an archived log ("Seeing it in 3D") |
+| Live view of the jet | Built, 2026-11-26: `make airspace` shows the jet flying through the scene in a browser, live from `wingman.log` or replayed from an archived log ("Seeing it in 3D") |
 
 ## Why
 
@@ -334,7 +334,7 @@ the measure tool reads a clearance between a path and a wall.
   reads a point's position and altitude. It is slower than Blender on the full collision geometry, so it
   carries the `ground` layer in place of `collision`.
 
-**The jet in the scene, live (added 2026-11-26).** `make airspace-view` serves a page at
+**The jet in the scene, live (added 2026-11-26).** `make airspace` serves a page at
 `http://127.0.0.1:8765/` that draws the arena's `.glb` with three.js, a browser 3D library. Nothing
 is installed.
 
@@ -675,11 +675,11 @@ rejected re-arms.
 
 **Reviewing and accepting.**
 
-- `make airspace` (also run after every session) writes `<arena>-golden-candidates.json` and draws the
+- `make airspace-build` (also run after every session) writes `<arena>-golden-candidates.json` and draws the
   candidates as the scene's `golden_candidates` layer: amber tubes, off by default in the viewer.
 - `scripts/airspace-golden.py --accept ARENA:ID` copies one into `<arena>-golden.json`. It is drawn as
   `golden_paths` (gold tubes) with `golden_entry_gates` at the first waypoint.
-- In the live view (`make airspace-view`), clicking an amber tube opens its details: the time, the ring
+- In the live view (`make airspace`), clicking an amber tube opens its details: the time, the ring
   site, the waypoints, the lowest point, who flew it, and the command that replays it.
 - The panel's "Accept as golden path" button does what `--accept` does. It matches the log and the
   re-arm time as well as the number, because the list renumbers as logs are added. The tube turns

@@ -286,8 +286,9 @@ def _scan_rig(monkeypatch, visible):
 def _run_scan(analyzer, seconds=1.4):
     """Run the real quick-scan loop. It ticks once a second, the first at 1 s."""
     region = _cfg()["region"]
-    analyzer._click_to_latest_frame = np.zeros((region["height"], region["width"], 3),
-                                               dtype=np.uint8)
+    # Lit: ADR 209 D5 clicks no greyed button, and a black frame reads greyed.
+    analyzer._click_to_latest_frame = np.full((region["height"], region["width"], 3), 255,
+                                              dtype=np.uint8)
     analyzer._click_to_frame_ts = time.time()
     thread = threading.Thread(target=analyzer._run_game_lobby_quick_scan, daemon=True)
     thread.start()
@@ -315,13 +316,36 @@ def test_the_rig_clicks_play_without_lobby_manual(monkeypatch):
         analyzer.cleanup()
 
 
+def test_a_greyed_play_is_not_clicked(monkeypatch):
+    """ADR 209 D5: at 09:06 on 2026-12-06 the scan clicked READY on a lobby still
+    loading; the click was lost, QUEUE_FALLBACK took it for a search, and ADR 102
+    walked it back 50 s later."""
+    analyzer, events = _scan_rig(monkeypatch, {"PLAY"})
+    region = _cfg()["region"]
+    try:
+        analyzer._click_to_latest_frame = np.full((region["height"], region["width"], 3), 188,
+                                                  dtype=np.uint8)
+        analyzer._click_to_frame_ts = time.time()
+        thread = threading.Thread(target=analyzer._run_game_lobby_quick_scan, daemon=True)
+        thread.start()
+        time.sleep(1.4)
+        analyzer._lobby_quick_scan_stop.set()
+        thread.join(timeout=5.0)
+        assert GameEvent.LOBBY_PLAY_CLICK not in events
+        assert GameEvent.LOBBY_STALL not in events, "a greyed lobby is not a stall"
+        assert analyzer.game_state == GameState.GAME_LOBBY
+    finally:
+        analyzer.cleanup()
+
+
 def test_a_woken_scan_clicks_play_before_its_tick(monkeypatch):
     """wake_lobby_scan() starts the next cycle at once: PLAY is clicked well
     inside the one-second tick the loop would otherwise wait out."""
     analyzer, events = _scan_rig(monkeypatch, {"PLAY"})
     region = _cfg()["region"]
-    analyzer._click_to_latest_frame = np.zeros((region["height"], region["width"], 3),
-                                               dtype=np.uint8)
+    # Lit: ADR 209 D5 clicks no greyed button, and a black frame reads greyed.
+    analyzer._click_to_latest_frame = np.full((region["height"], region["width"], 3), 255,
+                                              dtype=np.uint8)
     analyzer._click_to_frame_ts = time.time()
     thread = threading.Thread(target=analyzer._run_game_lobby_quick_scan, daemon=True)
     try:
@@ -341,6 +365,29 @@ def test_lobby_manual_clicks_neither_play_nor_a_popup(monkeypatch):
     analyzer, events = _scan_once(monkeypatch, {"PLAY", "INVITED"}, lobby_manual=True)
     try:
         assert events == []
+        assert analyzer.game_state == GameState.GAME_LOBBY
+    finally:
+        analyzer.cleanup()
+
+
+def test_enter_during_the_read_stops_the_click(monkeypatch):
+    """2026-12-06 10:17:48.78: Enter started lobby manual while a scan cycle was
+    reading, and READY was clicked 0.25 s later. The hold was read only before
+    the OCR batch."""
+    analyzer, events = _scan_rig(monkeypatch, {"PLAY"})
+    entered = []
+    real_read = analyzer_module._process_text_region
+
+    def read_then_enter(image, tokens):
+        entered.append(True)            # the operator presses Enter mid-batch
+        return real_read(image, tokens)
+
+    monkeypatch.setattr(analyzer_module, "_process_text_region", read_then_enter)
+    analyzer.set_lobby_manual(lambda: bool(entered))
+    try:
+        _run_scan(analyzer)
+        assert entered, "the rig never read a crop"
+        assert GameEvent.LOBBY_PLAY_CLICK not in events
         assert analyzer.game_state == GameState.GAME_LOBBY
     finally:
         analyzer.cleanup()

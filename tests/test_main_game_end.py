@@ -3,8 +3,8 @@ import threading
 from types import SimpleNamespace
 
 from wingman.main import (FINAL_CONTINUE_MAX_CLICKS, FINAL_CONTINUE_RECLICK_S,
-                          GAME_END_MAX_CLICKS, LOBBY_WAIT_S, _click_through_game_end,
-                          _OneAtATime)
+                          GAME_END_MAX_CLICKS, LOBBY_WAIT_S,
+                          _click_through_game_end, _OneAtATime)
 from wingman.round_performance import MAX_READS, PanelRead, RoundPerformance
 
 
@@ -45,6 +45,7 @@ def _analyzer(prompt_reads=(), continue_showing=False, events=None, after=None):
         trigger_event=lambda name: events.append(name),
         scan_region_for_click_to=lambda _frame: reads.pop(0) if reads else False,
         read_after_round=lambda _frame: after.pop(0) if after else frozenset({"PLAY"}),
+        lobby_button_lit=lambda _frame, _crop: True,
         offer_lobby_frame=lambda frame: offered.append((frame, list(events))),
         events=events,
         offered=offered,
@@ -492,8 +493,88 @@ def test_continue_is_clicked_again_only_after_the_recheck():
 
     assert _regions(ctrl) == ["click_to_continue", "FINAL_CONTINUE", "FINAL_CONTINUE"], \
         f"12 reads 0.3 s apart: a second click {FINAL_CONTINUE_RECLICK_S} s after the first"
-    assert [n.split("_", 2)[2] for n in kept] == ["continue_after_1"]
+    assert [n.split("_", 2)[2] for n in kept if "continue" in n] == ["continue_after_1"]
     assert analyzer.events == ["continue_clicked"]
+
+
+def test_the_lobby_frames_are_kept_around_the_play_click():
+    """2026-12-06: two of the first 11 first PLAY clicks did not take."""
+    ctrl = _FakeController()
+    frames = iter(range(100))
+    kept = []
+
+    _run(ctrl, _analyzer(), grab_frame=lambda: next(frames),
+         save_end_screen=lambda frame, name: kept.append((frame, name.split("_", 2)[2])))
+
+    # Frames 0 and 1: the prompt's miss and its re-read; 2 shows the lobby, lit.
+    assert kept == [(2, "lobby_first_seen"), (2, "lobby_seen"), (3, "lobby_seen_plus03"),
+                    (4, "lobby_seen_plus06"), (5, "lobby_seen_plus09")]
+
+
+def test_a_greyed_lobby_button_is_not_handed_over():
+    """2026-12-06: 3 of the first 12 first PLAY/READY clicks, 0.3 s after the
+    lobby first showed, did not take; the frames show the button greyed while
+    the lobby loads (p90 grey 188, lit 255)."""
+    ctrl = _FakeController()
+    frames = iter(range(100))
+    analyzer = _analyzer(after=[{"READY"}] * 5)
+    lit = {2: False, 3: False, 4: False, 5: True}
+    analyzer.lobby_button_lit = lambda frame, crop: lit.get(frame, True)
+    kept = []
+
+    _run(ctrl, analyzer, grab_frame=lambda: next(frames),
+         save_end_screen=lambda frame, name: kept.append((frame, name.split("_", 2)[2])))
+
+    assert analyzer.offered == [(5, ["continue_clicked"])], "handed over once lit"
+    assert kept[:2] == [(2, "lobby_first_seen"), (5, "lobby_seen")]
+    assert _regions(ctrl) == ["click_to_continue"]
+
+
+def test_unready_is_handed_over_at_once():
+    """Already ready in a squad lobby: nothing to click, nothing to wait for."""
+    ctrl = _FakeController()
+    analyzer = _analyzer(after=[{"UNREADY"}])
+    analyzer.lobby_button_lit = lambda _frame, _crop: False
+
+    _run(ctrl, analyzer)
+
+    assert len(analyzer.offered) == 1
+
+
+def test_nothing_is_clicked_on_a_greyed_lobby():
+    """CONTINUE's click point lies inside the PLAY crop, greyed or lit."""
+    ctrl = _FakeController()
+    analyzer = _analyzer(after=[{"FINAL_CONTINUE", "PLAY"}] * 3 + [{"PLAY"}])
+    seen = []
+    analyzer.lobby_button_lit = lambda _frame, _crop: (seen.append(1), len(seen) > 3)[1]
+
+    _run(ctrl, analyzer)
+
+    assert _regions(ctrl) == ["click_to_continue"]
+    assert len(analyzer.offered) == 1
+
+
+def test_a_lobby_that_never_lights_is_left_to_the_lobby_scan(caplog):
+    ctrl = _FakeController()
+    analyzer = _analyzer(after=[{"PLAY"}] * 200)
+    analyzer.lobby_button_lit = lambda _frame, _crop: False
+
+    with caplog.at_level(logging.WARNING):
+        _run(ctrl, analyzer)
+
+    assert analyzer.offered == []
+    assert analyzer.events == ["continue_clicked"]
+    assert "the lobby scan takes it from here" in caplog.text
+
+
+def test_no_lobby_frames_are_kept_when_no_lobby_was_seen():
+    ctrl = _FakeController()
+    kept = []
+
+    _run(ctrl, _analyzer(after=[set()] * 100),
+         save_end_screen=lambda _frame, name: kept.append(name))
+
+    assert kept == []
 
 
 def test_with_no_lobby_in_time_the_lobby_scan_takes_over(caplog):

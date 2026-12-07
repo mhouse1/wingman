@@ -174,6 +174,16 @@ def ring_altitude(paths) -> "float | None":
     return float(np.median(alts)) if alts else None
 
 
+def reading_ring_alt(reading) -> "float | None":
+    """The height of the reading's ring: its site's own re-arm height, else its golden paths'
+    median (ADR 206 D8, revised 2026-12-03); None with neither."""
+    alt = getattr(reading, "ring_alt", None)
+    if alt is not None:
+        return float(alt)
+    paths = reading.ring_paths or ((reading.best,) if reading.best is not None else ())
+    return ring_altitude(paths)
+
+
 def closing_side_guard(cmd: MapSteer, way_out: "dict | None") -> MapSteer:
     """ADR 206 D8, revised 2026-12-03: no roll toward the side the map says meets the ground first.
 
@@ -267,6 +277,113 @@ class PathAltitude:
             self._last_pulse_at = now
             return "down", want
         return idle, want
+
+
+class RingDescent:
+    """ADR 210: bring an empty-rack search down to the nearest ring's height.
+
+    Anomaly 017: with every rack empty and no marker on screen, the search circles far above the
+    ring, and the marker stays under the camera's view. Over 26 searches of 20 s or more from
+    2026-12-04 19:11 to 12-06 09:40 the aircraft sat a median of about 1,100 m above the ring's
+    height. 22 had an emergency climb in the 40 s before them, and 18 of those handed back with the
+    path still climbing, so the aircraft zoomed on with nothing to bring it down (measured).
+
+    It starts once the altitude is `start_above_m` over the target, which is the ring's height plus
+    `margin_m`. It ends at the target, or after `max_s`. Each decision uses a new flight-path
+    sample, no sooner than `min_gap_s` after the last pulse:
+
+    - "down" while the path is shallower than `-max_down_deg` and the descent is under half the
+      fastest allowed;
+    - "up" when the descent is faster than the fastest allowed, unless the speed is under
+      `min_pull_kph` (a pull at a stalling speed steepens the path, ADR 171);
+    - otherwise "hold": still descending, nothing to press.
+
+    The fastest descent allowed is the altitude over `ttg_s`. The tree's hard recovery fires at 30 s
+    to ground (`recover_below_time_s`), so a fixed -20 deg at 600 KPH (57 m/s) would trip it under
+    about 1,700 m and climb the aircraft away again. With `ttg_s` at 45 the descent eases as it
+    comes down: 56 m/s at 2,500 m, 16 m/s at 700 m.
+
+    `closing` (the map says the path ahead meets the ground within its decide window) turns a
+    "down" into a "hold". It never climbs: the terrain avoidance does that.
+
+    `update` returns None while no descent is flying. `started` and `ended` say why it began and
+    why it stopped, for the log."""
+
+    def __init__(self, *, margin_m: float, start_above_m: float, ttg_s: float,
+                 max_down_deg: float, min_gap_s: float, min_pull_kph: float,
+                 max_s: float, max_ring_m: float) -> None:
+        self.margin_m = float(margin_m)
+        self.start_above_m = float(start_above_m)
+        self.ttg_s = float(ttg_s)
+        self.max_down_deg = float(max_down_deg)
+        self.min_gap_s = float(min_gap_s)
+        self.min_pull_kph = float(min_pull_kph)
+        self.max_s = float(max_s)
+        self.max_ring_m = float(max_ring_m)
+        self.reset()
+
+    def reset(self) -> None:
+        self.active = False
+        self.target_m: "float | None" = None
+        self.started: "str | None" = None
+        self.ended: "str | None" = None
+        self._since: "float | None" = None
+        self._sample_ts = None
+        self._last_pulse_at: "float | None" = None
+
+    def stop(self, why: str) -> None:
+        """End a flying descent from outside (a marker in view, the run over)."""
+        if self.active:
+            self.active = False
+            self.ended = why
+
+    def fastest_mps(self, alt: float) -> float:
+        """The fastest descent allowed at this altitude (m/s, positive)."""
+        return max(0.0, float(alt)) / self.ttg_s
+
+    def update(self, now: float, alt: "float | None", rate: "float | None",
+               angle: "float | None", sample_ts, speed_kph: "float | None",
+               ring_alt: "float | None", closing: bool = False) -> "str | None":
+        if ring_alt is None:
+            self.stop("no ring height")
+            return None
+        target = float(ring_alt) + self.margin_m
+        if not self.active:
+            if alt is None or alt <= target + self.start_above_m:
+                return None
+            # The last pulse and sample are kept across a restart: a marker flickering in and
+            # out of view stops and restarts the descent, and must not reopen the pulse gap.
+            self.active, self.target_m, self._since = True, target, now
+            self.ended = None
+            self.started = f"{alt:.0f} m, the ring {ring_alt:.0f} m, down to {target:.0f} m"
+        self.target_m = target              # the nearest ring can change on the way down
+        if now - self._since >= self.max_s:
+            self.stop(f"time limit at {alt:.0f} m" if alt is not None else "time limit")
+            return None
+        if alt is None or angle is None or rate is None:
+            return "hold"
+        if alt <= target:
+            self.stop(f"at {alt:.0f} m, the target {target:.0f} m")
+            return None
+        # A sample read inside the gap is spent there: it predates the last pulse's effect.
+        if sample_ts == self._sample_ts:
+            return "hold"
+        self._sample_ts = sample_ts
+        if self._last_pulse_at is not None and now - self._last_pulse_at < self.min_gap_s:
+            return "hold"
+        fastest = self.fastest_mps(alt)
+        descent = -float(rate)
+        if descent > fastest:
+            if speed_kph is not None and speed_kph < self.min_pull_kph:
+                return "hold"
+            self._last_pulse_at = now
+            return "up"
+        if angle > -self.max_down_deg and descent < 0.5 * fastest:
+            if closing:
+                return "hold"
+            self._last_pulse_at = now
+            return "down"
+        return "hold"
 
 
 @dataclass(frozen=True)
@@ -433,10 +550,7 @@ class GoldenFollower:
             if (reading is None or reading.ring_xz is None or heading is None or not compass_ok
                     or reading.ring_m > self.ring_return_max_m):
                 return None
-            alt = getattr(reading, "ring_alt", None)
-            if alt is None:
-                paths = reading.ring_paths or ((reading.best,) if reading.best is not None else ())
-                alt = ring_altitude(paths)
+            alt = reading_ring_alt(reading)
             held = self._ring_return = (reading.ring, reading.ring_xz, alt)
             self._ring_steer.reset()
             state = "return-start"

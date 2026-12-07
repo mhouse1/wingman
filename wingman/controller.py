@@ -28,6 +28,7 @@ from .hold_model import HoldModel, PictureClock
 from .hold_tactic import HoldTactic
 from .hotkeys import register_hotkeys as _register_hotkeys
 from .controller_config import ControllerConfig
+from .cue import play_cue
 from .suppressed import log_suppressed
 from .clear_path import PathGoal
 from .gun_damage import GunDamageLog
@@ -36,7 +37,7 @@ from .rocket_lead import RocketLead
 from .aimed_ability import AimedAbility, AimView
 from .special_weapon import resolve_profile
 from .pursuit_hold import HOLD as _HOLD_ARM, PursuitHoldTrial
-from .golden_follow import GoldenFollowTrial, PathAltitude
+from .golden_follow import FOLLOW, GoldenFollowTrial, PathAltitude, RingDescent
 from .start_climb import StartClimbTrial
 from .target_projection import TargetProjection
 from .closing_brake import ClosingBrake
@@ -224,6 +225,12 @@ TAKEOVER_KEYS = ((MANUAL_TAKEOVER_KEY, NOSE_UP_KEY, NOSE_DOWN_KEY,
 # SAF-001.5: an Enter this soon after the previous one is auto-repeat, not a
 # second press. The same half second the other toggle hotkeys debounce with.
 LOBBY_ENTER_REPEAT_S = 0.5
+
+# AUTO_MISSION_KEY ('n'): how often and how long the key reads the screen for a
+# lit PLAY or READY. A lobby still loading shows the button greyed for up to
+# about 3 s (2026-12-06 frames, ADR 209 D5).
+LOBBY_KEY_POLL_S = 0.3
+LOBBY_KEY_SCAN_S = 5.0
 
 # SAF-001.5: the states in which the game shows the lobby screen, where Enter
 # turns lobby manual on. Not GAME_LOBBY alone: after the operator cancels
@@ -580,6 +587,9 @@ class Controller:
         # Battle-state guard arm timestamp for the double-press force (see
         # _on_auto_mission_hotkey).
         self._auto_mission_force_armed_ts = 0.0
+        # The AUTO_MISSION_KEY's screen read, on a thread of its own so the key
+        # listener is not held for its OCR.
+        self._lobby_key_scan: "threading.Thread | None" = None
         self._crops: "dict[str, CropCoords]" = crops or {}
         self._auto_respawn_restart = True  # cleared by manual End press; restored when a mission starts
         # SAF-001.4 (operator, 2026-10-30): a takeover by MANUAL_TAKEOVER_KEY
@@ -825,6 +835,7 @@ class Controller:
         self._simulate_os_input = bool(simulate_os_input)
         self._disable_hotkeys = bool(disable_hotkeys)
         self._capture_with_overlay = bool(capture_with_overlay)
+        self._manual_cue = _c.manual_cue
         self._action_intents: list[dict] = []
         self._action_intents_lock = threading.Lock()
 
@@ -1329,6 +1340,12 @@ class Controller:
             "max_hold_sec": float(schema_default("terrain_service.golden_paths.follow.max_hold_s"))}
         self._golden_alt: "PathAltitude | None" = None
         self._golden_alt_pulse_s = float(schema_default("terrain_service.golden_paths.follow.alt_pulse_s"))
+        # ADR 210: the ring descent, and the nearest ring's height the tick hands it on each fix
+        # of a resupply run: (ring, height or None, distance m, map closing, monotonic time).
+        self._ring_descent: "RingDescent | None" = None
+        self._ring_descent_pulse_s = float(
+            schema_default("terrain_service.golden_paths.follow.ring_descent_pulse_s"))
+        self._ring_height: "tuple | None" = None
         # The resupply_candidate_*.png written when a marker first appears.
         self._resupply_save_candidate_frames = bool(_resupply_cfg.get(
             "save_candidate_frames",
@@ -1860,19 +1877,27 @@ class Controller:
             logger.info("\033[93mController: Enter — lobby manual (SAF-001.5): wingman "
                         "clicks nothing in the lobby until Enter again. A battle you "
                         "start is yours; '%s' hands it back.\033[0m", MISSION_J20_KEY)
+            play_cue(self._manual_cue, "lobby manual")
         return True
 
     def _on_auto_mission_hotkey(self, _e=None):
-        """AUTO_MISSION_KEY handler: force GAME_LOBBY, then click PLAY/READY.
+        """AUTO_MISSION_KEY handler: read the screen now and click PLAY/READY.
 
-        From a battle state (GAME_BATTLE, GAME_BATTLE_MANUAL,
-        GAME_BATTLE_EJECT) a single press is REFUSED: the key can be hit by
-        accident mid-flight (it was 'm', the game's own map key, until
-        2026-10-04), and forcing the FSM to GAME_LOBBY from a live
-        battle clicks PLAY into the battlefield and sets the lobby quick-scan
-        pressing ESC against the running game (2026-08-17 incident). A
-        second press within 2 s still forces it — the deliberate stuck-state
-        recovery stays available.
+        Outside a battle state the key starts `_scan_for_lobby_button`, which
+        reads fresh frames until a lit PLAY or READY shows and hands it to the
+        lobby scan to click. It looks at the screen, not at the FSM: at 08:25 on
+        2026-12-06 the FSM said GAME_STARTING with the lobby's READY on screen,
+        and the key did nothing. Until then it clicked the PLAY position without
+        reading anything in GAME_LOBBY, did nothing in GAME_WAITING and
+        GAME_STARTING, and held the lobby scan's own click off for 10 s.
+
+        From a battle state (GAME_BATTLE, GAME_BATTLE_EJECT) a single press is
+        REFUSED: the key can be hit by accident mid-flight (it was 'm', the
+        game's own map key, until 2026-10-04), and forcing the FSM to GAME_LOBBY
+        from a live battle sets the lobby quick-scan pressing ESC against the
+        running game (2026-08-17 incident). A second press within 2 s still
+        forces it, the deliberate stuck-state recovery. In GAME_BATTLE_MANUAL a
+        single press hands the aircraft back (SAF-001).
         """
         now = time.time()
         if now - self._last_auto_mission_key_ts < 0.5:  # debounce: ignore key-repeat
@@ -1883,14 +1908,6 @@ class Controller:
         # SAF-001.5: this key means "wingman, run unattended".
         self.end_lobby_manual(f"'{AUTO_MISSION_KEY}' started unattended mode")
         current_state = self._analyzer.game_state
-        if current_state in (GameState.GAME_WAITING, GameState.GAME_STARTING):
-            if self._on_auto_mission_key is not None:
-                self._on_auto_mission_key()
-            logger.info(
-                "Controller: '%s' pressed during %s — leaving matchmaking sequence undisturbed",
-                AUTO_MISSION_KEY, current_state.name,
-            )
-            return
         # SAF-001: in manual this key means "wingman, take it back" — a single
         # press, because the operator is deliberately flying and asking. The
         # double-press guard below exists for the OTHER battle states, where the key
@@ -1898,8 +1915,7 @@ class Controller:
         if current_state == GameState.GAME_BATTLE_MANUAL:
             self._release_manual_if_active()
             return
-        if current_state in (GameState.GAME_BATTLE, GameState.GAME_BATTLE_MANUAL,
-                             GameState.GAME_BATTLE_EJECT):
+        if current_state in (GameState.GAME_BATTLE, GameState.GAME_BATTLE_EJECT):
             if now - self._auto_mission_force_armed_ts > 2.0:
                 self._auto_mission_force_armed_ts = now
                 logger.info(
@@ -1910,28 +1926,67 @@ class Controller:
             logger.info(
                 "Controller: '%s' pressed twice during %s — forcing GAME_LOBBY",
                 AUTO_MISSION_KEY, current_state.name)
-        if current_state != GameState.GAME_LOBBY:
-            logger.info(
-                "Controller: '%s' key pressed — forcing GAME_LOBBY (was %s)",
-                AUTO_MISSION_KEY, current_state.name if hasattr(current_state, 'name') else current_state,
-            )
-            self._analyzer.trigger_event("manual_reset")
         if self._on_auto_mission_key is not None:
             self._on_auto_mission_key()
-        crop = next(
-            (c for c in ("PLAY", "READY") if c in self._crops),
-            None,
-        )
-        if crop is None:
-            logger.warning("Controller: '%s' pressed but no PLAY/READY crop configured", AUTO_MISSION_KEY)
+        # Matchmaking is left alone unless the screen shows the lobby; any other
+        # state is the stuck-state recovery, forced to GAME_LOBBY at once.
+        if current_state not in (GameState.GAME_LOBBY, GameState.GAME_WAITING,
+                                 GameState.GAME_STARTING):
+            logger.info("Controller: '%s' key pressed — forcing GAME_LOBBY (was %s)",
+                        AUTO_MISSION_KEY, current_state.name)
+            self._analyzer.trigger_event("manual_reset")
+        if self._lobby_key_scan is not None and self._lobby_key_scan.is_alive():
             return
-        logger.info("Controller: '%s' pressed in GAME_LOBBY - clicking %s (waiting for CANCEL)", AUTO_MISSION_KEY, crop)
-        self.click_crop(self._crops[crop], block=False, count=1, region_name=crop)
-        # Stamp the same cooldown the lobby quick-scan thread checks before it
-        # clicks PLAY/READY on its own (analyzer.py _last_lobby_play_click_ts).
-        # Without this, GAME_LOBBY entry resets that timestamp to 0, and the
-        # quick-scan thread re-clicks the same button ~1s later, undoing this click.
-        self._analyzer.note_lobby_click()
+        self._lobby_key_scan = threading.Thread(
+            target=self._scan_for_lobby_button, args=(current_state,),
+            name="lobby-key-scan", daemon=True)
+        self._lobby_key_scan.start()
+
+    def _scan_for_lobby_button(self, pressed_in: GameState) -> None:
+        """AUTO_MISSION_KEY: read fresh frames `LOBBY_KEY_POLL_S` apart, for up
+        to `LOBBY_KEY_SCAN_S`, until one shows a lit PLAY or READY (ADR 209 D5:
+        a greyed one does not take a click) or UNREADY. A lit button takes the
+        FSM to GAME_LOBBY if it is elsewhere and goes to the lobby scan, its
+        retry hold lifted, so the scan clicks it within one OCR batch and under
+        all its rules (finish round, squadron errand, join refused)."""
+        if self._capture is None:
+            logger.info("Controller: '%s' — no capture to read the screen with",
+                        AUTO_MISSION_KEY)
+            return
+        started = time.time()
+        greyed = False
+        while time.time() - started < LOBBY_KEY_SCAN_S:
+            try:
+                frame = self._capture.grab_from_thread()
+            except Exception as exc:
+                log_suppressed(logger, "lobby_key_scan_grab", exc)
+                frame = None
+            seen = self._analyzer.read_after_round(frame) if frame is not None else frozenset()
+            if "UNREADY" in seen:
+                logger.info("Controller: '%s' — UNREADY on screen: already ready, "
+                            "waiting for the squad", AUTO_MISSION_KEY)
+                return
+            lit = [b for b in ("PLAY", "READY")
+                   if b in seen and self._analyzer.lobby_button_lit(frame, b)]
+            if lit:
+                state = self._analyzer.game_state
+                if state != GameState.GAME_LOBBY:
+                    logger.info("Controller: '%s' — %s on screen in %s: the lobby is "
+                                "up, forcing GAME_LOBBY", AUTO_MISSION_KEY, lit[0], state.name)
+                    self._analyzer.trigger_event("manual_reset")
+                logger.info("Controller: '%s' — %s lit on screen %.1fs after the press; "
+                            "the lobby scan clicks it now", AUTO_MISSION_KEY, lit[0],
+                            time.time() - started)
+                self._analyzer.offer_lobby_frame(frame, clear_retry=True)
+                return
+            greyed = greyed or bool(seen & {"PLAY", "READY"})
+            if self._exit_event is not None and self._exit_event.wait(LOBBY_KEY_POLL_S):
+                return
+            if self._exit_event is None:
+                time.sleep(LOBBY_KEY_POLL_S)
+        logger.info("Controller: '%s' — no lit PLAY or READY on screen in %.0fs%s "
+                    "(pressed in %s); nothing clicked", AUTO_MISSION_KEY, LOBBY_KEY_SCAN_S,
+                    " (greyed)" if greyed else "", pressed_in.name)
 
     def _record_action_intent(self, action_type: str, **payload):
         intent = {
@@ -2093,7 +2148,8 @@ class Controller:
                             _mt_frame = self._capture.grab_from_thread()
                         except Exception:
                             logger.exception("Controller: failed to capture manual takeover frame")
-                    self._analyzer.trigger_event("manual_takeover")
+                    if self._analyzer.trigger_event("manual_takeover"):
+                        play_cue(self._manual_cue, "GAME_BATTLE_MANUAL")
                     if _mt_frame is not None and self._on_manual_takeover_frame is not None:
                         try:
                             self._on_manual_takeover_frame(_mt_frame)
@@ -4767,6 +4823,17 @@ class Controller:
         self._golden_follow_unseen = bool(cfg.get(
             "roll_without_marker",
             schema_default("terrain_service.golden_paths.follow.roll_without_marker")))
+        self._ring_descent = None
+        if bool(cfg.get("ring_descent",
+                        schema_default("terrain_service.golden_paths.follow.ring_descent"))):
+            self._ring_descent = RingDescent(
+                margin_m=num("ring_descent_margin_m"),
+                start_above_m=num("ring_descent_start_above_m"),
+                ttg_s=num("ring_descent_ttg_s"), max_down_deg=num("ring_descent_max_down_deg"),
+                min_gap_s=num("ring_descent_min_gap_s"),
+                min_pull_kph=num("ring_descent_min_pull_kph"),
+                max_s=num("ring_descent_max_s"), max_ring_m=num("ring_descent_max_ring_m"))
+            self._ring_descent_pulse_s = num("ring_descent_pulse_s")
 
     def golden_follow_new_round(self) -> None:
         """A round has started: draw its arm, log it, and tag the round."""
@@ -4775,8 +4842,10 @@ class Controller:
         arm = trial.new_round() if trial is not None else None
         if arm is None:
             return
-        logger.info("GOLDEN FOLLOW TRIAL: round %d — %s arm (ADR 206, share %.2f)",
-                    trial.rounds, arm, trial.share)
+        logger.info("GOLDEN FOLLOW TRIAL: round %d — %s arm (ADR 206%s, share %.2f)",
+                    trial.rounds, arm,
+                    ", ring descent ADR 210" if self._ring_descent is not None else "",
+                    trial.share)
         if self._round_note is not None:
             try:
                 self._round_note("follow_arm_" + arm, time.time())
@@ -4826,6 +4895,52 @@ class Controller:
                         "flight path %+.0f deg, wanted %+.0f (ADR 206)", action, alt, cmd[3],
                         cmd[4] or 0.0, angle, want)
         return action
+
+    def set_ring_height(self, ring, ring_alt: "float | None", ring_m: float,
+                        closing: bool = False) -> None:
+        """ADR 210: the nearest ring, its height (None when the map has none), how far it is,
+        and whether the map says the path ahead meets the ground. Main loop, each fix of a
+        resupply run; the pursuit loop reads it."""
+        self._ring_height = (ring, ring_alt, float(ring_m), bool(closing), time.monotonic())
+
+    def _ring_descent_step(self, blind: bool) -> "str | None":
+        """ADR 210: the ring descent's action this tick, "down", "up" or "hold", or None while no
+        descent flies. `blind`: the run seeks with every rack empty and nothing on screen to steer
+        at. The control arm runs the same law and logs it, and presses nothing."""
+        law = self._ring_descent
+        arm = self.golden_follow_arm()
+        if law is None or arm is None:
+            return None
+        h = self._ring_height
+        fresh = (h is not None and time.monotonic() - h[4] <= self._golden_follow_max_age_s
+                 and h[2] <= law.max_ring_m)
+        was = law.active
+        alt = rate = angle = None
+        if not blind or not fresh:
+            law.stop("a marker or a target in view, or the racks re-armed" if fresh
+                     else "no ring height")
+            action = None
+        else:
+            snap = self._telemetry_snapshot()
+            sample_ts = speed = None
+            if snap is not None:
+                alt, rate = snap.altitude.stable_value, snap.altitude.rate
+                angle, sample_ts = snap.pitch_angle_deg(), snap.altitude.ts
+                speed = snap.speed.value if snap.speed_fresh() else None
+            action = law.update(time.time(), alt, rate, angle, sample_ts, speed, h[1],
+                                closing=h[3])
+        if law.active and not was:
+            logger.info("RINGDESCENT[%s]: start ring=%s at %s (ADR 210)", arm, h[0], law.started)
+        elif was and not law.active:
+            logger.info("RINGDESCENT[%s]: over (%s)", arm, law.ended)
+        if action in ("down", "up"):
+            logger.info("RINGDESCENT[%s]: %s pulse at %s m, %s m/s, path %s deg, "
+                        "fastest %.0f m/s (ADR 210)", arm, action,
+                        "n/a" if alt is None else "%.0f" % alt,
+                        "n/a" if rate is None else "%+.0f" % rate,
+                        "n/a" if angle is None else "%+.0f" % angle,
+                        law.fastest_mps(alt or 0.0))
+        return action if arm == FOLLOW else None
 
     def _golden_follow_fresh(self):
         """The newest command if it is no older than max_fix_age_s, else None."""
@@ -6588,6 +6703,18 @@ class Controller:
                             priority_state = None
                         control_visible = (bool(visible) and not resupply_control
                                            and not resupply_search and not priority_control)
+                        # ADR 210: with every rack empty and nothing on screen to steer at, the
+                        # follow arm comes down to the nearest ring's height, wings level,
+                        # through ADR 171's descent pitch. A recovery, an evade or the climb-out
+                        # after a re-arm comes first, and its state waits for them.
+                        ring_descending = False
+                        if descent_action is None and not yielding and not rearm_climb_until:
+                            ring_action = self._ring_descent_step(
+                                resupply_search and not resupply_control
+                                and not priority_control and not bool(visible))
+                            if ring_action is not None:
+                                descent_action = ring_action
+                                ring_descending = True
                         # What the crash recovery waits on: the thing this cycle
                         # steers at, when it can see it. A control point or the
                         # crown with the steering counts as the resupply marker
@@ -6884,11 +7011,13 @@ class Controller:
                                             and icon_intent[0] == "turn")
                             if descent_action is not None and not icon_turning:
                                 self.release_pitch_hold(why="descent")
+                                pulse_s = (self._ring_descent_pulse_s if ring_descending
+                                           else self._j20_descent_pulse_s)
                                 if descent_action == "down" and not guard:
-                                    self.nose_down(hold_seconds=self._j20_descent_pulse_s,
+                                    self.nose_down(hold_seconds=pulse_s,
                                                    block=False, ignore_cancel=True)
                                 elif descent_action == "up":
-                                    self.nose_up(hold_seconds=self._j20_descent_pulse_s,
+                                    self.nose_up(hold_seconds=pulse_s,
                                                  block=False, ignore_cancel=True)
                             elif wings_level and self._icon_cfg.actuate_pitch:
                                 # HLDD 015 step 2b: the icon's points own pitch on
@@ -9034,6 +9163,16 @@ class Controller:
         nothing while the aircraft does not exist.
         """
         if not self._spawn_guard_enabled:
+            return
+        # SAF-001: a respawn in manual (SAF-001.4: an Enter takeover holds
+        # through deaths) is the operator's life. The guard used to start
+        # anyway and press nose-up once before its own state check ended it
+        # 0.3 s later (2026-12-06 07:31:27, 07:32:00). GAME_BATTLE_EJECT is
+        # not refused: an eject death hands back to GAME_BATTLE as the eject
+        # thread ends, and the guard then runs for wingman's life.
+        if getattr(self._analyzer, "game_state", None) == GameState.GAME_BATTLE_MANUAL:
+            logger.info("Controller: spawn guard not started — manual takeover, "
+                        "no nose-up (SAF-001)")
             return
         if self._spawn_guarding.is_set():
             logger.debug("Controller: spawn guard already in progress")

@@ -60,6 +60,9 @@ class ControllerConfig:
     simulate_os_input: bool = False
     disable_hotkeys: bool = False
     capture_with_overlay: bool = True
+    # `sound.manual_cue`: played when manual mode starts. Live runs only, so
+    # main passes it and every other lane keeps the silent "".
+    manual_cue: str = ""
 
     # --- Subsystem blocks, passed through to the owning helpers ---
     telemetry: dict = field(default_factory=dict)

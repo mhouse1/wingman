@@ -157,6 +157,11 @@ CLICK_TO_FAST_AFTER_BLANK_S = 1.0
 # lobby is up.
 AFTER_ROUND_CROPS = ("PLAY", "READY", "UNREADY", "click_to", "FINAL_CONTINUE")
 LOBBY_BUTTONS = frozenset(("PLAY", "READY", "UNREADY"))
+# ADR 209 D5: a PLAY or READY button is lit, and takes a click, when the 90th
+# percentile of its crop's grey level reaches this. Measured 2026-12-06: lit
+# buttons 255 in every archived lobby and in the live frames; the greyed button
+# of a lobby still loading 188; the UNREADY state 172.
+LOBBY_BUTTON_LIT_P90 = 230
 
 # ADR 084: states where the FSM has lost the screen and a recovery action is
 # warranted. Deliberately EXCLUDES GAME_LOBBY / GAME_WAITING — unlike the popup
@@ -1497,6 +1502,7 @@ class GameStateAnalyzer:
         self._click_to_latest_frame = None
         self._click_to_frame_ts = 0.0
         self._click_to_frame_lock = threading.Lock()
+        self._greyed_log_ts = 0.0   # ADR 209 D5: last "greyed — not clicking yet" line
         self._click_to_thread_started = False
         self._click_to_stop = threading.Event()
         _stall_cfg = config.get("stall_recovery", {}) or {}
@@ -1954,15 +1960,6 @@ class GameStateAnalyzer:
         """
         self._controller = controller
 
-    def note_lobby_click(self) -> None:
-        """The controller clicked PLAY/READY itself (the 'm' hotkey).
-
-        Stamps the cooldown the lobby quick-scan checks before its own click, so
-        it does not re-click the same button about a second later and undo this
-        one. CR-018-15: replaces the controller writing _last_lobby_play_click_ts.
-        """
-        self._last_lobby_play_click_ts = time.time()
-
     def wake_lobby_scan(self) -> None:
         """Start the lobby quick-scan's next cycle now instead of at its next
         one-second tick. The operator's Enter that ends lobby manual calls it,
@@ -1971,15 +1968,21 @@ class GameStateAnalyzer:
         """
         self._lobby_quick_scan_wake.set()
 
-    def offer_lobby_frame(self, frame) -> None:
+    def offer_lobby_frame(self, frame, clear_retry: bool = False) -> None:
         """ADR 209: hand the lobby scan a frame that shows the lobby and start
-        its next cycle now. The click-through calls it once a fresh frame reads
-        PLAY, READY or UNREADY, so PLAY is clicked on that frame instead of on
-        the main loop's next one, up to 1.5 s older. The click itself, and every
-        rule that can hold it back, stay in the lobby scan."""
+        its next cycle now. The click-through calls it once a fresh frame shows
+        a lit PLAY or READY, so it is clicked on that frame instead of on the
+        main loop's next one, up to 1.5 s older. The click itself, and every
+        rule that can hold it back, stay in the lobby scan.
+
+        `clear_retry` lifts the 10 s retry hold after a PLAY/READY click: the
+        operator's 'n' asks for a click now, and a click held back because an
+        earlier one was lost is the case it is pressed for (2026-12-06 08:25)."""
         with self._click_to_frame_lock:
             self._click_to_latest_frame = frame
             self._click_to_frame_ts = time.time()
+        if clear_retry:
+            self._last_lobby_play_click_ts = 0.0
         self._lobby_quick_scan_wake.set()
 
     def claim_lobby_click(self) -> bool:
@@ -4789,6 +4792,26 @@ class GameStateAnalyzer:
                                     "leaving it via the red X\033[0m",
                                     (time.time() - self._squad_lobby_since) / 60.0)
                             handled = True
+                        elif not self.lobby_button_lit(frame, crop):
+                            # ADR 209 D5: a lobby still loading shows the button
+                            # greyed, and OCR reads it all the same; a click on it
+                            # is lost, and QUEUE_FALLBACK can take the lost click
+                            # for a match search (2026-12-06 08:25, 09:06). Read
+                            # again next cycle.
+                            if time.time() - self._greyed_log_ts >= 5.0:
+                                self._greyed_log_ts = time.time()
+                                logger.info("Lobby quick-scan: %s greyed — the lobby is "
+                                            "still loading, not clicking yet (ADR 209)", crop)
+                            handled = True
+                        elif self.lobby_manual_active():
+                            # SAF-001.5: operator_holds is read once, before the
+                            # OCR batch. Enter pressed during the batch must still
+                            # stop the click (2026-12-06 10:17:48.78: Enter, then
+                            # READY clicked at 10:17:49.03 from a cycle begun before).
+                            logger.info("Lobby quick-scan: %s visible but the operator "
+                                        "took the lobby during the read — not clicking "
+                                        "(SAF-001.5)", crop)
+                            handled = True
                         else:
                             self.capture_waiting_cancel_baseline(frame)
                             logger.info(
@@ -5804,6 +5827,23 @@ class GameStateAnalyzer:
         except Exception as e:
             logger.warning("Analyzer: after-round read failed: %s", e)
             return frozenset()
+
+    def lobby_button_lit(self, frame, crop: str) -> bool:
+        """ADR 209 D5: whether the PLAY or READY button in `frame` is lit. A
+        lobby still loading shows the button greyed, and OCR reads its text all
+        the same, but a click on it is lost (3 of the first 12 rounds on
+        2026-12-06). No OCR: the grey level of the crop."""
+        if frame is None or crop not in self.crops:
+            return False
+        try:
+            region = get_crop(frame, *self.crops[crop][:4])
+            if region is None or region.size == 0:
+                return False
+            grey = cv2.cvtColor(region, cv2.COLOR_BGR2GRAY) if region.ndim == 3 else region
+            return float(np.percentile(grey, 90)) >= LOBBY_BUTTON_LIT_P90
+        except Exception as e:
+            logger.debug("Analyzer: lobby button lit check failed: %s", e)
+            return False
 
     def scan_region_for_leave(self, frame) -> bool:
         """Synchronously scan the LEAVE crop — the squad-leave confirmation

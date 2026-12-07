@@ -137,3 +137,82 @@ def test_key_repeat_debounce_ignored_outright(monkeypatch):
     ctrl._on_auto_mission_hotkey()
     ctrl._on_auto_mission_hotkey()   # <0.5 s later: key repeat
     assert analyzer.triggered == []
+
+
+# --- The key reads the screen (2026-12-06) ------------------------------------
+#
+# At 08:25 the FSM said GAME_STARTING while the lobby showed READY: an earlier
+# READY click had landed on a greyed button. The operator pressed 'n' and the key
+# did nothing ("leaving matchmaking sequence undisturbed"); READY was clicked 19 s
+# later, after ADR 102's walk-back. In GAME_LOBBY the key clicked the PLAY
+# position without reading anything, then held the lobby scan's click off 10 s.
+
+class _Capture:
+    def __init__(self, frames):
+        self.frames = list(frames)
+
+    def grab_from_thread(self):
+        return self.frames.pop(0) if self.frames else None
+
+
+class _ScreenAnalyzer(_FakeFSMAnalyzer):
+    """Frames are dicts: {"seen": {...}, "lit": bool}."""
+
+    def read_after_round(self, frame):
+        return frozenset(frame["seen"]) if frame else frozenset()
+
+    def lobby_button_lit(self, frame, crop):
+        return bool(frame and frame.get("lit"))
+
+
+def _press(monkeypatch, state, frames):
+    analyzer = _ScreenAnalyzer(state)
+    ctrl = _make_ctrl(monkeypatch, analyzer)
+    ctrl._capture = _Capture(frames)
+    ctrl._exit_event = None
+    monkeypatch.setattr(controller_module, "LOBBY_KEY_POLL_S", 0.0)
+    clicked = []
+    ctrl.click_crop = lambda *a, **k: clicked.append(a)
+    ctrl._on_auto_mission_hotkey()
+    if ctrl._lobby_key_scan is not None:
+        ctrl._lobby_key_scan.join(timeout=5.0)
+    return analyzer, clicked
+
+
+def test_a_lit_ready_on_screen_is_clicked_whatever_the_fsm_says(monkeypatch):
+    lobby = {"seen": {"READY"}, "lit": True}
+    analyzer, clicked = _press(monkeypatch, GameState.GAME_STARTING, [lobby])
+    assert analyzer.triggered == ["manual_reset"]
+    assert analyzer.offered_lobby_frames == [(lobby, True)], \
+        "the lobby scan gets the frame, its retry hold lifted"
+    assert clicked == [], "the click is the lobby scan's, under its rules"
+
+
+def test_in_the_lobby_the_key_reads_the_screen_and_clicks_nothing_blind(monkeypatch):
+    lobby = {"seen": {"PLAY"}, "lit": True}
+    analyzer, clicked = _press(monkeypatch, GameState.GAME_LOBBY, [lobby])
+    assert analyzer.triggered == []
+    assert analyzer.offered_lobby_frames == [(lobby, True)]
+    assert clicked == []
+
+
+def test_a_greyed_button_is_waited_for_until_it_lights(monkeypatch):
+    greyed = {"seen": {"READY"}, "lit": False}
+    lit = {"seen": {"READY"}, "lit": True}
+    analyzer, _ = _press(monkeypatch, GameState.GAME_LOBBY, [greyed, greyed, lit])
+    assert analyzer.offered_lobby_frames == [(lit, True)]
+
+
+def test_matchmaking_with_no_lobby_on_screen_is_left_alone(monkeypatch):
+    monkeypatch.setattr(controller_module, "LOBBY_KEY_SCAN_S", 0.05)
+    searching = {"seen": set(), "lit": False}
+    analyzer, clicked = _press(monkeypatch, GameState.GAME_WAITING, [searching] * 1000)
+    assert analyzer.triggered == []
+    assert "offered_lobby_frames" not in analyzer.__dict__
+    assert clicked == []
+
+
+def test_unready_on_screen_needs_no_click(monkeypatch):
+    analyzer, _ = _press(monkeypatch, GameState.GAME_LOBBY,
+                         [{"seen": {"UNREADY"}, "lit": False}])
+    assert "offered_lobby_frames" not in analyzer.__dict__

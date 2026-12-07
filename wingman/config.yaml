@@ -558,6 +558,11 @@ crops:
 finish_round_then_exit:
   close_game: true            # false stops wingman only, leaving game + display
   game_term_grace_s: 5.0      # SIGTERM to SIGKILL, matching launch-game's settle
+# Played when manual mode starts: Enter in the lobby (lobby manual) and the
+# FSM's entry to GAME_BATTLE_MANUAL. Live runs only; "" turns it off. A relative
+# path is from the repository root.
+sound:
+  manual_cue: scripts/Submarine_Sonar_Ping_-_Sound_Effect_HD.mp3
 # ADR 202: MetalStorm's memory grows +304 MB/h for as long as it runs (2026-11-22,
 # 513 -> 3,870 MB in 7.1 h). After `rounds` finished rounds wingman stops at the
 # lobby and closes the game as 'z' does, waits `wait_s`, and exits 75; make r
@@ -2701,10 +2706,15 @@ terrain_service:
   # ADR 206 verdict (2026-12-04): golden paths off (follow_paths: false). Over 218 rounds since
   # D8, the follow arm re-armed 49 times in 111 rounds against 79 in 107 (p 0.012), the loss in
   # the runs a path engaged (24 against 62). The ring return stays in the trial alone.
+  # ADR 210 (2026-12-06): the ring return off. Over 325 rounds from 2026-12-04 19:11 to 12-06
+  # 09:40 its arm re-armed 41 times in 167 rounds against 64 in 158 (p 0.032), and on both arms
+  # the long blind searches sat a median of about 1,100 m above the ring. The follow arm now
+  # flies the ring descent instead: down to the nearest ring's height (ring_descent).
   golden_paths:
     enabled: true
     follow: {share: 0.5, roll_without_marker: true, capture_between_fixes: true,
-             kp: 1.2, max_hold_s: 1.2, closest_path: true, ring_return: true, follow_paths: false}
+             kp: 1.2, max_hold_s: 1.2, closest_path: true, ring_return: false, follow_paths: false,
+             ring_descent: true}
   # The game's map names (MATCH:) to their data. ICEBOUND = arctic-3 and STORMBREAK =
   # seastacks are inferred from the minimaps; a wrong pairing shows as weak-match fixes.
   # Variants share their day geometry (measured: under 0.02% of cells differ); ICEBOUND

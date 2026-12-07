@@ -631,7 +631,7 @@ def _r_recipe() -> str:
 
 
 def test_the_session_loop_rebuilds_the_record_detached_after_wingman_exits():
-    """Design 017: `make airspace` after every session, so the record, the candidates and the
+    """Design 017: `make airspace-build` after every session, so the record, the candidates and the
     scenes follow the flying without anyone running it. It must not hold the relaunch, must not
     change the exit status the ADR 202 loop reads, and must not name $(MAKE): a recipe line that
     does runs even under `make -n` (2026-11-23, `make -n r3` started wingman)."""
@@ -640,7 +640,7 @@ def test_the_session_loop_rebuilds_the_record_detached_after_wingman_exits():
     rebuild_at = recipe.index("if [ -d test_screenshots/terrain ]")
     assert status_at < rebuild_at < recipe.index("done;")
     rebuild = recipe[rebuild_at:recipe.index("fi;", rebuild_at) + 3]
-    assert "airspace" in rebuild
+    assert "airspace-build" in rebuild
     assert "$(CYCLE_MAKE)" in rebuild and "$(MAKE)" not in rebuild
     assert "& )" in rebuild                      # detached: the relaunch does not wait for it
     assert "nice -n" in rebuild
