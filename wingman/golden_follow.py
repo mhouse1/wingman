@@ -44,6 +44,7 @@ import numpy as np
 from .config_schema import schema_default
 from .golden_path import heading_deg
 from .map_steer import MapPointSteer, MapSteer, relative_bearing
+from .round_trial import RoundTrial
 
 FOLLOW, CONTROL = "follow", "control"
 ON_FINAL_DEG = 45.0     # on the final stretch: the heading within this of the path's own
@@ -61,29 +62,11 @@ def _d(key: str):
     return schema_default(f"terrain_service.golden_paths.follow.{key}")
 
 
-class GoldenFollowTrial:
+class GoldenFollowTrial(RoundTrial):
     """This round's arm (ADR 205 D3), drawn at the round start on the main loop."""
 
     def __init__(self, share: float, rng: "random.Random | None" = None) -> None:
-        if not 0.0 <= share <= 1.0:
-            raise ValueError(f"golden_paths.follow.share {share!r} is outside 0 to 1")
-        self.share = float(share)
-        self._rng = rng if rng is not None else random.Random()
-        self.arm: "str | None" = None
-        self.rounds = 0
-
-    @property
-    def enabled(self) -> bool:
-        return self.share > 0.0
-
-    def new_round(self) -> "str | None":
-        """Draw this round's arm, or None while the trial is off."""
-        if not self.enabled:
-            self.arm = None
-            return None
-        self.arm = FOLLOW if self._rng.random() < self.share else CONTROL
-        self.rounds += 1
-        return self.arm
+        super().__init__(share, FOLLOW, CONTROL, label="golden_paths.follow.share", rng=rng)
 
 
 def approach_end(pts: np.ndarray, rearm_xz) -> int:
@@ -184,6 +167,32 @@ def reading_ring_alt(reading) -> "float | None":
     return ring_altitude(paths)
 
 
+def descent_ring(arena, x: float, z: float, reach_m: "float | None") -> "tuple | None":
+    """ADR 210, revised 2026-12-07: the ring the descent aims for, as (ring, height, distance m):
+    the lowest ring with a known height within `reach_m` of (x, z), whatever the heading. None
+    when no ring qualifies.
+
+    The ring a resupply run heads for (`GoldenPaths.observe`) is the nearest within 45 deg of the
+    heading, and an empty-rack search circles, so it changed every few seconds. On Crucible at
+    2026-12-07 03:37 it switched between ring 0 (642 m, 4 km off) and ring 1 (about 1,700 m,
+    2.2 km off), and each switch to ring 1 ended the descent (Anomaly 017)."""
+    if arena is None or not reach_m:
+        return None
+    best = None
+    for i, site in enumerate(arena.sites):
+        if math.isnan(site[0]):
+            continue
+        dist = math.hypot(site[0] - x, site[1] - z)
+        if dist > reach_m:
+            continue
+        alt = arena.site_alt(i)
+        if alt is None:
+            alt = ring_altitude(tuple(p for p in arena.paths if p["site"] == i))
+        if alt is not None and (best is None or alt < best[1]):
+            best = (i, float(alt), dist)
+    return best
+
+
 def closing_side_guard(cmd: MapSteer, way_out: "dict | None") -> MapSteer:
     """ADR 206 D8, revised 2026-12-03: no roll toward the side the map says meets the ground first.
 
@@ -280,7 +289,7 @@ class PathAltitude:
 
 
 class RingDescent:
-    """ADR 210: bring an empty-rack search down to the nearest ring's height.
+    """ADR 210: bring an empty-rack search down to a ring's height.
 
     Anomaly 017: with every rack empty and no marker on screen, the search circles far above the
     ring, and the marker stays under the camera's view. Over 26 searches of 20 s or more from
@@ -288,8 +297,10 @@ class RingDescent:
     height. 22 had an emergency climb in the 40 s before them, and 18 of those handed back with the
     path still climbing, so the aircraft zoomed on with nothing to bring it down (measured).
 
+    The ring is the lowest within reach, whatever the heading (`descent_ring`, revised 2026-12-07).
     It starts once the altitude is `start_above_m` over the target, which is the ring's height plus
-    `margin_m`. It ends at the target, or after `max_s`. Each decision uses a new flight-path
+    `margin_m`. While it flies the target never rises: a higher ring fed on the way down does not
+    end it. It ends at the target, or after `max_s`. Each decision uses a new flight-path
     sample, no sooner than `min_gap_s` after the last pulse:
 
     - "down" while the path is shallower than `-max_down_deg` and the descent is under half the
@@ -356,7 +367,12 @@ class RingDescent:
             self.active, self.target_m, self._since = True, target, now
             self.ended = None
             self.started = f"{alt:.0f} m, the ring {ring_alt:.0f} m, down to {target:.0f} m"
-        self.target_m = target              # the nearest ring can change on the way down
+        else:
+            # Revised 2026-12-07: the ring fed can change on the way down, and a higher one ended
+            # every descent that logged "at the target" from 2026-12-06 13:51 to 12-07 07:05, at
+            # 1,338 to 1,949 m, none at its own ring (Anomaly 017). The target only falls.
+            target = min(target, self.target_m)
+        self.target_m = target
         if now - self._since >= self.max_s:
             self.stop(f"time limit at {alt:.0f} m" if alt is not None else "time limit")
             return None

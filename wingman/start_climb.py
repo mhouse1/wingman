@@ -16,35 +16,19 @@ from __future__ import annotations
 
 import random
 
+from .round_trial import RoundTrial
+
 SKIP, CLIMB = "skip", "climb"
 
 
-class StartClimbTrial:
+class StartClimbTrial(RoundTrial):
     """This round's arm. `skip` (with probability `share`): a life with no target
     in view at the end of its watch skips the climb when the terrain service's
     level path is clear. `climb`: the climb starts as before, and the verdict is
     only logged. Drawn at the round start (main loop); read on the mission thread."""
 
     def __init__(self, share: float, rng: "random.Random | None" = None) -> None:
-        if not 0.0 <= share <= 1.0:
-            raise ValueError(f"start_skip_share {share!r} is outside 0 to 1")
-        self.share = float(share)
-        self._rng = rng if rng is not None else random.Random()
-        self.arm: "str | None" = None
-        self.rounds = 0
-
-    @property
-    def enabled(self) -> bool:
-        return self.share > 0.0
-
-    def new_round(self) -> "str | None":
-        """Draw this round's arm, or None while the skip is off."""
-        if not self.enabled:
-            self.arm = None
-            return None
-        self.arm = SKIP if self._rng.random() < self.share else CLIMB
-        self.rounds += 1
-        return self.arm
+        super().__init__(share, SKIP, CLIMB, label="start_skip_share", rng=rng)
 
     def skips(self) -> bool:
         return self.arm == SKIP

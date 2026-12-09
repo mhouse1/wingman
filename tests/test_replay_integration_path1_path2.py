@@ -439,7 +439,8 @@ class FakeController:
         self._fire_eject_complete()
 
     # --- Clicks / crops ---
-    def click_crop(self, _crop, block=False, count=1, region_name=None) -> None:
+    def click_crop(self, _crop, block=False, count=1, region_name=None,
+                   detach_pointer=False) -> None:
         self._intents.append(
             {"action_type": "click_crop", "region_name": region_name, "count": count}
         )

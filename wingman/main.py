@@ -45,12 +45,14 @@ from .warning_agreement import WarningAgreement
 from .agreement_trial import AgreementTrial
 from .terrain_loom import TerrainLoom
 from .golden_follow import GoldenFollower
+from .known_air import TerrainEscape
 from .golden_path import GoldenPaths
 from .terrain_service import TerrainService
 from .mission_stats import MissionStatsTracker
 from .round_performance import (CAPTURE_DIR as ROUND_PERFORMANCE_DIR, KDA_CROP, SCORE_CROP,
                                 describe_read, frame_tag, read_panel, read_round,
                                 save_frame as save_round_frame, unread_reason)
+from .round_trial import TRIALS_DIR, read_share
 from . import jet_name
 from .jet_name import JetRecheck, read_jet
 from . import squadron_ranking
@@ -156,6 +158,29 @@ LOBBY_POLL_S = 0.3
 LOBBY_WAIT_S = 12.0
 FINAL_CONTINUE_RECLICK_S = 3.0
 FINAL_CONTINUE_MAX_CLICKS = 3
+# ADR 213: a "Click to Continue" prompt still up once the page clicks are spent
+# is clicked again with the host pointer detached, this far apart, at most this
+# many more times. On 2026-12-08 at 17:02 seven clicks did not move the podium
+# page, and the watcher waited out LOBBY_WAIT_S with the prompt on screen. A
+# re-click that takes brings up the next page, which shows the prompt too, so
+# the budget covers a full set of pages.
+PROMPT_RECLICK_S = 1.0
+PROMPT_RECLICK_MAX = GAME_END_MAX_CLICKS
+# ADR 213: REVEAL ALL after CONTINUE (13 of the 20 waits that ran out on
+# 2026-12-08) is clicked when seen. The reward summary it brings up takes a second
+# click on the same spot REVEAL_SECOND_CLICK_S later, as the lobby scan makes it
+# (ADR 026, ADR 196 D10), but only on a frame that shows no lobby button.
+# REVEAL_ALL_MAX_CLICKS bounds the clicks on that spot.
+REVEAL_SECOND_CLICK_S = 3.0
+REVEAL_ALL_MAX_CLICKS = 3
+# ADR 213: TAP HERE TO CONTINUE is clicked when seen, again only this long after
+# the last click, at most this many times.
+TAP_HERE_RECLICK_S = 3.0
+TAP_HERE_MAX_CLICKS = 3
+# The end screens the watcher reads, as against the lobby's buttons. A frame that
+# shows none of them, nor the lobby, is the reward summary REVEAL ALL leaves.
+END_SCREEN_BUTTONS = frozenset(("click_to", "FINAL_CONTINUE", "REVEAL_ALL",
+                                "TAP_HERE_TO_CONTINUE"))
 # ADR 209: a prompt read that misses is read again this long later before the
 # pages are taken as done. One miss ended them on 2026-12-05/06 while the end
 # screens were still up, in 3 of 57 rounds; those took 26, 62 and 81 s from the
@@ -380,11 +405,28 @@ def _watch_for_the_lobby(ctrl, analyzer, logger, grab_frame, sleep_fn, clock,
     `FINAL_CONTINUE_MAX_CLICKS`. A frame showing CONTINUE when it is clicked
     again is kept with `save_frame`. Every click is on a frame that does not
     show the lobby: CONTINUE's click point lies inside the PLAY and READY crops.
+
+    ADR 213: once `prompt_clicks_left` is spent, a prompt still showing is
+    clicked again with the host pointer detached, `PROMPT_RECLICK_S` apart, at
+    most `PROMPT_RECLICK_MAX` times; the frame of the first is kept. REVEAL ALL
+    and TAP HERE TO CONTINUE are clicked as the lobby scan clicks them,
+    including REVEAL ALL's second click on the reward summary, which needs a
+    frame that shows none of `END_SCREEN_BUTTONS`. The wait for the lobby runs
+    `LOBBY_WAIT_S` from the pages or from the last of these clicks, whichever
+    is later.
     """
     started = clock()
+    wait_from = started
     continue_clicks = 0
     last_continue = None
     first_seen = None
+    reclicks = 0
+    last_reclick = None
+    reveal_clicks = 0
+    last_reveal = None
+    summary_owed = False
+    tap_clicks = 0
+    last_tap = None
     while True:
         frame = grab_frame()
         if frame is None:
@@ -409,6 +451,18 @@ def _watch_for_the_lobby(ctrl, analyzer, logger, grab_frame, sleep_fn, clock,
             ctrl.click_crop(analyzer.crops["click_to"], block=True, count=1,
                             region_name=REGION_CLICK_TO_CONTINUE)
             prompt_clicks_left -= 1
+        elif "click_to" in seen and reclicks < PROMPT_RECLICK_MAX and (
+                last_reclick is None or now - last_reclick >= PROMPT_RECLICK_S):
+            if not reclicks:
+                logger.warning("End-of-round: 'Click to Continue' still up after the page "
+                               "clicks; clicking it again with the host pointer detached "
+                               "(ADR 213)")
+                if save_frame is not None:
+                    save_frame(frame, f"{stamp}_prompt_still_up")
+            ctrl.click_crop(analyzer.crops["click_to"], block=True, count=1,
+                            region_name=REGION_CLICK_TO_CONTINUE, detach_pointer=True)
+            reclicks += 1
+            last_reclick = wait_from = now
         elif "FINAL_CONTINUE" in seen and continue_clicks < FINAL_CONTINUE_MAX_CLICKS and (
                 last_continue is None or now - last_continue >= FINAL_CONTINUE_RECLICK_S):
             if continue_clicks:
@@ -420,10 +474,36 @@ def _watch_for_the_lobby(ctrl, analyzer, logger, grab_frame, sleep_fn, clock,
                             region_name="FINAL_CONTINUE")
             continue_clicks += 1
             last_continue = now
-        if now - started >= LOBBY_WAIT_S:
-            logger.warning("End-of-round: no lobby %.0fs after the pages (%d CONTINUE "
+        elif "REVEAL_ALL" in seen and reveal_clicks < REVEAL_ALL_MAX_CLICKS and (
+                last_reveal is None or now - last_reveal >= REVEAL_SECOND_CLICK_S):
+            logger.info("End-of-round: REVEAL ALL showing, clicking it (ADR 213)")
+            ctrl.click_crop(analyzer.crops["REVEAL_ALL"], block=True, count=1,
+                            region_name="REVEAL_ALL")
+            reveal_clicks += 1
+            last_reveal = wait_from = now
+            summary_owed = True
+        elif (summary_owed and reveal_clicks < REVEAL_ALL_MAX_CLICKS
+              and now - last_reveal >= REVEAL_SECOND_CLICK_S
+              and not seen & END_SCREEN_BUTTONS):
+            logger.info("End-of-round: REVEAL ALL's second click, on the reward summary "
+                        "(ADR 196 D10, ADR 213)")
+            ctrl.click_crop(analyzer.crops["REVEAL_ALL"], block=True, count=1,
+                            region_name="REVEAL_ALL")
+            reveal_clicks += 1
+            last_reveal = wait_from = now
+            summary_owed = False
+        elif "TAP_HERE_TO_CONTINUE" in seen and tap_clicks < TAP_HERE_MAX_CLICKS and (
+                last_tap is None or now - last_tap >= TAP_HERE_RECLICK_S):
+            logger.info("End-of-round: TAP HERE TO CONTINUE showing, clicking it (ADR 213)")
+            ctrl.click_crop(analyzer.crops["TAP_HERE_TO_CONTINUE"], block=True, count=1,
+                            region_name="TAP_HERE_TO_CONTINUE")
+            tap_clicks += 1
+            last_tap = wait_from = now
+        if now - wait_from >= LOBBY_WAIT_S:
+            logger.warning("End-of-round: no lobby %.0fs after %s (%d CONTINUE "
                            "clicks); the lobby scan takes it from here (ADR 209)",
-                           LOBBY_WAIT_S, continue_clicks)
+                           LOBBY_WAIT_S, "the pages" if wait_from == started
+                           else "the last click (ADR 213)", continue_clicks)
             return None
         sleep_fn(LOBBY_POLL_S)
 
@@ -1106,13 +1186,14 @@ def main():
         # typing cannot fly the aircraft.
         set_injected_keys(INJECTABLE_KEYS)
         set_takeover_keys(TAKEOVER_KEYS)
-        # SAF-001: 'u' hands the aircraft back — the key the operator already
-        # used for this in GAME_BATTLE. It is injected by wingman, so it is
-        # delivered only while manual is active.
+        # SAF-001: the start key hands the aircraft back. Home since ADR 212;
+        # wingman never injects it, so these carve-outs no longer matter for
+        # it, but they keep it deliverable if it is ever rebound to a key
+        # wingman presses.
         set_handback_keys(
             (MISSION_J20_KEY, AUTO_MISSION_KEY),
             manual_state_fn=lambda: analyzer.game_state == GameState.GAME_BATTLE_MANUAL)
-        # 'u' must ALSO work outside manual takeover — it is the operator's
+        # The start key must ALSO work outside manual takeover — it is the operator's
         # safety valve for forcing GAME_BATTLE out of any wedged state (e.g. a
         # stuck GAME_LOBBY blackout), not just the handback case above.
         # controller.py's own programmatic-key bracket + grace window already
@@ -2059,6 +2140,21 @@ def main():
         _follow_cfg = (_ts_cfg.get("golden_paths") or {}).get("follow") or {}
         ctrl.configure_golden_follow(_follow_cfg)
         behavior_tree.set_golden_follower(GoldenFollower(_follow_cfg))
+        # ADR 214: in the rounds its trial draws, a terrain warning flies the way out that stays
+        # in known-good air (the free-airspace record and the golden paths). share 0 is off.
+        behavior_tree.set_terrain_escape(TerrainEscape(_ts_cfg.get("known_air"), _ts_cfg.get("maps")))
+        # ADR 211: with allocation `thompson`, the start-climb trial draws at the share
+        # scripts/trial-shares.py wrote after the last session. Live only: tests and
+        # replays draw at start_skip_share. A share of 0 keeps the trial off.
+        _acs_cfg = cfg.get("acs_mission") or {}
+        _skip_share = float(_acs_cfg.get(
+            "start_skip_share", schema_default("acs_mission.start_skip_share")))
+        if _skip_share > 0.0 and _acs_cfg.get("start_skip_allocation", schema_default(
+                "acs_mission.start_skip_allocation")) == "thompson":
+            _share, _from_file, _note = read_share(TRIALS_DIR / "start_climb.json", _skip_share)
+            ctrl.set_start_climb_share(_share)
+            (logger.info if _from_file else logger.warning)(
+                "START CLIMB TRIAL: share %.2f from %s (ADR 211)", _share, _note)
     tracking_hud = TrackingHudHandler(
         target_tracker, hud_renderer, analyzer, ctrl, cfg.get("tracking", {}),
         nav_source=behavior_tree,

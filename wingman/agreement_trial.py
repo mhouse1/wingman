@@ -22,34 +22,18 @@ from __future__ import annotations
 
 import random
 
+from .round_trial import RoundTrial
+
 # The pursuit's name for the marker (Controller._note_pursuit_objective).
 RESUPPLY = "resupply marker"
 
 
-class AgreementTrial:
+class AgreementTrial(RoundTrial):
     """The current round's arm. One caller draws (the round start, main loop);
     the controller reads the arm from its climb and pursuit threads."""
 
     def __init__(self, share: float, rng: "random.Random | None" = None) -> None:
-        if not 0.0 <= share <= 1.0:
-            raise ValueError(f"resupply_holdoff_share {share!r} is outside 0 to 1")
-        self.share = float(share)
-        self._rng = rng if rng is not None else random.Random()
-        self.arm: "str | None" = None
-        self.rounds = 0             # rounds whose arm was drawn
-
-    @property
-    def enabled(self) -> bool:
-        return self.share > 0.0
-
-    def new_round(self) -> "str | None":
-        """Draw this round's arm, or None while the trial is off."""
-        if not self.enabled:
-            self.arm = None
-            return None
-        self.arm = "holdoff" if self._rng.random() < self.share else "override"
-        self.rounds += 1
-        return self.arm
+        super().__init__(share, "holdoff", "override", label="resupply_holdoff_share", rng=rng)
 
     def agreement_breaks_holdoff(self, objective: "str | None") -> bool:
         """Whether two agreeing warnings may set aside the hold-off for `objective`."""

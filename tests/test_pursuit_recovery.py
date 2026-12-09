@@ -510,6 +510,43 @@ def test_every_map_climb_held_off_for_an_objective_is_logged(monkeypatch, caplog
     assert len(held) == 3 and "resupply marker" in held[0]
 
 
+def test_a_known_air_escape_climb_starts_with_the_target_in_view(monkeypatch, caplog):
+    """ADR 214 D4 (operator, 2026-12-08: "chases too"). Live, 2026-12-08 22:32:16 to 22:32:24 on
+    Crucible: the escape asked for six climbs with the target in view, each was held off for it
+    (ADR 174), the chase steered the nose down at its target and the aircraft flew level into
+    rising ground. 35 of the first session's 47 escape climbs were held off that way."""
+    ctrl = _crash_ctrl(monkeypatch, _Analyzer(altitude=900.0, angle=-20.0))
+    ctrl.set_terrain_service(_MapSaysClimb())
+    ctrl._pursuing.set()
+    ctrl._note_pursuit_objective("target")
+    ctrl.hold_terrain_escape(time.time() + 4.0)
+    with caplog.at_level(logging.INFO, logger="wingman.controller"):
+        ctrl.climb_mode(emergency=True)
+        try:
+            assert _wait(ctrl.pursuit_recovery_active)
+        finally:
+            _stop(ctrl)
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "map climb held off" not in text
+    assert "climb starts with the target in view — the known-air escape holds" in text
+
+
+def test_the_escape_hold_alone_does_not_start_a_recovery_with_the_target_in_view(
+        monkeypatch, caplog):
+    """ADR 214: only the escape's own climb (the map's climb request) starts with an objective in
+    view. Another emergency during the hold is still held off for it."""
+    ctrl = _crash_ctrl(monkeypatch, _Analyzer(altitude=900.0, angle=-20.0))
+    ctrl.set_terrain_service(_MapSaysClimb(now=False))
+    ctrl._pursuing.set()
+    ctrl._note_pursuit_objective("target")
+    ctrl.hold_terrain_escape(time.time() + 4.0)
+    with caplog.at_level(logging.INFO, logger="wingman.controller"):
+        ctrl.climb_mode(emergency=True)
+    assert not ctrl.is_climbing()
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "crash recovery held off" in text and "ADR 214" not in text
+
+
 def test_the_shipped_config_enables_crash_recovery():
     import pathlib
 

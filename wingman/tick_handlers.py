@@ -62,7 +62,7 @@ from .behavior_tree import (
     tree_status_text,
 )
 from .engage_nav import RING_LONG, RING_MID, RING_SHORT, EngageNavigator, bin_rings
-from .golden_follow import FOLLOW, reading_ring_alt
+from .golden_follow import FOLLOW, descent_ring
 from .icon_steering import find_ring_icons
 from .resupply import HandRearmWatch
 
@@ -2347,6 +2347,7 @@ class BehaviorTreeHandler:
         self._terrain = None
         self._terrain_round_note = None
         self._terrain_in_battle = False
+        self._escape = None              # ADR 214: set_terrain_escape
         self._golden = None              # Design 017 phase 5b (shadow): set_golden_paths
         self._golden_follower = None     # ADR 205: set_golden_follower
         self._golden_follow_pending = None   # this tick's fix for the follower, stepped in tick
@@ -2475,6 +2476,11 @@ class BehaviorTreeHandler:
         self._terrain_round_note = round_note
         self._terrain_in_battle = False
 
+    def set_terrain_escape(self, escape) -> None:
+        """ADR 214: the known-air way out, drawn per round at the terrain service's round edge.
+        Live only, as the terrain service is."""
+        self._escape = escape if escape is not None and escape.enabled else None
+
     def set_golden_paths(self, golden) -> None:
         """Design 017 phase 5b (shadow): the golden paths, logged as GOLDENPATH: on the ticks of
         a resupply run that have a terrain fix. Live only, as the terrain service is."""
@@ -2505,8 +2511,12 @@ class BehaviorTreeHandler:
             if seen is not None:
                 logger.debug("GOLDENPATH: %s", seen.log_text(map_name))
             if seen is not None and self._ctrl.golden_follow_arm() is not None:
-                # ADR 210: the nearest ring's height, for the ring descent.
-                self._ctrl.set_ring_height(seen.ring, reading_ring_alt(seen), seen.ring_m,
+                # ADR 210, revised 2026-12-07: the lowest ring within the descent's reach, not
+                # the ring ahead: a search circles, and the ring ahead changed every few seconds.
+                pick = descent_ring(golden.arena(map_name), fix.x, fix.z,
+                                    self._ctrl.ring_descent_reach_m())
+                ring, ring_alt, ring_m = pick if pick is not None else (None, None, math.inf)
+                self._ctrl.set_ring_height(ring, ring_alt, ring_m,
                                            closing=bool(getattr(reading, "way_out", None)))
             if follower is not None and self._ctrl.golden_follow_arm() is not None:
                 # ADR 206 D8: the map's way-out table rides along, for the ring return's side guard.
@@ -2571,6 +2581,17 @@ class BehaviorTreeHandler:
                         self._terrain_round_note("map_arm_" + arm, time.time())
                     except Exception as exc:
                         log_suppressed(logger, "map_trial_note", exc)
+            escape = self._escape
+            esc_arm = escape.new_round() if escape is not None else None
+            if esc_arm is not None:
+                logger.info("KNOWN AIR TRIAL: round %d — %s arm (ADR 214, share %.2f)%s",
+                            escape.trial.rounds, esc_arm, escape.trial.share,
+                            ": the map arm's way out is replaced" if esc_arm == "escape" else "")
+                if self._terrain_round_note is not None:
+                    try:
+                        self._terrain_round_note("escape_arm_" + esc_arm, time.time())
+                    except Exception as exc:
+                        log_suppressed(logger, "known_air_trial_note", exc)
         self._terrain_in_battle = in_battle
 
     def _observe_terrain(self, frame, current_game_state, altitude, altitude_rate,
@@ -2609,7 +2630,11 @@ class BehaviorTreeHandler:
             if reading is None:
                 return None
             warns = terrain.warns(reading)
-            act = terrain.action(reading)
+            escape = self._escape
+            if escape is not None and escape.flies():
+                act = self._escape_act(terrain, escape, map_name, reading, altitude, altitude_rate)
+            else:
+                act = terrain.action(reading)
             logger.debug("TERRAIN: %s arm=%s%s act=%s ms=%.0f", reading.log_text(map_name),
                          terrain.arm or "off", " WARN" if warns else "", act or "-",
                          (time.monotonic() - started) * 1000.0)
@@ -2618,6 +2643,28 @@ class BehaviorTreeHandler:
         except Exception as exc:
             log_suppressed(logger, "terrain_service", exc)
             return None
+
+    def _escape_act(self, terrain, escape, map_name, reading, altitude, altitude_rate) -> "str | None":
+        """ADR 214: in an `escape` round the known-air way out replaces the map arm's own. It
+        decides on the measured warning, or wherever the map arm would act, and falls back to the
+        map arm's act. A manoeuvre holds the airframe from the chase for `hold_s`."""
+        fallback = terrain.map_act(reading)
+        if not escape.warning(reading) and fallback is None:
+            return None
+        now = time.time()
+        decision = escape.decide(map_name, terrain.escape_paths(altitude, altitude_rate, now),
+                                 fallback)
+        act = decision.act
+        # The hold before the climb request: the pursuit's thread starts the climb on
+        # climb_wanted, and the objective hold-off reads the hold at that moment.
+        if act is not None:
+            hold = getattr(self._ctrl, "hold_terrain_escape", None)
+            if hold is not None:
+                hold(now + escape.hold_s)
+        terrain.note_act(act)
+        (logger.info if act is not None else logger.debug)("ESCAPE: %s (ADR 214)",
+                                                          decision.log_text())
+        return act
 
     def set_terrain_loom(self, loom, grab_fn) -> None:
         """Wire in the Phase 2 looming measurement (HLDD 001, shadow only).
@@ -2903,8 +2950,11 @@ class BehaviorTreeHandler:
         side = getattr(self, "_terrain_turn_side", None)
         if side not in ("left", "right"):
             return
-        # ADR 181: not while the chase has its target in view.
-        if self._ctrl.pursuit_holds_target() is True:
+        # ADR 181: not while the chase has its target in view. ADR 214: a known-air escape
+        # turns anyway, for its hold.
+        escaping = getattr(self._ctrl, "terrain_escape_active", None)
+        if self._ctrl.pursuit_holds_target() is True and not (escaping is not None
+                                                             and escaping() is True):
             self._ctrl.note_hold_target_withheld("terrain turn")
             return
         max_s = self._terrain.turn_max_s if self._terrain is not None else 3.0

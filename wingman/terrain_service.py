@@ -36,6 +36,7 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
+from . import round_trial
 from .config_schema import schema_default
 
 logger = logging.getLogger(__name__)
@@ -98,6 +99,8 @@ class TerrainReading:
     # The altitude is 30 m or more below the ground under the fix: a fix off at a cliff
     # or a stale altitude, not a real state. Such a reading warns of nothing.
     inside_ground: bool = False
+    # ADR 215: the altitude lies in an overhang's free gap, between its floor and its underside.
+    under_overhang: bool = False
 
     def log_text(self, map_name: "str | None") -> str:
         if self.fix is None:
@@ -116,13 +119,16 @@ class TerrainReading:
             text += f" way_out={self.way_out_best} [{outs}]"
         if self.inside_ground:
             text += " inside_ground"
+        if self.under_overhang:
+            text += " under_overhang"
         return text
 
 
 class _MapData:
-    """One map's minimap texture (grey, float32) and height map (top layer)."""
+    """One map's minimap texture (grey, float32) and height map: the top surface and, under an
+    overhang, the free gap between its floor and its underside (ADR 215)."""
 
-    def __init__(self, minimap_path: str, height_path: str):
+    def __init__(self, minimap_path: str, height_path: str, overhangs: bool = True):
         img = cv2.imread(minimap_path, cv2.IMREAD_GRAYSCALE)
         if img is None:
             raise FileNotFoundError(minimap_path)
@@ -131,6 +137,12 @@ class _MapData:
         self.top = hm["top"].astype(np.float32)
         self.cell = float(hm["cell"])
         self.origin = float(hm["origin"])
+        # ADR 215: NaN except under an overhang. A file built without the layers, or
+        # `overhangs: false`, leaves every cell solid under its top, as before.
+        has = overhangs and "floor" in hm.files and "ceil" in hm.files
+        self.floor = hm["floor"].astype(np.float32) if has else None
+        self.ceil = hm["ceil"].astype(np.float32) if has else None
+        self._off_map = float(self.top.min())       # the water plane
         self._scaled: dict = {}
 
     def scaled(self, mpp: float, pad: int, blur_px: float = 0.0) -> np.ndarray:
@@ -155,6 +167,47 @@ class _MapData:
         if 0 <= i < n and 0 <= j < n:
             return float(self.top[i, j])
         return float(self.top.min())    # off the map: the water plane
+
+    def _cell(self, x: float, z: float) -> "tuple[int, int] | None":
+        n = self.top.shape[0]
+        i = int((z - self.origin) / self.cell)
+        j = int((x - self.origin) / self.cell)
+        return (i, j) if 0 <= i < n and 0 <= j < n else None
+
+    def gap(self, x: float, z: float) -> "tuple[float, float] | None":
+        """ADR 215: an overhang's free gap at (x, z) as (floor, underside); None where there is none."""
+        ij = self._cell(x, z) if self.ceil is not None else None
+        if ij is None:
+            return None
+        c = float(self.ceil[ij])
+        return None if c != c else (float(self.floor[ij]), c)
+
+    def blocked(self, x: float, z: float, y: float, margin: float = 0.0) -> bool:
+        """ADR 215: whether the band from y - margin to y + margin at (x, z) meets the ground. It
+        does when it reaches under the top surface, unless it lies wholly in an overhang's free
+        gap. Off the map, the water plane. With no margin, the point itself."""
+        ij = self._cell(x, z)
+        if ij is None:
+            return y - margin < self._off_map
+        if y - margin >= self.top[ij]:
+            return False
+        if self.ceil is not None:
+            c = self.ceil[ij]
+            if c == c:
+                return y - margin < self.floor[ij] or y + margin > c
+        return True
+
+    def inside(self, x: float, z: float, y: float, tol: float = 30.0) -> bool:
+        """Whether height y is `tol` or more under the top surface at (x, z) and outside an
+        overhang's free gap: a fix off at a cliff or a stale altitude, not a real state
+        (airspace.HeightMap.inside agrees)."""
+        ij = self._cell(x, z)
+        if ij is None:
+            return y < self._off_map - tol
+        if y >= self.top[ij] - tol:
+            return False
+        gap = self.gap(x, z)
+        return not (gap is not None and gap[0] - tol <= y <= gap[1])
 
 
 class TerrainService:
@@ -183,6 +236,8 @@ class TerrainService:
         self._decide_s = float(get("decide_s"))
         self.turn_max_s = float(get("turn_max_s"))
         self.trial_share = float(get("trial_share"))
+        # ADR 215: the collision test uses the overhang layer.
+        self._overhangs = bool(get("overhangs"))
         self._rng = random.Random()
         self.arm: "str | None" = None
         self.rounds = 0
@@ -216,7 +271,7 @@ class TerrainService:
         if not self.enabled or self.trial_share <= 0.0:
             self.arm = None
             return None
-        self.arm = "map" if self._rng.random() < self.trial_share else "control"
+        self.arm = round_trial.draw(self._rng, self.trial_share, "map", "control")
         self.rounds += 1
         self._climb_at = None
         return self.arm
@@ -234,7 +289,8 @@ class TerrainService:
         if map_name not in self._loaded:
             entry = self._maps.get(map_name) or {}
             try:
-                self._loaded[map_name] = _MapData(str(entry.get("minimap")), str(entry.get("height")))
+                self._loaded[map_name] = _MapData(str(entry.get("minimap")), str(entry.get("height")),
+                                                  self._overhangs)
                 logger.info("TERRAIN: loaded %s (%s)", map_name, os.path.dirname(str(entry.get("height"))))
             except Exception as exc:
                 logger.warning("TERRAIN: no data for %s (%s); answering nothing on this map",
@@ -425,10 +481,12 @@ class TerrainService:
         rate = float(altitude_rate or 0.0)
         self._steer_state = (map_name, fix.t, fix.x, fix.z, vx, vz)
         ttc_y = self.time_to_impact(data, fix.x, fix.z, vx, vz, float(altitude), rate)
-        ttc_m = self.time_to_impact(data, fix.x, fix.z, vx, vz, float(altitude) - self._clearance, rate)
-        if float(altitude) < ground - 30.0:
+        ttc_m = self.time_to_impact(data, fix.x, fix.z, vx, vz, float(altitude), rate, self._clearance)
+        if data.inside(fix.x, fix.z, float(altitude)):
             return TerrainReading(fix, ground=ground, speed=speed, ttc_y=ttc_y, ttc_m=ttc_m,
                                   inside_ground=True, fix_speed=fix_speed)
+        gap = data.gap(fix.x, fix.z)
+        under = gap is not None and gap[0] - 30.0 <= float(altitude) <= gap[1]
         # Design 020: decide while there is room to. The way out is worked out whenever the
         # straight path meets the ground within decide_s (offline, 107 crashes: deciding at
         # 5 s found a clear way out for 62, at 2 s for 12), or the 2 s warning's spread does.
@@ -437,7 +495,8 @@ class TerrainService:
         if (hold is not None and hold <= self._decide_s) or ttc_y is not None:
             outs, best = self.way_out(data, fix.x, fix.z, vx, vz, float(altitude), rate)
         return TerrainReading(fix, ground=ground, speed=speed, ttc_y=ttc_y, ttc_m=ttc_m,
-                              way_out=outs, way_out_best=best, fix_speed=fix_speed)
+                              way_out=outs, way_out_best=best, fix_speed=fix_speed,
+                              under_overhang=under)
 
     def steer_check(self, pitch: "str | None", roll: "str | None", altitude: "float | None",
                     altitude_rate: "float | None", now: float) -> "SteerVerdict | None":
@@ -506,10 +565,16 @@ class TerrainService:
         if data is None:
             return None, "no map data"
         x, z = x + vx * age, z + vz * age
-        ground = data.ground(x, z)
-        over = float(altitude) - ground
-        height = float(altitude) - self._clearance
-        if height < ground:
+        alt = float(altitude)
+        gap = data.gap(x, z)
+        # ADR 215: under an overhang the ground below is its floor.
+        in_gap = gap is not None and gap[0] <= alt <= gap[1]
+        ground = gap[0] if in_gap else data.ground(x, z)
+        over = alt - ground
+        if data.blocked(x, z, alt, self._clearance):
+            if in_gap and alt + self._clearance > gap[1]:
+                return False, (f"{gap[1] - alt:.0f} m under an overhang, inside the "
+                               f"{self._clearance:.0f} m margin")
             return False, f"{over:.0f} m over the ground, under the {self._clearance:.0f} m margin"
         speed = math.hypot(vx, vz)
         track = math.atan2(vx, vz)
@@ -519,7 +584,7 @@ class TerrainService:
             sx, sz = speed * math.sin(th), speed * math.cos(th)
             for k in range(1, steps + 1):
                 s = k * 0.1
-                if data.ground(x + sx * s, z + sz * s) > height:
+                if data.blocked(x + sx * s, z + sz * s, alt, self._clearance):
                     return False, (f"level path within {self._clearance:.0f} m of the ground "
                                    f"in {s:.1f}s ({off:+.0f} deg)")
         return True, (f"level path clear for {horizon_s:.0f}s, {over:.0f} m over the ground "
@@ -545,19 +610,44 @@ class TerrainService:
         return self._climb_at is not None and time.monotonic() - self._climb_at <= max_age_s
 
     def _decide(self, reading: "TerrainReading | None") -> "str | None":
-        if not self.flies() or reading is None or reading.inside_ground or not reading.way_out:
+        if not self.flies():
             return None
-        outs = reading.way_out
-        if outs.get("hold") is None:
+        return self.map_act(reading)
+
+    def map_act(self, reading: "TerrainReading | None") -> "str | None":
+        """What the `map` arm flies for this reading, whichever arm the round drew (ADR 214 falls
+        back to it, and starts its own choice wherever it would act)."""
+        if reading is None or reading.inside_ground or not reading.way_out:
             return None
-        best = reading.way_out_best
-        if best in ("left", "left+climb"):
-            return "left"
-        if best in ("right", "right+climb"):
-            return "right"
-        if best == "climb":
-            return "climb"
-        return "climb" if self.warns(reading) else None
+        return way_out_act(reading.way_out, reading.way_out_best, self.warns(reading))
+
+    def note_act(self, act: "str | None") -> None:
+        """ADR 214: an act chosen outside `action` (the known-air escape). A climb is remembered
+        for `climb_wanted`, as `action` remembers its own."""
+        if act == "climb":
+            self._climb_at = time.monotonic()
+
+    def escape_paths(self, altitude: "float | None", altitude_rate: "float | None", now: float,
+                     max_fix_age_s: float = 2.0) -> "dict | None":
+        """ADR 214: holding course and each way-out candidate, projected from the last fix with a
+        ground speed carried forward to `now`: name -> (seconds to impact or None, rows s, x, z,
+        height). None with no such fix within `max_fix_age_s`, no altitude or no map data."""
+        if altitude is None or self._steer_state is None:
+            return None
+        map_name, t, x, z, vx, vz = self._steer_state
+        age = now - t
+        if age < 0 or age > max_fix_age_s:
+            return None
+        data = self._data(map_name)
+        if data is None:
+            return None
+        x, z = x + vx * age, z + vz * age
+        rate = float(altitude_rate or 0.0)
+        out = {"hold": fly_path(data, x, z, vx, vz, float(altitude), rate, 0.0, 0.0, self._way_out_h)}
+        for name, turn, pull, level, react in WAY_OUT_CANDIDATES:
+            out[name] = fly_path(data, x, z, vx, vz, float(altitude), rate, turn, pull, self._way_out_h,
+                                 reaction_s=react, level_deg_s=level)
+        return out
 
     def way_out(self, data: _MapData, x: float, z: float, vx: float, vz: float,
                 height: float, climb_rate: float) -> "tuple[dict, str]":
@@ -574,8 +664,10 @@ class TerrainService:
         return outs, best
 
     def time_to_impact(self, data: _MapData, x: float, z: float, vx: float, vz: float,
-                       height: float, climb_rate: float) -> "float | None":
-        """First time within the horizon that the straight or turned path meets the ground; None if clear."""
+                       height: float, climb_rate: float, margin: float = 0.0) -> "float | None":
+        """First time within the horizon that the straight or turned path, or the band `margin`
+        either side of it (ADR 215: an overhang's underside as well as the ground), meets the
+        ground; None if clear."""
         speed = math.hypot(vx, vz)
         track = math.atan2(vx, vz)
         best = None
@@ -585,7 +677,7 @@ class TerrainService:
             sx, sz = speed * math.sin(th), speed * math.cos(th)
             for k in range(1, steps + 1):
                 s = k * 0.1
-                if data.ground(x + sx * s, z + sz * s) > height + climb_rate * s:
+                if data.blocked(x + sx * s, z + sz * s, height + climb_rate * s, margin):
                     best = s if best is None else min(best, s)
                     break
         return best
@@ -615,6 +707,16 @@ IDENT_MAX_TRIES = 6
 IDENT_SCALE = 1.0 / 3.0
 
 
+def _meets_ground(data):
+    """The collision test for a height map: its gap-aware `blocked` (ADR 215), or the top surface
+    alone for one with only `ground`. scripts/airspace-golden.py passes the airspace record's
+    HeightMap, so the golden paths' way-out check keeps the top-only test."""
+    blocked = getattr(data, "blocked", None)
+    if blocked is not None:
+        return blocked
+    return lambda x, z, y: data.ground(x, z) > y
+
+
 def fly_candidate(data: "_MapData", x: float, z: float, vx: float, vz: float, height: float,
                   climb_rate: float, turn_deg_s: float, pull_deg_s: float, horizon_s: float,
                   reaction_s: float = 0.5, max_path_deg: float = 50.0, step_s: float = 0.1,
@@ -626,6 +728,7 @@ def fly_candidate(data: "_MapData", x: float, z: float, vx: float, vz: float, he
     speed = math.hypot(vh, climb_rate)
     path = math.atan2(climb_rate, vh)
     heading = math.atan2(vx, vz)
+    meets = _meets_ground(data)
     for k in range(1, int(round(horizon_s / step_s)) + 1):
         s = k * step_s
         if s > reaction_s:
@@ -640,9 +743,56 @@ def fly_candidate(data: "_MapData", x: float, z: float, vx: float, vz: float, he
         x += horiz * math.sin(heading)
         z += horiz * math.cos(heading)
         height += speed * math.sin(path) * step_s
-        if data.ground(x, z) > height:
+        if meets(x, z, height):
             return round(s, 1)
     return None
+
+
+def way_out_act(outs: "dict | None", best: "str | None", warns: bool) -> "str | None":
+    """The map arm's act for a way-out table (ADR 174 revised): nothing while holding course is
+    clear; else the best candidate's side, or the climb; when holding course is best, the climb
+    only on the warning."""
+    if not outs or outs.get("hold") is None:
+        return None
+    if best in ("left", "left+climb"):
+        return "left"
+    if best in ("right", "right+climb"):
+        return "right"
+    if best == "climb":
+        return "climb"
+    return "climb" if warns else None
+
+
+def fly_path(data: "_MapData", x: float, z: float, vx: float, vz: float, height: float,
+             climb_rate: float, turn_deg_s: float, pull_deg_s: float, horizon_s: float,
+             reaction_s: float = 0.5, max_path_deg: float = 50.0, step_s: float = 0.1,
+             level_deg_s: float = 0.0) -> "tuple[float | None, np.ndarray]":
+    """`fly_candidate`'s manoeuvre with the points it passes (ADR 214): (seconds to impact or None,
+    rows s, x, z, height up to the impact or the horizon). The same model step for step;
+    tests/test_known_air.py checks the two agree."""
+    vh = math.hypot(vx, vz)
+    speed = math.hypot(vh, climb_rate)
+    path = math.atan2(climb_rate, vh)
+    heading = math.atan2(vx, vz)
+    rows = []
+    meets = _meets_ground(data)
+    for k in range(1, int(round(horizon_s / step_s)) + 1):
+        s = k * step_s
+        if s > reaction_s:
+            heading += math.radians(turn_deg_s) * step_s
+            if pull_deg_s:
+                path = max(min(path + math.radians(pull_deg_s) * step_s, math.radians(max_path_deg)),
+                           -math.pi / 2)
+            elif level_deg_s and path < 0:
+                path = min(path + math.radians(level_deg_s) * step_s, 0.0)
+        horiz = speed * math.cos(path) * step_s
+        x += horiz * math.sin(heading)
+        z += horiz * math.cos(heading)
+        height += speed * math.sin(path) * step_s
+        rows.append((round(s, 1), x, z, height))
+        if meets(x, z, height):
+            return round(s, 1), np.asarray(rows, dtype=np.float64)
+    return None, np.asarray(rows, dtype=np.float64).reshape(-1, 4)
 
 
 def _subpixel(res: np.ndarray, x: int, y: int) -> "tuple[float, float]":

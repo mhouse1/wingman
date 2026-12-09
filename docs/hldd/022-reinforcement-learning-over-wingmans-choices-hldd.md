@@ -8,39 +8,58 @@ Operator, 2026-11-29: "create an HLDD doc for implementing RL". This came after 
 [Design 017](017-terrain-map-from-flight-footage-hldd.md) had become reinforcement learning, and whether RL
 should come after Design 017's refinement.
 
+## Revision (2026-12-08, version 1.10.0): the golden-path decision point is blocked
+
+Both golden-path followers lost their trials after this design was written. Phases 1 to 3 and 6 are blocked,
+and the per-round trials (Phases 4 and 5) become the first use.
+
+- **ADR 205** ([Verdict](../adr/205-fly-resupply-runs-onto-the-best-golden-path-as-a-trial.md), 2026-11-30):
+  once the follower really moved the jet, re-arms fell to 11 in 111 follow rounds against 23 in 99 control
+  rounds (p 0.034, rounds permuted within sessions). The follow arm went off.
+- **ADR 206** ([Verdict](../adr/206-follow-a-golden-path-only-when-it-is-on-the-way.md), 2026-12-04): its
+  replacement, which followed a path only when it was on the way, re-armed 49 times in 111 rounds against
+  79 in 107 (-0.30 a round, p 0.012). In runs a golden path engaged it was 24 against 62 (p < 0.001), and
+  crashes per resupply run were 35% against 24%. Golden paths went off (`follow_paths: false`). The ring
+  return went off on 2026-12-06 by the same rule (`ring_return: false`).
+- **What that does to this design.** Phases 1 to 3 choose which side's golden path to fly. Two trials say
+  flying a golden path costs re-arms, whichever path was taken. A bandit there would mostly learn that
+  `seek` wins and spend its floor share proving it. The design below for that decision point is kept as
+  written, in case a later follower passes its own trial. It is not built until one does.
+- **What the verdicts show for Phase 5.** Each follower ran at a fixed share of 0.5 for days while it lost
+  re-arms, until a person applied the "p under 0.05, the arm goes off" rule. An adaptive share would have
+  moved rounds off the losing arm as the evidence came in. That is the case for Phases 4 and 5, and they are
+  next.
+
 ## Summary
 
 Wingman already measures what its choices are worth. Design 017 scores every side of every resupply ring by
-its chance of a clean re-arm, and nine per-round trials compare arms. Nothing feeds those measurements back
-into what wingman does, except a person reading them and editing a share or an ADR. This design closes that
-loop for **choices**, not for flying:
+its chance of a clean re-arm, and ten per-round trial draws compare arms. Nothing feeds those measurements
+back into what wingman does, except a person reading them and editing a share or an ADR. This design closes
+that loop for **choices**, not for flying:
 
 - **What learns.** Which of a few discrete options to take at a decision point, from the outcomes of past
-  decisions. The method is Thompson sampling over Beta posteriors (a multi-armed bandit).
-- **First use: the golden-path follower.** When the follower would engage a ring
-  ([ADR 205](../adr/205-fly-resupply-runs-onto-the-best-golden-path-as-a-trial.md) D2), it draws one arm:
-  the marker seek, or the golden path into one side of the ring. Today it always takes the top-scoring
-  path, on half the rounds.
-- **Second use: the per-round trials.** Their arm is drawn at a fixed share today. They get one shared
-  class, then an optional adaptive share, one ADR per trial.
-- **Learning happens offline.** It runs in the after-session rebuild that already writes the golden file.
-  Wingman reads probabilities and draws from them. Nothing is learned in flight.
-- **Gated.** The flown bandit waits for ADR 205's Validation 1: the follower must put the aircraft on a
-  chosen side more often than the marker seek does. Until then there is no action worth learning over. The
-  offline parts and the trial refactor do not wait.
+  decisions. The method is Thompson sampling (a multi-armed bandit).
+- **First use: the per-round trials.** Their arm is drawn at a fixed share today. They get one shared
+  class (Phase 4), then an optional adaptive share, one ADR per trial (Phase 5).
+- **Blocked use: the golden-path follower.** When the follower would engage a ring
+  ([ADR 205](../adr/205-fly-resupply-runs-onto-the-best-golden-path-as-a-trial.md) D2), it would draw one
+  arm: the marker seek, or the golden path into one side of the ring. Blocked by the 2026-12-08 revision
+  above.
+- **Learning happens offline.** It runs after the session. Wingman reads probabilities and draws from them.
+  Nothing is learned in flight.
 
 ## Status
 
 | Part | State |
 |---|---|
-| Gate: the follower moves the aircraft (ADR 205 Validation 1) | Not met. As of 2026-11-29 02:40, stretches where the follower held the roll ended 836 m off the best path against 703 m for control, and on its heading 16% of the time against 15% (measured, ADR 205) |
+| Gate: a golden-path follower passes its trial | Failed twice. ADR 205 cost re-arms once it moved the jet (p 0.034), and ADR 206 did too (p 0.012). Golden paths are off (`follow_paths: false`) |
 | Decisions logged with their probability | Fixed-share trials only: the share is the probability. Not logged per decision |
-| Arm probabilities in the golden file (Phase 1) | Not built |
-| Shadow draws (Phase 2) | Not built |
-| Flown bandit (Phase 3) | Not built, gated |
-| Shared round-trial class (Phase 4) | Not built |
-| Adaptive trial shares (Phase 5) | Not built |
-| Context by jet (Phase 6) | Not built |
+| Arm probabilities in the golden file (Phase 1) | Blocked |
+| Shadow draws (Phase 2) | Blocked |
+| Flown bandit (Phase 3) | Blocked |
+| Shared round-trial class (Phase 4) | Built 2026-12-08: `wingman/round_trial.py`. The eight classes inherit `RoundTrial`, the two inline draws call its `draw`, and each trial reports its arm's `probability`. `tests/test_round_trial.py` checks each trial draws the same sequence as before and fails on a new copied draw. No log line changed |
+| Adaptive trial shares (Phase 5) | Built 2026-12-08 for one trial: [ADR 211](../adr/211-the-start-climb-trial-moves-its-own-share.md), ADR 204's start climb on crashes per round (`scripts/trial-shares.py` after each session; `round_trial.p_first_better`, `next_share`, `read_share`; read only by a live run). First flown from the next session of the operator's 2026-12-08 02:02 loop |
+| Context by jet (Phase 6) | Blocked: it splits Phase 3's posteriors |
 
 ## Why
 
@@ -50,9 +69,11 @@ loop for **choices**, not for flying:
   always takes the top score. A side with three runs and one unlucky crash is never tried again, and a side
   never flown has no score of its own.
 - **A fixed trial keeps paying for its worse arm.** A trial at share 0.5 spends half its rounds on the
-  losing arm until someone reads the result and edits the config. The same per-round draw is copied into
-  eight classes (`agreement_trial`, `lead_ring`, `closing_brake`, `evade_trial`, `start_climb`,
-  `turn_brake`, `golden_follow`, `pursuit_hold`) and a method on `TerrainService` (`trial_share`).
+  losing arm until someone reads the result and edits the config. ADR 206's follow arm ran 111 rounds at
+  -0.30 re-arms a round before its verdict (measured), about 33 re-arms lost (inferred). The same
+  per-round draw is copied into eight classes (`agreement_trial`, `lead_ring`, `closing_brake`,
+  `evade_trial`, `start_climb`, `turn_brake`, `golden_follow`, `pursuit_hold`) and two inline draws:
+  `TerrainService` (`trial_share`) and ADR 171's mission draw in `Controller` (`acs_share`).
 - **The measuring half is built.** The run outcomes (`run_outcome` in `scripts/airspace-record.py`), the
   layered scores (`side_scores` in `scripts/airspace-golden.py`), held-out checks (`airspace-gain.py`) and
   the round tags (`MissionStatsTracker._tag_round`) are already there. Only the acting half is missing.
@@ -229,14 +250,24 @@ ADR 205's follow arm crashed on 15 of 50 runs against 9 of 45 on control (Fisher
 
 ### The per-round trials (Phases 4 and 5)
 
-- **One class first.** `wingman/round_trial.py` holds the draw the eight classes and `TerrainService`
-  copy: the share, the seeded
-  `random.Random`, the arm, the round count, and a log of the arm and its probability. Each trial keeps its
-  own arm names and wiring. This step changes no behaviour.
+- **One class first.** `wingman/round_trial.py` holds the draw the eight classes and the two inline draws
+  copy: the share, the seeded `random.Random`, the arm, the round count, and a log of the arm and its
+  probability. Each trial keeps its own arm names and wiring. This step changes no behaviour.
 - **Then an adaptive share, one trial at a time, each by its own ADR.** The trial's config gains
   `allocation: fixed` (the default) or `thompson`. The share stays inside `[floor, 1 - floor]`.
-- **Only for a trial with a clean outcome per event.** Examples: terrain deaths per life (ADR 204's start
-  climb) or crashes per run. Never score per round.
+- **Only for a trial with a clean outcome counted per round or per event.** Examples: re-arms per round
+  (the outcome ADR 205 and 206 were judged on), terrain deaths per life (ADR 204's start climb) or crashes
+  per run. Never score per round.
+- **Judged by rounds within sessions.** The arm is drawn per round, and runs within a round cluster: a
+  run-level test read z +2.27 over a period with no change. A count per round (re-arms) takes a Gamma
+  posterior on its rate; a share per event (a crash per run) takes a Beta. The share is set once per
+  session, so each session's propensities are fixed, as "Evaluation" requires. How far it moves follows
+  the rounds the new sessions flew, not their count: ADR 211 first stepped once per session, and a
+  session stopped after 4 rounds moved the share as far as a 30-round one.
+- **The first trial** is ADR 204's start climb, judged on crashes per round
+  ([ADR 211](../adr/211-the-start-climb-trial-moves-its-own-share.md), operator's choice, 2026-12-08). The
+  ring descent named here first ([ADR 210](../adr/210-an-empty-rack-search-comes-down-to-the-rings-height.md))
+  has been off since 2026-12-07 09:17, by its Validation 4.
 - The after-session step writes the shares to an untracked file. Open question 4 is where. Tests and replay
   runs read the shipped default, so `config.yaml` never holds learned state (CR-018-16).
 
@@ -285,30 +316,34 @@ The bandit learns slowly. That is the main reason to keep the arms few.
 
 ```mermaid
 graph TD
-    P1[Phase 1 offline probabilities] --> P2[Phase 2 shadow draws]
-    G[ADR 205 follower moves the aircraft] --> P3[Phase 3 flown bandit]
-    P2 --> P3
-    P3 --> P6[Phase 6 context by jet]
     P4[Phase 4 shared round trial] --> P5[Phase 5 adaptive trial shares]
+    G[A golden path follower passes its trial] --> P1[Phase 1 offline probabilities]
+    P1 --> P2[Phase 2 shadow draws]
+    P2 --> P3[Phase 3 flown bandit]
+    P3 --> P6[Phase 6 context by jet]
 ```
+
+Phases 4 and 5 come first. Phases 1, 2, 3 and 6 wait for a golden-path follower that passes its own trial
+(revision of 2026-12-08).
 
 | Phase | What | Starts after | Validation |
 |---|---|---|---|
-| 1 | Offline. `bandit.py`, and the rebuild writes `arms` per ring site. No wingman change | Now | Probabilities sum to 1 and the floor holds. The same logs give the same file. A replay against true rates drawn from the posteriors, and against the scores with noise added, gives the regret against greedy and sets `floor` and `half_life_days`. Taking the scores themselves as the truth would make greedy right by construction. Measures the side scores' optimism on the 4 km to 1.5 km leg. Says which arms either safety rule would drop today |
+| 4 | `round_trial.py`, no change in behaviour | Now: next | The suite passes. Trial log lines and round tags are unchanged |
+| 5 | Adaptive share, one trial and one ADR at a time | 4, and a trial with a clean outcome per round or per event | The trial's ADR names its outcome and checks it by rounds within sessions, weighted by propensity |
+| 1 | Offline. `bandit.py`, and the rebuild writes `arms` per ring site. No wingman change | Blocked: a follower passes its trial | Probabilities sum to 1 and the floor holds. The same logs give the same file. A replay against true rates drawn from the posteriors, and against the scores with noise added, gives the regret against greedy and sets `floor` and `half_life_days`. Taking the scores themselves as the truth would make greedy right by construction. Measures the side scores' optimism on the 4 km to 1.5 km leg. Says which arms either safety rule would drop today |
 | 2 | Shadow. Wingman draws and logs `GOLDENBANDIT:`. The follower still flies ADR 205's arm | 1 | Over 100 or more draws, each arm's share of draws matches its probability within sampling error. Counts the runs with decisions at more than one ring |
-| 3 | Flown. The draw replaces ADR 205's per-round follow or control | 2, and ADR 205 Validation 1 | Crashes per decision under the bandit no higher than the weighted estimate for `seek`. Then clean outcomes per decision against `seek` and greedy |
-| 4 | `round_trial.py`, no change in behaviour | Now | The suite passes. Trial log lines and round tags are unchanged |
-| 5 | Adaptive share, one trial and one ADR at a time | 4, and a trial with a clean per-event outcome | The trial's ADR names its outcome and checks it by propensity weighting |
+| 3 | Flown. The draw replaces the follower's per-round follow or control | 2 | Crashes per decision under the bandit no higher than the weighted estimate for `seek`. Then clean outcomes per decision against `seek` and greedy |
 | 6 | Posteriors by jet | 3 has decisions on more than one jet | Per-jet probabilities differ from the pooled ones only where a jet has 10 or more decisions at a ring |
 
-**If the gate is never met**, the follower cannot put the aircraft on a side it was asked for. Phases 3 and
-6 do not happen. Phases 1, 4 and 5 still stand, and the bandit's next decision point would come from
-another design.
+**The gate failed.** ADR 205's follower first moved nothing, then cost re-arms once it moved the jet. ADR
+206's did too. Phases 1 to 3 and 6 do not happen until a follower passes its own trial. Phases 4 and 5
+stand without them.
 
 ## Open questions
 
-1. **Does the follower move the aircraft at all?** ADR 205 answers it. Its next change is the follower's
-   authority (keeping the roll while the marker seek drops out).
+1. **Does the follower move the aircraft at all?** Answered (2026-12-08 revision): yes, from 2026-11-29
+   06:16, and re-arms fell when it did (ADR 205, then ADR 206). Whether any follower can gain re-arms is
+   open, and is the condition for Phases 1 to 3.
 2. **Should the operator's pin force the arm?** A pin is "preferred whatever its score" (Design 017). Here
    it is always an arm but not always drawn. If the operator wants a pin flown every time, the pinned
    path's arm gets probability 1 at its ring, and nothing is learned there.
@@ -327,8 +362,13 @@ another design.
 
 - [Design 017](017-terrain-map-from-flight-footage-hldd.md): the golden paths, their side scores (the
   prior) and the "no learning to fly" non-goal, which this design keeps.
-- [ADR 205](../adr/205-fly-resupply-runs-onto-the-best-golden-path-as-a-trial.md): the follower and the
-  trial whose Validation 1 gates Phase 3. Its per-round follow or control draw is what Phase 3 replaces.
+- [ADR 205](../adr/205-fly-resupply-runs-onto-the-best-golden-path-as-a-trial.md): the first follower and
+  its trial. Its verdict (follow arm off, 2026-11-30) is half of what blocks Phases 1 to 3.
+- [ADR 206](../adr/206-follow-a-golden-path-only-when-it-is-on-the-way.md): the second follower. Its
+  verdict (golden paths off, 2026-12-04) is the other half.
+- [ADR 210](../adr/210-an-empty-rack-search-comes-down-to-the-rings-height.md): the ring descent, first
+  named for Phase 5 and off since 2026-12-07.
+- [ADR 211](../adr/211-the-start-climb-trial-moves-its-own-share.md): Phase 5's first trial.
 - [Design 020](020-terrain-service-from-the-maps-own-geometry-hldd.md): the position fix every decision rests
   on.
 - [Design 018](018-score-per-round-in-grafana-hldd.md): score per round, kept as a report and never used as

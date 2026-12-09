@@ -513,23 +513,34 @@ def test_every_injectable_key_is_declared():
     """SAF-007's list is now load-bearing twice: keys missing from it are both
     left pressed on exit and able to self-trigger their own hotkey."""
     from wingman.controller import INJECTABLE_KEYS
-    from wingman.keybindings import PADLOCK_CAMERA, MISSION_J20_KEY, NOSE_UP_KEY
-    for k in (PADLOCK_CAMERA, MISSION_J20_KEY, NOSE_UP_KEY, "escape"):
+    from wingman.keybindings import PADLOCK_CAMERA, GOOD_LUCK_EMOTE_KEY, NOSE_UP_KEY
+    for k in (PADLOCK_CAMERA, GOOD_LUCK_EMOTE_KEY, NOSE_UP_KEY, "escape"):
         assert k in INJECTABLE_KEYS
+
+
+def test_the_start_key_is_never_injected_and_always_delivered():
+    """ADR 212: the start key moved off 'u' to a key wingman never presses,
+    so on the injection display it reaches its handler in every state with no
+    carve-out at all."""
+    from wingman.controller import INJECTABLE_KEYS
+    from wingman.keybindings import MISSION_J20_KEY
+    assert MISSION_J20_KEY not in INJECTABLE_KEYS
+    il = _lane(injected=INJECTABLE_KEYS)
+    try:
+        assert il.should_deliver_hotkey(":3", MISSION_J20_KEY, 0) is True
+    finally:
+        il.set_injection_display(None)
 
 
 def test_the_handback_key_is_delivered_only_during_manual():
     """Unit-level check of the _handback_keys mechanism in isolation (no
-    _echo_safe_keys configured). In the real running system 'u' is ALSO
-    declared echo-safe (see test_mission_key_is_echo_safe below), which
-    supersedes this gate for 'u' specifically — this test only pins down that
-    the handback gate itself still behaves correctly for whichever key relies
-    on it."""
+    _echo_safe_keys configured). The gate only matters for a handback key
+    wingman also injects. Since ADR 212 the start key is Home, which wingman
+    never presses, so the lane here declares it injected to exercise the gate
+    for whichever key relies on it."""
     from wingman.controller import INJECTABLE_KEYS
     from wingman.keybindings import MISSION_J20_KEY
-    assert MISSION_J20_KEY in INJECTABLE_KEYS, \
-        "if wingman stops injecting 'u', this exception is no longer needed"
-    il = _lane(injected=INJECTABLE_KEYS)
+    il = _lane(injected=(*INJECTABLE_KEYS, MISSION_J20_KEY))
     manual = {"on": False}
     il.set_handback_keys((MISSION_J20_KEY,), manual_state_fn=lambda: manual["on"])
     try:
@@ -555,7 +566,7 @@ def test_mission_key_is_echo_safe():
     way and let every 'u' event through, in every state."""
     from wingman.controller import INJECTABLE_KEYS
     from wingman.keybindings import MISSION_J20_KEY
-    il = _lane(injected=INJECTABLE_KEYS)
+    il = _lane(injected=(*INJECTABLE_KEYS, MISSION_J20_KEY))
     il.set_echo_safe_keys((MISSION_J20_KEY,))
     try:
         # Not in manual, no handback carve-out active: this is the exact
@@ -571,7 +582,7 @@ def test_a_broken_manual_predicate_does_not_open_the_gate():
     from wingman.keybindings import MISSION_J20_KEY
     def boom():
         raise RuntimeError("state unavailable")
-    il = _lane(injected=INJECTABLE_KEYS)
+    il = _lane(injected=(*INJECTABLE_KEYS, MISSION_J20_KEY))
     il.set_handback_keys((MISSION_J20_KEY,), manual_state_fn=boom)
     try:
         assert il.should_deliver_hotkey(":3", MISSION_J20_KEY, 0) is False
@@ -807,7 +818,7 @@ class _FakePointerDisplay:
         self.closed = True
 
 
-def _click_with(monkeypatch, fake, x, y, count, sleep=lambda _s: None):
+def _click_with(monkeypatch, fake, x, y, count, sleep=lambda _s: None, detach=False):
     from Xlib import X
     import Xlib.display
     import Xlib.ext.xtest
@@ -833,7 +844,7 @@ def _click_with(monkeypatch, fake, x, y, count, sleep=lambda _s: None):
     monkeypatch.setattr(Xlib.ext.xtest, "fake_input", fake_input)
     monkeypatch.setattr(input_linux, "_ensure_xauthority", lambda: None)
     monkeypatch.setattr(input_linux.time, "sleep", sleep)
-    input_linux._linux_click(x, y, count)
+    input_linux._linux_click(x, y, count, detach=detach)
 
 
 def test_click_on_target_moves_once_and_logs_where_each_click_landed(monkeypatch, caplog):
@@ -983,6 +994,37 @@ def test_the_operators_mouse_at_rest_in_the_window_is_left_alone(monkeypatch, is
 
     assert calls == []
     assert [e for e in fake.events if e[0] == "press"] == [("press", (1751, 1096))] * 2
+
+
+def test_a_click_asked_to_detach_does_so_with_the_mouse_at_rest_in_the_window(
+        monkeypatch, caplog, isolation):
+    """ADR 213: on 2026-12-08 at 17:02, seven prompt clicks sent with the
+    operator's mouse at rest over the window, on target, did not move the podium
+    page. The same prompt took clicks sent with the host pointer detached 20 s
+    later. The click-through's re-click of a prompt still up asks for this."""
+    calls, attach = isolation
+    fake = _FakePointerDisplay(over_window=True, start=(400, 300))
+    attach(fake)
+    with caplog.at_level("DEBUG", logger=input_linux.logger.name):
+        _click_with(monkeypatch, fake, 939, 1094, 1, detach=True)
+
+    assert calls == [(":3", True), (":3", False)]
+    assert [e for e in fake.events if e[0] == "press"] == [("press", (939, 1094))]
+    assert fake.isolated is False
+    assert ("(host pointer detached for this click: asked for: a click that did not take "
+            "(ADR 213))") in caplog.text
+
+
+def test_a_click_asked_to_detach_touches_no_device_when_isolation_is_off(monkeypatch):
+    from wingman import pointer_isolation
+    fake = _FakePointerDisplay(over_window=True)
+    monkeypatch.setattr(pointer_isolation, "set_host_pointer_isolated",
+                        lambda *_a: pytest.fail("must not detach devices"))
+    monkeypatch.setattr(input_linux, "_inject_display_name", lambda: ":0")
+    monkeypatch.setattr(input_linux, "_isolate_pointer_display", None)
+    _click_with(monkeypatch, fake, 939, 1094, 1, detach=True)
+
+    assert [e for e in fake.events if e[0] == "press"] == [("press", (939, 1094))]
 
 
 def test_the_host_pointer_is_reattached_when_the_click_fails_part_way(

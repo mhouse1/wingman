@@ -815,7 +815,7 @@ incoming_detection:
 # automatically. The operator took the aircraft to fly the life they were in;
 # once it is over there is nothing left to hold, and requiring a keypress after
 # every death makes an unattended session need attending. Set true to keep the
-# takeover across deaths — then 'u' is the only way back to auto.
+# takeover across deaths — then the start key (Home, ADR 212) is the only way back to auto.
 # SAF-001.4 (operator, 2026-10-30): a takeover by Enter holds until the round
 # ends whatever this says; this setting governs the other takeover keys.
 mission: {manual_takeover: {persist_through_respawn: false},
@@ -838,7 +838,7 @@ mission: {manual_takeover: {persist_through_respawn: false},
   # recorded yet). acs = ACS_MISSION, the scripted sequence (acs_mission: below),
   # j20 = the adaptive J20 mission. ADR 160 renamed su30 to acs and removed the
   # loiter, survey, jas39 and f111 missions.
-  # ADR 145: the 'u' hotkey launches this same mission,
+  # ADR 145: the start hotkey (Home since ADR 212) launches this same mission,
   # so this key is how a mission is chosen; 'o' still starts acs regardless.
   # Respawn restarts whichever mission ran last.
   # Set to su30 by the operator on 2026-09-24 (acs since ADR 160); set j20 to
@@ -1041,6 +1041,14 @@ acs_mission: {climb_alt_m: 3000, alt_floor_m: 3000, climb_max_s: 90.0,
   # the first fix at +5.1, the first speed at +6.6. 5 s puts the deadline at 7 s.
   start_skip_share: 0.5, start_level_horizon_s: 8.0, start_terrain_wait_s: 5.0,
   start_fix_max_age_s: 2.0,
+  # ADR 211 (Design 022 Phase 5): a live run draws the skip at the share
+  # scripts/trial-shares.py wrote after the last session, from crashes per round by
+  # arm over every session's stats; start_skip_share is the fallback, and 0 still
+  # turns the trial off. The share stays inside 0.05 .. 0.95 and moves at most 0.10
+  # for every 30 new rounds, in proportion (starting values). Per session, it moved
+  # a whole step on a 4-round session the operator stopped (2026-12-08 05:53).
+  start_skip_allocation: thompson, start_skip_floor: 0.05, start_skip_max_step: 0.10,
+  start_skip_step_rounds: 30,
   # ADR 204 (operator: "compensate to lower nose to 0 to -15 degrees to course
   # correct for overshoot"): a climb a target in view cut short (459 of 491 climbs
   # on 2026-11-23 to 25, at a median +43 deg) brings the flight path into this band
@@ -2144,7 +2152,7 @@ pursuit_mode:
   # typed into the party chat started the pursuit with no battle, and it tapped 'f'
   # into the chat box. The pursuit stops after no_hud_stop_s with no HUD altitude
   # read (alive, the read never went missing over 10 s in ten logs of 2026-11-19/20),
-  # and 'u'/'o' start nothing unless an altitude was read in start_key_hud_window_s.
+  # and Home/'o' start nothing unless an altitude was read in start_key_hud_window_s.
   no_hud_stop_s: 15.0
   start_key_hud_window_s: 30.0
   # ADR 148 (operator, 2026-09-25: after a kill and the switch to the secondary the
@@ -2687,6 +2695,9 @@ telemetry:
 # tools/build_all_maps.py (the game closed); all six arenas, 2026-11-07.
 terrain_service:
   enabled: true
+  # ADR 215 (2026-12-09): the air under an overhang is air, not rock. Crucible's rim: 33 of
+  # 183 crashes in six days came within 6 s of a fix under it, read as inside_ground.
+  overhangs: true
   # Design 020 Phase 7 (ADR 176, shadow): the chase's own pitch and roll command projected
   # through the height map on every steering tick, logged as STEERGUARD:. Flies nothing yet.
   steer_guard: {enabled: true, pitch_deg_s: 10, turn_deg_s: 12, decide_s: 3.0, max_fix_age_s: 2.0}
@@ -2709,12 +2720,22 @@ terrain_service:
   # ADR 210 (2026-12-06): the ring return off. Over 325 rounds from 2026-12-04 19:11 to 12-06
   # 09:40 its arm re-armed 41 times in 167 rounds against 64 in 158 (p 0.032), and on both arms
   # the long blind searches sat a median of about 1,100 m above the ring. The follow arm now
-  # flies the ring descent instead: down to the nearest ring's height (ring_descent).
+  # flies the ring descent instead: down to the lowest ring's height within reach (ring_descent).
+  # ADR 210 Validation 4 (2026-12-07): the ring descent off. On Crucible at 09:17 a follow-arm
+  # descent sent a down pulse at 2,296 m and an up pulse 3 s later, and the aircraft crashed
+  # about 9 s after the first pulse (death card: no kill card). A crash within 15 s of a pulse
+  # stops the trial at once.
   golden_paths:
     enabled: true
     follow: {share: 0.5, roll_without_marker: true, capture_between_fixes: true,
              kp: 1.2, max_hold_s: 1.2, closest_path: true, ring_return: false, follow_paths: false,
-             ring_descent: true}
+             ring_descent: false}
+  # ADR 214 (operator, 2026-12-08): on a terrain warning (ttc_y or ttc_m at or under 3 s, before
+  # 88% of December's crashes), fly the way out that stays in known-good air: the free-airspace
+  # record and the golden paths' corridors. Drawn per round (`known_air` tag). In `escape` rounds
+  # it replaces ADR 174's way out, falls back to it where no way out reaches known-good air, and
+  # holds the airframe from the chase (ADR 181 included) for hold_s. share 0 is off.
+  known_air: {share: 0.5}
   # The game's map names (MATCH:) to their data. ICEBOUND = arctic-3 and STORMBREAK =
   # seastacks are inferred from the minimaps; a wrong pairing shows as weak-match fixes.
   # Variants share their day geometry (measured: under 0.02% of cells differ); ICEBOUND

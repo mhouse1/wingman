@@ -5,7 +5,8 @@
 | Draft    | 2026-12-06 | 1.10.0          |
 
 Supersedes [ADR 208](208-get-from-the-end-screens-to-the-lobby-faster.md) D1. ADR 208's D2
-and D3 stand.
+and D3 stand. [ADR 213](213-the-end-of-round-watcher-clicks-what-it-sees.md) extends the watcher
+after the pages: it clicks REVEAL ALL, TAP HERE TO CONTINUE and a prompt still up.
 
 ## Decision
 

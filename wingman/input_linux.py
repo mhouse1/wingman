@@ -157,7 +157,7 @@ def _release_host_pointer(display_name: str) -> None:
         _isolation_lock.release()
 
 
-def _linux_click(x: int, y: int, count: int = 1) -> None:
+def _linux_click(x: int, y: int, count: int = 1, detach: bool = False) -> None:
     """Left-click at absolute screen coordinates via python-xlib XTest.
 
     Works for XWayland windows (Wine/DXVK games) without root.
@@ -182,6 +182,13 @@ def _linux_click(x: int, y: int, count: int = 1) -> None:
 
     With their mouse at rest over the window nothing is touched. Outside the
     click the operator's mouse works in the game window as it always did.
+
+    ADR 213: `detach` holds the host pointer away for this click in that case
+    too. The end-of-round click-through asks for it when it clicks a "Click to
+    Continue" prompt that is still up after its page clicks. On 2026-12-08 at
+    17:02, seven clicks sent with the pointer over the window and on target did
+    not move the podium page. Twenty seconds later, the same prompt took clicks
+    sent with the host pointer detached.
     """
     _ensure_xauthority()
     try:
@@ -213,9 +220,13 @@ def _linux_click(x: int, y: int, count: int = 1) -> None:
                     p = root.query_pointer()
                     pos, over_window = (p.root_x, p.root_y), bool(p.child)
                 if (may_detach and not holding
-                        and (not over_window or not _on_target(pos))):
-                    why = ("pointer over no window" if not over_window else
-                           "operator's mouse had it at (%d,%d)" % pos)
+                        and (detach or not over_window or not _on_target(pos))):
+                    if not over_window:
+                        why = "pointer over no window"
+                    elif not _on_target(pos):
+                        why = "operator's mouse had it at (%d,%d)" % pos
+                    else:
+                        why = "asked for: a click that did not take (ADR 213)"
                     holding = _hold_host_pointer_away(display_name)
                     pos, over_window = _aim()
                 if not over_window:

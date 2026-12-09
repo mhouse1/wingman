@@ -45,7 +45,7 @@
 #   make p1          -> capture screenshots for PATH1 using live Wingman play
 #   make p2          -> capture screenshots for PATH2 using live Wingman play
 
-.PHONY: hooks upgrade-linux fsm session-report sr airspace-build airspace grafana-check grafana grafana-ingest grafana-down leak-check leak-check-gate test test1 test2 docker-build docker-test docker-shell require-veda tp tp-full runtime-perf-csv-release runtime-perf-csv-preview runtime-perf-release runtime-perf-preview clean wrelease s d c t f n p squash q nb g updater r invite hud clip launch-game wait-game setup-capture capture-frame find-game move-game-window undecorate-game-window debug-crops y newpaths p1 p2 p3 rr-path1 rr-validate-path1 rr-path1-gate rr-live-path1 rr-live-validate-path1 rr-live-path1-gate calibrate recalibrate calibrate-crop add-crops screenshot ti preflight tree v frame
+.PHONY: hooks upgrade-linux fsm session-report sr airspace-build trial-shares airspace grafana-check grafana grafana-ingest grafana-down leak-check leak-check-gate test test1 test2 docker-build docker-test docker-shell require-veda tp tp-full runtime-perf-csv-release runtime-perf-csv-preview runtime-perf-release runtime-perf-preview clean wrelease s d c t f n p squash q nb g updater r invite hud clip launch-game wait-game setup-capture capture-frame find-game move-game-window undecorate-game-window debug-crops y newpaths p1 p2 p3 rr-path1 rr-validate-path1 rr-path1-gate rr-live-path1 rr-live-validate-path1 rr-live-path1-gate calibrate recalibrate calibrate-crop add-crops screenshot ti preflight tree v frame
 
 PYTHON ?= python
 HAS_UV := $(shell if command -v uv >/dev/null 2>&1; then echo 1; else echo 0; fi)
@@ -349,7 +349,15 @@ sr: session-report
 # `make airspace` serves the jet flying through the scene at http://127.0.0.1:8765/,
 # following wingman.log; `LOG=logs/wingman_<stamp>.log` replays a session (SPEED=8, START=HH:MM).
 # Both only read logs and terrain data, so they are safe beside a running session.
-airspace-build:
+# ADR 211: the start-climb trial's next share, from every session's stats file
+# (scripts/trial-shares.py; writes nothing while the allocation is fixed).
+# airspace-build runs it first because the ADR 202 loop runs airspace-build,
+# detached, after every session, so a loop already running picks it up. A
+# failure is printed and ignored, and the airspace rebuild still runs.
+trial-shares:
+	@$(PYTHON_RUN) scripts/trial-shares.py || echo "trial-shares: failed, ignored (ADR 211)"
+
+airspace-build: trial-shares
 	@$(PYTHON_RUN) scripts/airspace-record.py --with-live
 	@$(PYTHON_RUN) scripts/airspace-golden.py --show 0
 	@for r in test_screenshots/terrain/content-*/*/*-airspace.npz; do \

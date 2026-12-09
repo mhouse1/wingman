@@ -18,7 +18,7 @@ GAME_KEYS = {
     "NOSE_UP_KEY", "NOSE_DOWN_KEY", "ROLL_LEFT_KEY", "ROLL_RIGHT_KEY",
     "YAW_LEFT", "AFTERBURNER_KEY", "AIRBRAKE_KEY", "AUXILIARY_FEATURE_KEY",
     "DEPLOY_FLARES_KEY", "FIRE_MACHINE_GUN", "FIRE_ACTIVE_WEAPON",
-    "SWITCH_WEAPON", "SPECIAL_ABILITY", "PADLOCK_CAMERA",
+    "SWITCH_WEAPON", "SPECIAL_ABILITY", "PADLOCK_CAMERA", "GOOD_LUCK_EMOTE_KEY",
     # A game control wingman does not inject yet. It is here so the collision
     # test below keeps wingman's hotkeys off it: the auto-mission hotkey sat on
     # it until 2026-10-04, and looking at the map forced GAME_LOBBY.
@@ -110,3 +110,15 @@ def test_the_auto_mission_hotkey_is_not_the_games_map_key():
     wingman forced GAME_LOBBY and clicked PLAY five times in six seconds."""
     assert keybindings.FULL_MAP_KEY == "m"
     assert keybindings.AUTO_MISSION_KEY == "n"
+
+
+def test_the_start_key_is_not_a_typing_key():
+    """ADR 212: the start key also hands the aircraft back from manual. On 'u',
+    between the i and j flight keys, a slip while flying by hand gave the
+    aircraft back to wingman (2026-12-08 02:19:28, 29 s into a takeover,
+    re-taken with Enter 12 s later). A named key such as Home cannot be hit by
+    a finger on i/j/k/l and types nothing into the party chat (ADR 200)."""
+    key = keybindings.MISSION_J20_KEY
+    assert len(key) > 1, f"start key {key!r} is a character key"
+    assert key not in keybindings._WATCHED_MANEUVER_KEYS
+    assert key not in (keybindings.FINISH_ROUND_THEN_EXIT, keybindings.CANCEL_MISSION_KEY)

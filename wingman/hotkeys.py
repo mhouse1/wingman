@@ -155,7 +155,7 @@ def register_hotkeys(ctrl, keyboard_module) -> None:
                 if now - ctrl._last_j20_key_ts < 0.5:  # debounce: ignore key-repeat
                     return
                 ctrl._last_j20_key_ts = now
-                # 'u' skips rather than preempts a running mission, and the
+                # The start key skips rather than preempts a running mission, and the
                 # skip must have no side effects: relabelling _last_mission
                 # before the launch is refused would retag the mission that
                 # is actually flying (acs's padlock block turns off, the
@@ -189,7 +189,7 @@ def register_hotkeys(ctrl, keyboard_module) -> None:
                     # NOTE: there is deliberately no GAME_STARTING special
                     # case anymore. Echoes of wingman's own presses are
                     # filtered by the programmatic bracket above; a genuine
-                    # 'u' here is the player asking for the mission NOW
+                    # start-key press here is the player asking for the mission NOW
                     # (e.g. after taking over during the Good-Luck wait) and
                     # must work — the old state-based echo check ate those.
                     logger.info("Controller: '%s' key pressed - starting the configured mission "
@@ -201,7 +201,7 @@ def register_hotkeys(ctrl, keyboard_module) -> None:
                     if ctrl._analyzer is not None and current_state != GameState.GAME_BATTLE:
                         if not ctrl._analyzer.trigger_event("manual_force_battle"):
                             logger.warning("Controller: unable to force GAME_BATTLE via FSM trigger")
-                # ADR 145: 'u' starts whichever mission mission.default_mission
+                # ADR 145: the start key starts whichever mission mission.default_mission
                 # names — the same one battle entry launches — rather than J20
                 # by name. The config picks the mission, so a new mission needs
                 # no hotkey of its own. With the default set to j20 this is

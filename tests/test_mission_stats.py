@@ -1140,6 +1140,21 @@ class TestMissionTrialTag:
         assert first["tags"] == {"map_warning": "map", "agree_resupply": "override"}
         assert second["tags"] == {"map_warning": "control"}
 
+    def test_the_known_air_trial_arm_tags_the_round(self, tmp_path):
+        """ADR 214: the known-air escape's arm tags each round, beside the others."""
+        t = _tracker(tmp_path)
+        t._startup_done = True
+        _enter_battle(t, ts=100.0)
+        t.on_event("map_arm_map", 100.1)
+        t.on_event("escape_arm_escape", 100.2)
+        _leave_battle(t, ts=400.0)
+        _enter_battle(t, ts=500.0)
+        t.on_event("escape_arm_control", 500.1)
+        _leave_battle(t, ts=800.0)
+        first, second = t.finalize()["missions"]
+        assert first["tags"] == {"map_warning": "map", "known_air": "escape"}
+        assert second["tags"] == {"known_air": "control"}
+
     def test_the_gun_aim_trial_arm_tags_the_round(self, tmp_path):
         """Design 021 Phase 3: the gun aim arm tags each round, beside the others."""
         t = _tracker(tmp_path)

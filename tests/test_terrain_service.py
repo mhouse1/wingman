@@ -682,3 +682,110 @@ def test_a_battle_tick_with_no_map_named_identifies_it_from_the_minimap(analyzer
         handler.tick(frame, GameState.GAME_BATTLE, {"health": 100})
     lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("TERRAIN:")]
     assert lines and all("map=TEST MAP fix=" in line for line in lines)
+
+
+# ADR 215: the air under an overhang. Every map's height file holds, besides the top surface, the
+# free gap under an overhang (floor and ceil, NaN elsewhere). The live service read only the top,
+# so it called that air rock: Crucible, 2026-12-09, rounds 27 and 28 flew seconds there reading
+# `inside_ground`, which warns of nothing (Anomaly 018).
+
+def _write_overhang_map(tmp_path, texture, x_from=500.0, top=1500.0, floor=-232.3, under=800.0):
+    """Open water, and from x = `x_from` eastward an overhang: rock from `under` up to `top`, air
+    from `floor` up to `under`."""
+    t = np.full((1600, 1600), -232.3, np.float32)
+    f = np.full((1600, 1600), np.nan, np.float32)
+    c = np.full((1600, 1600), np.nan, np.float32)
+    col = 800 + int(x_from) // 16
+    t[:, col:], f[:, col:], c[:, col:] = top, floor, under
+    mm = tmp_path / "minimap.png"
+    cv2.imwrite(str(mm), texture)
+    hm = tmp_path / "height.npz"
+    np.savez(hm, top=t, floor=f, ceil=c, cell=16.0, origin=-12800.0)
+    return {"minimap": str(mm), "height": str(hm)}
+
+
+def test_a_path_under_an_overhang_is_clear_and_one_into_its_underside_is_not(tmp_path, texture):
+    maps = {"M": _write_overhang_map(tmp_path, texture)}
+    svc = TerrainService({"maps": maps, "horizon_s": 3.0})
+    data = svc._data("M")
+    assert svc.time_to_impact(data, 0.0, 0.0, 250.0, 0.0, 500.0, 0.0) is None          # under it
+    assert svc.time_to_impact(data, 0.0, 0.0, 250.0, 0.0, 1600.0, 0.0) is None         # over its top
+    assert svc.time_to_impact(data, 0.0, 0.0, 250.0, 0.0, 1100.0, 0.0) == pytest.approx(2.0, abs=0.15)
+    # Climbing at 120 m/s from 600 m: 840 m at the overhang's edge, 40 m into its rock.
+    assert svc.time_to_impact(data, 0.0, 0.0, 250.0, 0.0, 600.0, 120.0) == pytest.approx(2.0, abs=0.15)
+    # `overhangs: false` restores the top-only test: the air under it is rock again.
+    flat = TerrainService({"maps": maps, "horizon_s": 3.0, "overhangs": False})
+    assert flat.time_to_impact(flat._data("M"), 0.0, 0.0, 250.0, 0.0, 500.0, 0.0) == pytest.approx(
+        2.0, abs=0.15)
+
+
+def test_the_margin_counts_the_underside_as_well_as_the_floor(tmp_path, texture):
+    svc = TerrainService({"maps": {"M": _write_overhang_map(tmp_path, texture)}, "horizon_s": 3.0})
+    data = svc._data("M")
+    # 700 m under an 800 m underside: the path clears it, a 200 m margin does not.
+    assert svc.time_to_impact(data, 0.0, 0.0, 250.0, 0.0, 700.0, 0.0) is None
+    assert svc.time_to_impact(data, 0.0, 0.0, 250.0, 0.0, 700.0, 0.0, 200.0) == pytest.approx(2.0, abs=0.15)
+    # Under the overhang, 100 m over its floor (-232 m): clear, and the margin meets the floor.
+    assert svc.time_to_impact(data, 600.0, 0.0, 250.0, 0.0, -132.0, 0.0) is None
+    assert svc.time_to_impact(data, 600.0, 0.0, 250.0, 0.0, -132.0, 0.0, 200.0) == pytest.approx(
+        0.1, abs=0.05)
+
+
+def test_the_way_out_under_an_overhang_holds_course_and_the_climb_meets_its_underside(tmp_path, texture):
+    """Round 27, 00:52:01.4: with the overhang's top just ahead, all six ways out read 0.2 s."""
+    maps = {"M": _write_overhang_map(tmp_path, texture)}
+    svc = TerrainService({"maps": maps})
+    outs, best = svc.way_out(svc._data("M"), 0.0, 0.0, 250.0, 0.0, 500.0, 0.0)
+    assert outs["hold"] is None and best == "hold"
+    assert outs["climb"] == pytest.approx(3.1, abs=0.3)          # up into the underside
+    # The top-only test called every way out blocked at the edge and chose the climb.
+    flat = TerrainService({"maps": maps, "overhangs": False})
+    outs, best = flat.way_out(flat._data("M"), 0.0, 0.0, 250.0, 0.0, 500.0, 0.0)
+    assert outs["hold"] == pytest.approx(2.0, abs=0.15) and best == "climb"
+
+
+def test_a_reading_in_an_overhangs_gap_is_not_inside_the_ground(tmp_path, texture):
+    maps = {"M": _write_overhang_map(tmp_path, texture)}
+    svc = TerrainService({"maps": maps, "horizon_s": 3.0})
+    svc.observe("M", _crop(texture, 500, 0, 90), 90, 500.0, 0.0, now=10.0)
+    r = svc.observe("M", _crop(texture, 750, 0, 90), 90, 500.0, 0.0, now=11.0)
+    assert r.fix is not None and r.fix.x > 520
+    assert not r.inside_ground and r.under_overhang and r.ttc_y is None
+    assert "under_overhang" in r.log_text("M") and "inside_ground" not in r.log_text("M")
+    rock = TerrainService({"maps": maps, "horizon_s": 3.0})
+    rock.observe("M", _crop(texture, 500, 0, 90), 90, 1100.0, 0.0, now=10.0)
+    r = rock.observe("M", _crop(texture, 750, 0, 90), 90, 1100.0, 0.0, now=11.0)
+    assert r.inside_ground and not r.under_overhang          # in the rock between 800 and 1,500 m
+
+
+def test_the_level_path_under_an_overhang_keeps_the_margin_from_its_underside(tmp_path, texture):
+    """ADR 204's level check: under the overhang the ground is its floor, and the margin also
+    keeps the path off the underside."""
+    svc = TerrainService({"maps": {"M": _write_overhang_map(tmp_path, texture)}, "horizon_s": 3.0,
+                          "clearance_margin_m": 150.0})
+    svc.observe("M", _crop(texture, 500, 0, 90), 90, 500.0, 0.0, now=10.0)
+    svc.observe("M", _crop(texture, 750, 0, 90), 90, 500.0, 0.0, now=11.0)
+    clear, why = svc.level_clear(500.0, 11.0, 8.0)
+    assert clear is True and "732 m over the ground" in why
+    clear, why = svc.level_clear(700.0, 11.0, 8.0)
+    assert clear is False and "100 m under an overhang" in why
+
+
+def test_crucibles_rim_is_air_under_its_overhang_at_the_fixes_of_2026_12_09():
+    """The real height file, where it has been built (it is not in the repository): the fixes
+    rounds 27 and 28 logged as `inside_ground`, at the HUD altitude of the BT line before."""
+    from pathlib import Path
+
+    from wingman.terrain_service import _MapData
+    with open(CONFIG_PATH, encoding="utf-8") as f:
+        entry = yaml.safe_load(f)["terrain_service"]["maps"]["CRUCIBLE"]
+    root = Path(__file__).resolve().parents[1]
+    if not (root / entry["height"]).exists() or not (root / entry["minimap"]).exists():
+        pytest.skip("Crucible's map data is built offline")
+    data = _MapData(str(root / entry["minimap"]), str(root / entry["height"]))
+    for x, z, alt in [(75, 1275, 566), (17, 994, 585), (-78, -1011, 583), (-41, -508, 515)]:
+        assert data.gap(x, z) is not None and not data.inside(x, z, alt)
+        assert not data.blocked(x, z, alt)
+    assert data.inside(75, 1275, 1100)                     # in the rock, underside 884, top 1,238
+    flat = _MapData(str(root / entry["minimap"]), str(root / entry["height"]), overhangs=False)
+    assert flat.inside(75, 1275, 566)                      # what the service read

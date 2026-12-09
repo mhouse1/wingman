@@ -1,4 +1,4 @@
-"""ADR 210: an empty-rack search comes down to the nearest ring's height (Anomaly 017)."""
+"""ADR 210: an empty-rack search comes down to a ring's height (Anomaly 017)."""
 
 from __future__ import annotations
 
@@ -10,12 +10,15 @@ import pytest
 import yaml
 
 from tests.test_golden_follow import _ctrl_for_tick, _fixes, _tick_handler
+from tests.test_golden_path import _east_path, _golden
 from tests.test_pursuit_mode import (_AnalyzerStub, _FrameCapture, _make_ctrl, _TrackerStub,
                                      _wait_for_pursuit_to_settle)
 from wingman import controller as controller_module
 from wingman.config_schema import schema_default
-from wingman.golden_follow import CONTROL, GoldenFollower, RingDescent
+from wingman.golden_follow import CONTROL, GoldenFollower, RingDescent, descent_ring
+from wingman.golden_path import GoldenArena, GoldenPaths
 from wingman.telemetry import TelemetrySignal, TelemetrySnapshot
+from wingman.tick_handlers import BehaviorTreeHandler
 
 _CFG = yaml.safe_load(
     (Path(__file__).resolve().parents[1] / "wingman" / "config.yaml").read_text())
@@ -104,6 +107,22 @@ def test_it_ends_at_the_target_and_after_the_time_limit():
     assert law.ended.startswith("time limit")
 
 
+def test_a_higher_ring_on_the_way_down_does_not_end_the_descent():
+    """2026-12-07 03:37, Crucible: the descent started for ring 0 (642 m, down to 942 m), then the
+    ring fed switched to ring 1 (about 1,700 m) and the descent ended "at 1949 m, the target
+    2000 m". All 10 descents that ended "at the target" from 2026-12-06 13:51 to 12-07 07:05 were
+    such a switch (Anomaly 017). The target only falls."""
+    law = _law()
+    law.update(0.0, 2071.0, -3.0, -1.0, 1, 600.0, 642.0)
+    assert law.active and law.target_m == pytest.approx(942.0)
+    law.update(3.0, 1949.0, -5.0, -2.0, 2, 600.0, 1700.0)
+    assert law.active and law.target_m == pytest.approx(942.0)
+    law.update(6.0, 1900.0, -5.0, -2.0, 3, 600.0, 400.0)       # a lower ring still lowers it
+    assert law.active and law.target_m == pytest.approx(700.0)
+    assert law.update(9.0, 690.0, -5.0, -2.0, 4, 600.0, 1700.0) is None
+    assert law.ended == "at 690 m, the target 700 m"
+
+
 def test_without_a_ring_height_nothing_flies():
     law = _law()
     assert law.update(0.0, 2500.0, +20.0, +10.0, 1, 600.0, None) is None
@@ -114,13 +133,15 @@ def test_without_a_ring_height_nothing_flies():
 
 # --- the shipped config ----------------------------------------------------------------------
 
-def test_the_ring_return_is_off_and_the_ring_descent_flies_on_the_follow_arm():
+def test_the_ring_return_and_the_ring_descent_are_off():
     """ADR 210: over 325 rounds from 2026-12-04 19:11 the ring return's arm re-armed 41 times in
-    167 rounds against 64 in 158 (p 0.032); ADR 206 Validation 3 turns it off."""
+    167 rounds against 64 in 158 (p 0.032); ADR 206 Validation 3 turns it off. ADR 210
+    Validation 4 (2026-12-07): a crash 9 s after a descent pulse on Crucible turns the descent
+    off."""
     follow = _CFG["terrain_service"]["golden_paths"]["follow"]
     assert follow["share"] == 0.5
     assert follow["ring_return"] is False and follow["follow_paths"] is False
-    assert follow["ring_descent"] is True
+    assert follow["ring_descent"] is False
     assert schema_default("terrain_service.golden_paths.follow.ring_descent") is False
     f = GoldenFollower(follow)
     assert not f.ring_return and not f.follow_paths
@@ -128,13 +149,50 @@ def test_the_ring_return_is_off_and_the_ring_descent_flies_on_the_follow_arm():
 
 # --- the tick hands the ring's height to the controller ---------------------------------------
 
-def test_the_tick_hands_the_nearest_rings_height_to_the_controller(tmp_path, monkeypatch):
+def test_the_tick_hands_a_rings_height_to_the_controller(tmp_path, monkeypatch):
     ctrl, _ = _ctrl_for_tick(monkeypatch, share=1.0)
     handler = _tick_handler(tmp_path, ctrl)
     ctrl._resupply_run_active = True
     _fixes(handler, 0.0)
     ring, alt, ring_m, closing, _ts = ctrl._ring_height
     assert ring == 0 and alt == pytest.approx(1500.0) and 0 < ring_m < 4000 and closing is False
+
+
+def test_the_descent_aims_for_the_lowest_ring_within_reach():
+    """Ring 0 is near and high, ring 1 farther and low, ring 2 the lowest but out of reach, and
+    ring 3 has no height until a golden path gives it one."""
+    sites = [[2200.0, 0.0, 1700.0], [-4000.0, 0.0, 642.0], [0.0, 8000.0, 100.0], [0.0, -3000.0]]
+    arena = GoldenArena.from_json({"paths": [], "sites": sites})
+    assert descent_ring(arena, 0.0, 0.0, 6000.0) == (1, 642.0, pytest.approx(4000.0))
+    arena = GoldenArena.from_json({"paths": [_east_path(7, 3, 0.5, alt=500.0)], "sites": sites})
+    assert descent_ring(arena, 0.0, 0.0, 6000.0) == (3, pytest.approx(500.0), pytest.approx(3000.0))
+    assert descent_ring(arena, 0.0, 0.0, 1000.0) is None
+    assert descent_ring(None, 0.0, 0.0, 6000.0) is None
+
+
+def test_the_tick_hands_the_lowest_ring_in_reach_not_the_ring_ahead(tmp_path, monkeypatch):
+    """Flying north at x=700: ring 0 (1,700 m) lies 43 deg right, so it is the ring ahead that
+    GOLDENPATH names; ring 1 (642 m) lies behind the left wing, 4.5 km off. The descent gets ring 1
+    on every fix, whichever way the aircraft points."""
+    ctrl, _ = _ctrl_for_tick(monkeypatch, share=1.0)
+    handler = BehaviorTreeHandler(None, ctrl, {})
+    handler.set_golden_paths(GoldenPaths(_golden(
+        tmp_path, [], sites=((3000.0, 0.0, 1700.0), (-3000.0, 0.0, 642.0)))))
+    ctrl._resupply_run_active = True
+    _fixes(handler, 0.0)
+    ring, alt, ring_m, _closing, _ts = ctrl._ring_height
+    assert ring == 1 and alt == pytest.approx(642.0) and ring_m == pytest.approx(4465.4, abs=1.0)
+
+
+def test_no_ring_in_reach_hands_over_no_height(tmp_path, monkeypatch):
+    ctrl, _ = _ctrl_for_tick(monkeypatch, share=1.0)
+    handler = BehaviorTreeHandler(None, ctrl, {})
+    handler.set_golden_paths(GoldenPaths(_golden(
+        tmp_path, [], sites=((9000.0, 0.0, 400.0), (-9000.0, 0.0, 642.0)))))
+    ctrl._resupply_run_active = True
+    _fixes(handler, 0.0)
+    ring, alt, ring_m, _closing, _ts = ctrl._ring_height
+    assert ring is None and alt is None and ring_m == float("inf")
 
 
 def test_with_the_trial_off_no_height_is_handed_over(tmp_path, monkeypatch):

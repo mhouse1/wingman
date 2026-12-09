@@ -155,7 +155,10 @@ CLICK_TO_FAST_AFTER_BLANK_S = 1.0
 # ADR 209: what the click-through reads on each frame after the last "Click to
 # Continue" page, in one parallel batch. Any of the lobby buttons means the
 # lobby is up.
-AFTER_ROUND_CROPS = ("PLAY", "READY", "UNREADY", "click_to", "FINAL_CONTINUE")
+# ADR 213 adds REVEAL_ALL and TAP_HERE_TO_CONTINUE: the watcher clicks them
+# instead of waiting out LOBBY_WAIT_S for the lobby scan to.
+AFTER_ROUND_CROPS = ("PLAY", "READY", "UNREADY", "click_to", "FINAL_CONTINUE",
+                     "REVEAL_ALL", "TAP_HERE_TO_CONTINUE")
 LOBBY_BUTTONS = frozenset(("PLAY", "READY", "UNREADY"))
 # ADR 209 D5: a PLAY or READY button is lit, and takes a click, when the 90th
 # percentile of its crop's grey level reaches this. Measured 2026-12-06: lit

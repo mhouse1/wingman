@@ -342,6 +342,11 @@ class MissionStatsTracker:
             # emergency climb this round. Drawn at the same round start.
             self._tag_round("map_warning", event_name.rsplit("_", 1)[1], ts)
 
+        elif event_name in ("escape_arm_escape", "escape_arm_control"):
+            # ADR 214: whether a terrain warning flies the way out into known-good air
+            # this round. Drawn at the same round start.
+            self._tag_round("known_air", event_name.rsplit("_", 1)[1], ts)
+
         elif event_name in ("brake_arm_brake", "brake_arm_control"):
             # ADR 179: whether the chase brakes on a fast closure this round.
             self._tag_round("close_brake", event_name.rsplit("_", 1)[1], ts)

@@ -195,3 +195,51 @@ crashes in 6 follow-arm runs came with no descent flying.
 - **No fix is rare in long searches.** All 28 searches of 20 s or more since 2026-12-04 19:11
   had a fix on 63 to 100% of their terrain readings, each with a ring reading (scratchpad
   `fix_cover.py`). So no fallback for a missing fix is needed yet.
+
+## The ring changed under the descent (2026-12-07, measured)
+
+Six logs, from the 13:51 session on 2026-12-06 to the session that ended at 05:34 on 12-07, with
+ADR 210 as shipped. The descent took the ring the run heads for, which is the nearest ring within
+45 deg of the heading.
+
+| | Follow arm | Control arm |
+|---|---|---|
+| Rounds | 68 | 73 |
+| Re-arms | 25 | 29 |
+| Times every rack emptied (`missiles exhausted`) | 21 | 40 |
+| Rounds in which the descent started | 3 | 17 |
+| Down or up pulses logged | 9 | not counted |
+
+- **No descent reached its own ring.** All 10 descents that ended "at the target" ended because
+  the ring fed had switched to a higher one. The target jumped to 2,000 to 2,110 m while the
+  aircraft was at 1,338 to 1,949 m.
+- **The switch follows the heading.** A search circles, so the ring ahead changes with it. On
+  Crucible at 03:37 (control arm, SU-25) the ring switched between ring 0 (642 m, 4 km off) and
+  ring 1 (about 1,700 m, 2.2 km off). The descent started and ended five times in 31 s.
+- **The follow arm has almost no descents to judge.** Its rounds emptied the racks about half as
+  often. Nothing else differs between the arms, so that is taken as chance (inferred).
+- Re-arms per round do not separate: p 0.783, rounds permuted within sessions
+  (`airspace-shadow.py --by-arm`).
+- The 05:34 session (15 rounds, 5 follow and 10 control, ended by the operator's Backspace at
+  07:05) had no descent start.
+
+**Fix:** ADR 210's 2026-12-07 revision. The descent aims for the lowest ring with a known height
+within 6 km, whatever the heading, and its target never rises while it flies.
+
+| Session | Code | Follow rounds | Control rounds | Descents started (follow / control) | Ended "at the target" by a ring switch | Re-arms (follow / control) |
+|---|---|---|---|---|---|---|
+| 2026-12-07 07:59, `make r2` (acct2; /iterate) | ADR 210 revised 2026-12-07: the lowest ring within 6 km, the target never rises. Gate: lint clean; 5,246 passed, 1 failed (`test_main_wires_the_path_perception_for_live_runs_only`, a source-layout check on the unchanged `main.py`, failing on HEAD since the 2026-12-06 20:36 commit). Ended by `z` in round 12 at 09:23:57, after the crash below | 6 | 6 | 1 / 6 | 0 | 3 / 8 |
+
+- **First live check of the revision (measured, 07:59 session, rounds 7 and 8, control arm, SU-33,
+  Stone Forest).** Over 08:43:41 to 08:50:49 the ring the run headed for (`GOLDENPATH:`) went
+  2, 3, 0, 2, 6 and 5. Each of the three descent starts aimed for ring 5 (853 m, down to
+  1,153 m). All three ended within 4 s with a marker or a target in view, none by a ring switch.
+- The SU-33 seldom empties every rack: to round 8, 15 resupply runs began on low missiles and
+  one round emptied every rack (measured). The descent acts only with every rack empty, so this
+  account's sessions will add few descents.
+- **The descent is off from 09:17 (ADR 210 Validation 4, measured).** The first follow-arm descent
+  of the session, round 11 on Crucible, started for ring 0 at 2,296 m at the top of a zoom. It sent
+  a down pulse at 09:17:07.9 and an up pulse at 09:17:10.9, when the map predicted contact in
+  2.7 s and the emergency climb began. The aircraft crashed about 09:17:17 with no kill card.
+  Whether the descent caused it is not shown (ADR 210 Revisions has the timeline).
+| 2026-12-07 09:38, `make r2` (acct2; /iterate) | The ring descent off (`ring_descent: false`, ADR 210 Validation 4), the ring choice revision kept. Gate: lint clean; 5,246 passed, the same 1 pre-existing failure. The trial line no longer names ADR 210 and no `RINGDESCENT` line was logged; ended by `z` in round 6 at 10:14:00 | 3 | 3 | 0 / 0 | 0 | 0 / 1 |

@@ -161,7 +161,7 @@ def test_the_auto_mission_key_ends_the_hold(monkeypatch):
     assert not ctrl.lobby_manual_active()
 
 
-@pytest.mark.parametrize("key", ["u", "o"])
+@pytest.mark.parametrize("key", ["home", "o"])
 def test_the_mission_keys_end_the_hold(monkeypatch, key):
     """Both force GAME_BATTLE; a hold left in place would turn their battle into
     the operator's round and take the aircraft straight back."""

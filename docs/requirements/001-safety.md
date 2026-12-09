@@ -48,11 +48,11 @@ their meaning on the operator's own display, where wingman injects nothing,
 with the ctrl+alt modifier that keeps ordinary typing from flying the aircraft.
 
 Control returns to wingman on a respawn, resuming the last mission flown, and
-on the operator's explicit request with MISSION_J20_KEY ('u') — the key already
-used for this in GAME_BATTLE. 'u' is a key wingman injects itself, so it is
-delivered on the injection display only while the takeover is active, where
-wingman injects nothing but flares and there is nothing it could be confused
-with.
+on the operator's explicit request with MISSION_J20_KEY (Home), the key that
+starts the mission in GAME_BATTLE. It was 'u' until ADR 212: 'u' sits between
+the i and j flight keys, so a slip while flying by hand handed the aircraft
+back. Home is no game control and wingman never injects it, so it cannot be
+hit while flying and nothing wingman presses can be confused with it.
 
 Persisting the takeover across deaths was tried on 2026-08-30 and reverted the
 same day: the operator hit two deaths inside one takeover, each needing a
@@ -138,7 +138,7 @@ injected presses on that display give the liveness signal. Design 009,
 GAME_BATTLE_EJECT or GAME_BATTLE_MANUAL, wingman shall be in GAME_BATTLE_MANUAL
 whether or not it was commanding flight, and shall stay there through every
 respawn, without re-commanding flight, until the game state leaves the battle
-states, the operator presses the handback key (MISSION_J20_KEY, 'u'), or the
+states, the operator presses the handback key (MISSION_J20_KEY, Home), or the
 operator presses MANUAL_TAKEOVER_KEY again in GAME_BATTLE_MANUAL; the handback
 by either key starts the mission. A press within half a second of the previous
 press is the key's auto-repeat and changes nothing. When the hold ends, the

@@ -21,9 +21,11 @@ by that ADR's Validation 3 rule. Follows up
 - **D2. The ring descent flies on the trial's follow arm** (`ring_descent: true`; the per-round
   draw and its `share: 0.5` are ADR 206's, so the by-arm scripts read it unchanged). With every
   rack empty and nothing on screen to steer at (no marker, no target, no marked objective), it
-  brings the aircraft down to the nearest ring's height plus `ring_descent_margin_m` (300 m).
-  It starts once the aircraft is `ring_descent_start_above_m` (200 m) over that, with the ring
-  within `ring_descent_max_ring_m` (6 km). The control arm runs the same law, logs it and
+  brings the aircraft down to a ring's height plus `ring_descent_margin_m` (300 m). The ring is
+  the lowest one with a known height within `ring_descent_max_ring_m` (6 km), whatever the
+  heading, and the target never rises while a descent flies (revised 2026-12-07; it was the ring
+  ahead, see Revisions). It starts once the aircraft is `ring_descent_start_above_m` (200 m)
+  over that. The control arm runs the same law, logs it and
   presses nothing. Logged as `RINGDESCENT[arm]:`, and the trial line now names ADR 210.
 - **D3. It is paced by time to ground, not by an angle.** The fastest descent allowed is the
   altitude over `ring_descent_ttg_s` (45 s). A "down" pulse goes while the path is shallower
@@ -96,6 +98,47 @@ same 325 rounds (scratchpad `blind_search2.py`, `climb_causes.py`):
   the last pulse and sample, so a marker flickering in and out of view could send a down pulse
   inside `ring_descent_min_gap_s`. They are now kept across a restart
   (`test_a_restart_does_not_reopen_the_pulse_gap`). First flown in the next session after 15:17.
+
+- **2026-12-07: the lowest ring within reach, and a target that never rises.** The descent took
+  the ring a resupply run heads for, which is the nearest ring within 45 deg of the heading. An
+  empty-rack search circles, so that ring changed every few seconds, and a switch to a higher
+  ring ended the descent as if it had arrived. Measured over the six logs from 2026-12-06 13:51
+  to 12-07 05:34 (both arms; the control arm logs the same law):
+  - All 10 descents that ended "at the target" were such a switch. Each ended at 1,338 to
+    1,949 m against a target that had jumped to 2,000 to 2,110 m. None reached its own ring.
+  - On Crucible at 03:37 the ring switched between ring 0 (642 m, 4 km off) and ring 1 (about
+    1,700 m, 2.2 km off). The descent started and ended that way five times in 31 s, between
+    2,071 and 1,778 m.
+
+  Now the ring is `descent_ring` in `wingman/golden_follow.py`: the lowest ring with a known
+  height within 6 km, whatever the heading. While a descent flies its target only falls.
+  Tests: `test_a_higher_ring_on_the_way_down_does_not_end_the_descent`,
+  `test_the_tick_hands_the_lowest_ring_in_reach_not_the_ring_ahead`. First flown in the
+  `make r2` session launched on 2026-12-07 (Anomaly 017).
+
+  The trial had almost nothing to judge before this. Over the same logs the descent started in
+  3 of 68 follow rounds and 17 of 73 control rounds, and sent 9 pulses on the follow arm in all.
+  The follow rounds also emptied their racks about half as often (21 against 40 times), which
+  looks like chance, since nothing else differed between the arms. Re-arms: 25 in 68 follow
+  rounds against 29 in 73 (p 0.783, rounds permuted within sessions).
+
+- **2026-12-07 09:17: the descent off, by Validation 4** (`ring_descent: false`). The first
+  follow-arm descent after the revision ended in a crash. Measured, from the 07:59 `make r2`
+  session (acct2, SU-33, Crucible, round 11):
+
+  | Time | What the log shows |
+  |---|---|
+  | 09:17:06 | Every rack empty, climbing through 2,098 m at +132 m/s, 44 m/s across the ground: the top of a zoom |
+  | 09:17:07.9 | Descent start for ring 0 (642 m, down to 942 m) at 2,296 m, path +33 deg. Down pulse. The map: no contact ahead |
+  | 09:17:10.9 | Path -27 deg, sinking 103 m/s at 2,376 m, 203 m/s across the ground. The map predicts contact in 2.7 s; the emergency climb starts. The descent sends an up pulse in the same tenth of a second |
+  | 09:17:11.2 | The pursuit yields pitch and roll to the dive recovery |
+  | 09:17:17 | Respawn screen. Death card: no kill card on 4 reads, a crash |
+
+  The crash came about 9 s after the down pulse and 6 s after the up pulse. Whether the
+  descent caused it is not shown: the jet was slow at the top of its zoom and would have
+  nosed over anyway, and the emergency climb flew the last 6 s (inferred). Validation 4 was
+  written before the trial to settle exactly this case, so the descent is off. The 07:59
+  session is stopped with `z` in round 12 and relaunched with the descent off (Anomaly 017).
 
 ## Evidence
 

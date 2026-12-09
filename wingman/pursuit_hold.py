@@ -15,32 +15,16 @@ from __future__ import annotations
 
 import random
 
+from .round_trial import RoundTrial
+
 HOLD, EVADE = "hold", "evade"
 
 
-class PursuitHoldTrial:
+class PursuitHoldTrial(RoundTrial):
     """This round's arm. `hold` (with probability `share`): while the chase has a
     target in view nothing takes the airframe from it. `evade`: the flare roll,
     the crash recovery's overrides and the terrain turn act as before. Drawn at
     the round start (main loop); read on the pursuit and tactic threads."""
 
     def __init__(self, share: float, rng: "random.Random | None" = None) -> None:
-        if not 0.0 <= share <= 1.0:
-            raise ValueError(f"hold_target share {share!r} is outside 0 to 1")
-        self.share = float(share)
-        self._rng = rng if rng is not None else random.Random()
-        self.arm: "str | None" = None
-        self.rounds = 0
-
-    @property
-    def enabled(self) -> bool:
-        return self.share > 0.0
-
-    def new_round(self) -> "str | None":
-        """Draw this round's arm, or None while the rule is off."""
-        if not self.enabled:
-            self.arm = None
-            return None
-        self.arm = HOLD if self._rng.random() < self.share else EVADE
-        self.rounds += 1
-        return self.arm
+        super().__init__(share, HOLD, EVADE, label="hold_target share", rng=rng)

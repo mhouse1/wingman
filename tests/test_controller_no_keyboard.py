@@ -860,7 +860,8 @@ def test_genuine_u_press_during_game_starting_starts_mission(monkeypatch):
 
 
 def test_wingmans_own_u_press_is_ignored_as_echo(monkeypatch):
-    """The game_starting loop's own injected 'u' must not re-trigger the handler."""
+    """A programmatic press of the start key must not re-trigger the handler
+    (the game_starting loop tapped it while it was 'u'; Home since ADR 212)."""
     keyboard_stub = _KeyboardStub()
     monkeypatch.setattr(controller_module, "keyboard_module", keyboard_stub)
     monkeypatch.setattr(controller_module.threading, "Thread", _ThreadStub)

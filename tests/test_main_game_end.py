@@ -3,17 +3,22 @@ import threading
 from types import SimpleNamespace
 
 from wingman.main import (FINAL_CONTINUE_MAX_CLICKS, FINAL_CONTINUE_RECLICK_S,
-                          GAME_END_MAX_CLICKS, LOBBY_WAIT_S,
-                          _click_through_game_end, _OneAtATime)
+                          GAME_END_MAX_CLICKS, LOBBY_WAIT_S, PROMPT_RECLICK_MAX,
+                          PROMPT_RECLICK_S, REVEAL_ALL_MAX_CLICKS, REVEAL_SECOND_CLICK_S,
+                          TAP_HERE_MAX_CLICKS, _click_through_game_end, _OneAtATime)
 from wingman.round_performance import MAX_READS, PanelRead, RoundPerformance
 
 
 class _FakeController:
-    def __init__(self):
+    """Records each click, with the time on `clock` when it went out."""
+
+    def __init__(self, clock=None):
         self.calls = []
         self.second_click = threading.Event()
+        self.clock = clock
 
-    def click_crop(self, coords, block=False, count=1, region_name=None):
+    def click_crop(self, coords, block=False, count=1, region_name=None,
+                   detach_pointer=False):
         if len(self.calls) == 1:
             self.second_click.set()
         self.calls.append(
@@ -22,6 +27,8 @@ class _FakeController:
                 "block": block,
                 "count": count,
                 "region_name": region_name,
+                "detach_pointer": detach_pointer,
+                "t": None if self.clock is None else self.clock.now,
             }
         )
 
@@ -41,7 +48,8 @@ def _analyzer(prompt_reads=(), continue_showing=False, events=None, after=None):
     events = [] if events is None else events
     offered = []
     return SimpleNamespace(
-        crops={"click_to": object(), "FINAL_CONTINUE": object(), "PLAY": object()},
+        crops={"click_to": object(), "FINAL_CONTINUE": object(), "PLAY": object(),
+               "REVEAL_ALL": object(), "TAP_HERE_TO_CONTINUE": object()},
         trigger_event=lambda name: events.append(name),
         scan_region_for_click_to=lambda _frame: reads.pop(0) if reads else False,
         read_after_round=lambda _frame: after.pop(0) if after else frozenset({"PLAY"}),
@@ -615,14 +623,180 @@ def test_a_prompt_that_comes_back_after_the_pages_is_clicked():
     assert _regions(ctrl) == ["click_to_continue", "click_to_continue", "FINAL_CONTINUE"]
 
 
-def test_the_prompt_clicks_stay_within_the_cap():
+def test_the_plain_prompt_clicks_stay_within_the_cap():
+    """Past the cap a prompt still showing is clicked only the ADR 213 way."""
     ctrl = _FakeController()
     analyzer = _analyzer(prompt_reads=[True] * GAME_END_MAX_CLICKS,
                          after=[{"click_to"}] * 5)
 
     _run(ctrl, analyzer)
 
-    assert _regions(ctrl) == ["click_to_continue"] * GAME_END_MAX_CLICKS
+    plain = [c for c in ctrl.calls if not c["detach_pointer"]]
+    assert [c["region_name"] for c in plain] == ["click_to_continue"] * GAME_END_MAX_CLICKS
+
+
+def test_a_prompt_still_up_after_the_pages_is_clicked_again_detached(caplog):
+    """ADR 213, 2026-12-08 17:02: the click-through's seven clicks did not move
+    the podium page. The watcher then waited out LOBBY_WAIT_S with the prompt on
+    screen, and the FSM said GAME_LOBBY over it. Twenty seconds later the same
+    prompt took clicks sent with the host pointer detached."""
+    clock = _Clock()
+    ctrl = _FakeController(clock)
+    kept = []
+    analyzer = _analyzer(prompt_reads=[True] * GAME_END_MAX_CLICKS,
+                         after=[{"click_to"}] * 5)
+
+    with caplog.at_level(logging.WARNING):
+        _run(ctrl, analyzer, clock=clock,
+             save_end_screen=lambda _frame, name: kept.append(name.split("_", 2)[2]))
+
+    plain, again = ctrl.calls[:GAME_END_MAX_CLICKS], ctrl.calls[GAME_END_MAX_CLICKS:]
+    assert not any(c["detach_pointer"] for c in plain)
+    assert [c["region_name"] for c in again] == ["click_to_continue"] * 2
+    assert all(c["detach_pointer"] for c in again)
+    assert again[1]["t"] - again[0]["t"] >= PROMPT_RECLICK_S
+    assert "still up after the page clicks" in caplog.text
+    assert [name for name in kept if name.startswith("prompt")] == ["prompt_still_up"]
+    assert len(analyzer.offered) == 1
+
+
+def test_the_detached_reclicks_stay_within_their_cap(caplog):
+    clock = _Clock()
+    ctrl = _FakeController(clock)
+    analyzer = _analyzer(prompt_reads=[True] * GAME_END_MAX_CLICKS,
+                         after=[{"click_to"}] * 400)
+
+    with caplog.at_level(logging.WARNING):
+        _run(ctrl, analyzer, clock=clock)
+
+    again = ctrl.calls[GAME_END_MAX_CLICKS:]
+    assert len(again) == PROMPT_RECLICK_MAX
+    assert all(c["detach_pointer"] for c in again)
+    assert min(b["t"] - a["t"] for a, b in zip(again, again[1:], strict=False)) >= PROMPT_RECLICK_S
+    assert f"no lobby {LOBBY_WAIT_S:.0f}s after the last click" in caplog.text
+    last = again[-1]["t"]
+    assert last + LOBBY_WAIT_S <= clock.now < last + LOBBY_WAIT_S + 1.0
+    assert analyzer.offered == []
+    assert analyzer.events == ["continue_clicked"]
+
+
+def test_reveal_all_is_clicked_and_its_summary_takes_a_second_click():
+    """ADR 213: 13 of the 20 waits that ran out on 2026-12-08 were REVEAL ALL
+    after CONTINUE. The lobby scan clicked it once the watcher handed over, 12 s
+    later (15:41:48: PLAY 28 s after the prompt, against a mean of 15 s)."""
+    clock = _Clock()
+    ctrl = _FakeController(clock)
+    analyzer = _analyzer(after=[{"FINAL_CONTINUE"}, {"REVEAL_ALL"}] + [set()] * 12 + [{"PLAY"}])
+
+    _run(ctrl, analyzer, clock=clock)
+
+    assert _regions(ctrl) == ["click_to_continue", "FINAL_CONTINUE", "REVEAL_ALL", "REVEAL_ALL"]
+    assert ctrl.calls[3]["t"] - ctrl.calls[2]["t"] >= REVEAL_SECOND_CLICK_S
+    assert len(analyzer.offered) == 1
+
+
+def test_a_reveal_all_click_that_did_not_take_still_leaves_the_summary_its_click():
+    """The button still shows after the first click: it is clicked again, and the
+    summary it then brings up still gets its own click."""
+    ctrl = _FakeController()
+    analyzer = _analyzer(after=[{"REVEAL_ALL"}] * 12 + [set()] * 12 + [{"PLAY"}])
+
+    _run(ctrl, analyzer)
+
+    assert _regions(ctrl) == ["click_to_continue"] + ["REVEAL_ALL"] * 3
+    assert len(analyzer.offered) == 1
+
+
+def test_the_reveal_all_clicks_stay_within_their_cap():
+    ctrl = _FakeController()
+    analyzer = _analyzer(after=[{"REVEAL_ALL"}] * 200)
+
+    _run(ctrl, analyzer)
+
+    assert _regions(ctrl).count("REVEAL_ALL") == REVEAL_ALL_MAX_CLICKS
+
+
+def test_the_summary_click_is_never_made_on_a_frame_that_shows_the_lobby():
+    """2026-12-04 15:57: the lobby scan's blind second click, 3 s after REVEAL
+    ALL, landed on the lobby's mode tile above PLAY and opened SELECT GAME MODE."""
+    ctrl = _FakeController()
+    analyzer = _analyzer(after=[{"REVEAL_ALL"}] + [{"PLAY"}] * 25)
+    lit = iter([False] * 15 + [True] * 10)
+    analyzer.lobby_button_lit = lambda _frame, _crop: next(lit)
+
+    _run(ctrl, analyzer)
+
+    assert _regions(ctrl) == ["click_to_continue", "REVEAL_ALL"]
+    assert len(analyzer.offered) == 1
+
+
+def test_tap_here_to_continue_is_clicked_when_seen():
+    ctrl = _FakeController()
+    analyzer = _analyzer(after=[{"TAP_HERE_TO_CONTINUE"}, set(), {"PLAY"}])
+
+    _run(ctrl, analyzer)
+
+    assert _regions(ctrl) == ["click_to_continue", "TAP_HERE_TO_CONTINUE"]
+    assert len(analyzer.offered) == 1
+
+
+def test_the_tap_here_clicks_stay_within_their_cap():
+    ctrl = _FakeController()
+    analyzer = _analyzer(after=[{"TAP_HERE_TO_CONTINUE"}] * 200)
+
+    _run(ctrl, analyzer)
+
+    assert _regions(ctrl).count("TAP_HERE_TO_CONTINUE") == TAP_HERE_MAX_CLICKS
+
+
+def test_the_wait_for_the_lobby_runs_from_the_last_new_click(caplog):
+    """A REVEAL ALL that comes up late is not handed to the lobby scan halfway
+    through its two clicks."""
+    clock = _Clock()
+    ctrl = _FakeController(clock)
+    analyzer = _analyzer(after=[set()] * 37 + [{"REVEAL_ALL"}] + [set()] * 15 + [{"PLAY"}])
+
+    with caplog.at_level(logging.WARNING):
+        _run(ctrl, analyzer, clock=clock)
+
+    assert _regions(ctrl) == ["click_to_continue", "REVEAL_ALL", "REVEAL_ALL"]
+    assert len(analyzer.offered) == 1
+    assert "no lobby" not in caplog.text
+
+
+class _EndScreens:
+    """The end screens as the game showed them on 2026-12-08 at 17:02. A prompt
+    click sent with the pointer attached does not take; any other click does
+    and brings up the next screen: `pages` prompt pages, CONTINUE, REVEAL ALL,
+    the reward summary, then the lobby."""
+
+    def __init__(self, ctrl, pages=4):
+        self.ctrl = ctrl
+        self.order = [{"click_to"}] * pages + [{"FINAL_CONTINUE"}, {"REVEAL_ALL"}, set(), {"PLAY"}]
+
+    def read(self, _frame):
+        taken = sum(1 for c in self.ctrl.calls
+                    if c["detach_pointer"] or c["region_name"] != "click_to_continue")
+        return frozenset(self.order[min(taken, len(self.order) - 1)])
+
+
+def test_the_1702_end_screens_reach_the_lobby_without_the_lobby_scan(caplog):
+    """2026-12-08 17:02 took 47 s from the prompt to PLAY, through a forced
+    GAME_LOBBY and ADR 087's rescue, against a mean of 15 s."""
+    clock = _Clock()
+    ctrl = _FakeController(clock)
+    analyzer = _analyzer(prompt_reads=[True] * GAME_END_MAX_CLICKS)
+    analyzer.read_after_round = _EndScreens(ctrl).read
+
+    with caplog.at_level(logging.WARNING):
+        _run(ctrl, analyzer, clock=clock)
+
+    assert _regions(ctrl) == (["click_to_continue"] * (GAME_END_MAX_CLICKS + 4)
+                              + ["FINAL_CONTINUE", "REVEAL_ALL", "REVEAL_ALL"])
+    assert len(analyzer.offered) == 1
+    assert "no lobby" not in caplog.text
+    watcher_start = ctrl.calls[GAME_END_MAX_CLICKS]["t"]
+    assert clock.now - watcher_start < LOBBY_WAIT_S
 
 
 def test_nothing_is_clicked_on_a_frame_that_shows_the_lobby():

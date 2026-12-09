@@ -73,7 +73,7 @@ One full match cycle:
 
 Manual takeover is always available: press **Enter** at the game window, from
 the Good Luck countdown on (see Runtime Hotkeys). It holds until the round ends
-or you press **`u`**, and the next round starts under wingman.
+or you press **`Home`** ([ADR 212](docs/adr/212-the-mission-start-key-moves-from-u-to-home.md)), and the next round starts under wingman.
 
 ### Current Capabilities
 
@@ -151,7 +151,7 @@ on your own display, and work bare when the nested game window has focus. See [A
 | Key | Action |
 |-----|--------|
 | `enter` | **Manual takeover** — wingman releases every control instantly; only flare deployment continues |
-| `u` | Start the mission for the jet on record (`mission.default_mission` when it has no profile) — and, while in manual, hand control back to wingman |
+| `home` | Start the mission for the jet on record (`mission.default_mission` when it has no profile) — and, while in manual, hand control back to wingman. Was `u` until [ADR 212](docs/adr/212-the-mission-start-key-moves-from-u-to-home.md) |
 | `o` | Start ACS_MISSION, taking the aircraft from a running mission |
 | `n` | Activate unattended mode (also auto-enabled from config) |
 | `end` | Cancel active mission |
@@ -166,7 +166,7 @@ on your own display, and work bare when the nested game window has focus. See [A
 
 **Missions.** The jet picks the mission ([ADR 171](docs/adr/171-the-jet-picks-the-mission-and-j20-comes-back-from-a-rearm.md)): the name on the lobby label is matched against
 `jet_profile.profiles`, and any other jet flies `mission.default_mission` in
-`wingman/config.yaml`. Battle entry and `u` launch it, and a respawn restarts it ([ADR 145](docs/adr/145-mission-jas39-cloak-and-u-launches-the-configured-mission.md)). There are
+`wingman/config.yaml`. Battle entry and `Home` ([ADR 212](docs/adr/212-the-mission-start-key-moves-from-u-to-home.md)) launch it, and a respawn restarts it ([ADR 145](docs/adr/145-mission-jas39-cloak-and-u-launches-the-configured-mission.md)). There are
 two. `acs` (ACS_MISSION, the default, [Design 011](docs/hldd/011-acs-mode-hldd.md))
 climbs, fires along the bore sight and hands over to pursuit; it was the Su-30 script, renamed once it flew other jets.
 `j20`, flown by the J-20, is the original padlock mission: when the primaries run out it descends, levels

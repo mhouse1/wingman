@@ -21,6 +21,7 @@ from .perception import Perception
 from .telemetry import STEEP_DIVE_MIN_SIN_DEFAULT, path_is_misread
 from .config_schema import schema_default
 from . import keybindings as _keybindings
+from . import round_trial
 from .actuator import Actuator
 from .agreement_trial import AgreementTrial
 from .evade_trial import EvadeTrial
@@ -198,6 +199,7 @@ from .keybindings import (                                          # noqa: F401
     FINISH_ROUND_THEN_EXIT,
     FIRE_ACTIVE_WEAPON,
     FIRE_MACHINE_GUN,
+    GOOD_LUCK_EMOTE_KEY,
     MISSION_J20_KEY,
     MISSION_ACS_KEY,
     NOSE_DOWN_KEY,
@@ -255,7 +257,7 @@ INJECTABLE_KEYS = (
     NOSE_UP_KEY, NOSE_DOWN_KEY, ROLL_LEFT_KEY, ROLL_RIGHT_KEY,
     YAW_LEFT, AFTERBURNER_KEY, AIRBRAKE_KEY, AUXILIARY_FEATURE_KEY,
     DEPLOY_FLARES_KEY, FIRE_MACHINE_GUN, FIRE_ACTIVE_WEAPON,
-    PADLOCK_CAMERA, SPECIAL_ABILITY, MISSION_J20_KEY,
+    PADLOCK_CAMERA, SPECIAL_ABILITY, GOOD_LUCK_EMOTE_KEY,
     SWITCH_WEAPON,
     'escape',
 )
@@ -1131,6 +1133,10 @@ class Controller:
         # What the rule withheld this session, by kind, and when each was last logged.
         self._hold_target_withheld: "dict[str, int]" = {}
         self._hold_target_log_ts: "dict[str, float]" = {}
+        # ADR 214 (operator, 2026-12-08): until this wall-clock time a known-air terrain escape
+        # holds the airframe; neither ADR 181's hold nor an objective in view takes it back.
+        self._terrain_escape_until = 0.0
+        self._escape_kept_log_ts = 0.0
         # ADR 180 (operator, 2026-11-15): while the selected weapon's class fires
         # hold_on_lead (the rocket pod), `f` is held while the weapon's lead
         # diamond is on the crosshair, not tapped.
@@ -1340,9 +1346,13 @@ class Controller:
             "max_hold_sec": float(schema_default("terrain_service.golden_paths.follow.max_hold_s"))}
         self._golden_alt: "PathAltitude | None" = None
         self._golden_alt_pulse_s = float(schema_default("terrain_service.golden_paths.follow.alt_pulse_s"))
-        # ADR 210: the ring descent, and the nearest ring's height the tick hands it on each fix
-        # of a resupply run: (ring, height or None, distance m, map closing, monotonic time).
+        # ADR 210: the ring descent, and the height of the ring it aims for, which the tick hands
+        # it on each fix of a resupply run: (ring, height or None, distance m, map closing,
+        # monotonic time). The ring is the lowest within `_ring_descent_reach_m` (revised
+        # 2026-12-07, golden_follow.descent_ring).
         self._ring_descent: "RingDescent | None" = None
+        self._ring_descent_reach_m = float(
+            schema_default("terrain_service.golden_paths.follow.ring_descent_max_ring_m"))
         self._ring_descent_pulse_s = float(
             schema_default("terrain_service.golden_paths.follow.ring_descent_pulse_s"))
         self._ring_height: "tuple | None" = None
@@ -1733,8 +1743,8 @@ class Controller:
         (mission.manual_takeover.persist_through_respawn: false), but the
         operator still needs a way out that does not require dying first. The
         auto-mission key is that way: it already means "wingman, take it", and
-        it is registered as a handback key alongside 'u' so it is delivered
-        while manual is active rather than suppressed as an injected key.
+        it is registered as a handback key alongside MISSION_J20_KEY (Home,
+        ADR 212) so it is delivered while manual is active.
         """
         try:
             if not self._manual_takeover_active():
@@ -1773,7 +1783,7 @@ class Controller:
 
     def _enter_hands_back(self, display: "str | None" = None, state: int = 0) -> None:
         """SAF-001.4: a second Enter in GAME_BATTLE_MANUAL hands the aircraft
-        back, as the handback key ('u') does: the hold ends, the FSM returns to
+        back, as the handback key (Home, ADR 212) does: the hold ends, the FSM returns to
         GAME_BATTLE and the mission starts.
 
         @relation(SAF-001.4, scope=function)
@@ -2639,6 +2649,14 @@ class Controller:
             return False
         return (self._pursuit_objective_kind == "target"
                 and time.time() - self._pursuit_objective_ts < self._hold_target_view_s)
+
+    def hold_terrain_escape(self, until: float) -> None:
+        """ADR 214: a known-air escape holds the airframe until `until` (time.time())."""
+        self._terrain_escape_until = max(self._terrain_escape_until, float(until))
+
+    def terrain_escape_active(self) -> bool:
+        """ADR 214: True while a known-air escape holds the airframe from the chase."""
+        return time.time() < self._terrain_escape_until
 
     def note_hold_target_withheld(self, what: str) -> None:
         """Count and log something ADR 181 withheld for the target in view, at most
@@ -4804,6 +4822,12 @@ class Controller:
 
     # -- ADR 205: the golden-path follower ------------------------------------------
 
+    def set_start_climb_share(self, share: float) -> None:
+        """ADR 211: the share this session's start-climb trial draws with. Main
+        calls it before the first round, live only; otherwise the trial draws at
+        acs_mission.start_skip_share."""
+        self._start_climb_trial = StartClimbTrial(share)
+
     def configure_golden_follow(self, cfg: "dict | None") -> None:
         """The follower's trial and roll tap (`terrain_service.golden_paths.follow`). Main calls
         it with the golden paths, live only; without it the trial is off."""
@@ -4824,6 +4848,7 @@ class Controller:
             "roll_without_marker",
             schema_default("terrain_service.golden_paths.follow.roll_without_marker")))
         self._ring_descent = None
+        self._ring_descent_reach_m = num("ring_descent_max_ring_m")
         if bool(cfg.get("ring_descent",
                         schema_default("terrain_service.golden_paths.follow.ring_descent"))):
             self._ring_descent = RingDescent(
@@ -4896,11 +4921,16 @@ class Controller:
                         cmd[4] or 0.0, angle, want)
         return action
 
+    def ring_descent_reach_m(self) -> float:
+        """ADR 210: how far off a ring may be for the descent to aim for it."""
+        return self._ring_descent_reach_m
+
     def set_ring_height(self, ring, ring_alt: "float | None", ring_m: float,
                         closing: bool = False) -> None:
-        """ADR 210: the nearest ring, its height (None when the map has none), how far it is,
-        and whether the map says the path ahead meets the ground. Main loop, each fix of a
-        resupply run; the pursuit loop reads it."""
+        """ADR 210: the ring the descent aims for (the lowest within reach, revised 2026-12-07),
+        its height (None when no ring qualifies), how far it is, and whether the map says the
+        path ahead meets the ground. Main loop, each fix of a resupply run; the pursuit loop
+        reads it."""
         self._ring_height = (ring, ring_alt, float(ring_m), bool(closing), time.monotonic())
 
     def _ring_descent_step(self, blind: bool) -> "str | None":
@@ -6704,7 +6734,7 @@ class Controller:
                         control_visible = (bool(visible) and not resupply_control
                                            and not resupply_search and not priority_control)
                         # ADR 210: with every rack empty and nothing on screen to steer at, the
-                        # follow arm comes down to the nearest ring's height, wings level,
+                        # follow arm comes down to the lowest ring's height within reach, wings level,
                         # through ADR 171's descent pitch. A recovery, an evade or the climb-out
                         # after a re-arm comes first, and its state waits for them.
                         ring_descending = False
@@ -8539,6 +8569,15 @@ class Controller:
                                 "pull-out would bottom out at %.0f m (HLDD 001 part 2)",
                                 _objective, self._pullout_lowest_m)
                     _objective = None
+            # ADR 214 D4 (operator, 2026-12-08: "chases too"): the known-air escape's own
+            # climb starts with the objective in view; its hold keeps it from the hand-back.
+            # Live, 2026-12-08 22:32:16 to 22:32:24 on Crucible: six escape climbs held off
+            # below for the target, and the aircraft flew level into rising ground.
+            if (_objective is not None and self.terrain_escape_active()
+                    and self._map_climb_wanted()):
+                logger.info("Controller: climb starts with the %s in view — the known-air "
+                            "escape holds the airframe (ADR 214)", _objective)
+                _objective = None
             if _objective is not None and self._map_climb_wanted():
                 # ADR 174: every map climb held off is logged, unthrottled, so the trade
                 # (a pickup or a kill against a crash) can be counted. 2026-11-08 19:36:53
@@ -9729,6 +9768,14 @@ class Controller:
                                 and self.pursuit_holds_target()
                                 and not self._pullout_breaks_holdoff()):
                             _objective = "target"
+                        # ADR 214: nor while a known-air escape holds the airframe.
+                        if _objective is not None and self.terrain_escape_active():
+                            if time.time() - self._escape_kept_log_ts >= 5.0:
+                                self._escape_kept_log_ts = time.time()
+                                logger.info("Controller: climb — the %s is in view, kept "
+                                            "climbing: the known-air escape holds (ADR 214)",
+                                            _objective)
+                            _objective = None
                         if _objective is not None:
                             logger.info(
                                 "Controller: climb — the pursuit has the %s in view "
@@ -11124,7 +11171,8 @@ class Controller:
         """Record that `popup` was just clicked (starts its cooldown)."""
         self._popup_last_clicked[popup] = time.time()
 
-    def click_crop(self, coords: "CropCoords", block: bool = False, count: int = 1, region_name: str = None):
+    def click_crop(self, coords: "CropCoords", block: bool = False, count: int = 1,
+                   region_name: str = None, detach_pointer: bool = False):
         """Move the mouse to the centre of a named crop region and left-click it.
 
         Uses percentage-coordinate CropCoords (from crop_region.py) to derive
@@ -11135,6 +11183,8 @@ class Controller:
             block: If True run in the calling thread; otherwise spawn a daemon thread.
             count: Number of times to click the region (0.5s apart when count > 1).
             region_name: Human-readable label used in log messages.
+            detach_pointer: Linux only: hold the host pointer away for the click
+                even with the operator's mouse at rest over the window (ADR 213).
         """
         def _do_click():
             if self._simulate_os_input:
@@ -11170,7 +11220,7 @@ class Controller:
                     logger.info("\033[93m📋 Clicking %s at (%d, %d) [game offset %d,%d] x%d\033[0m",
                                 label, abs_x, abs_y, game_ox, game_oy, count)
                     if _may_inject("click"):
-                        _linux_click(abs_x, abs_y, count)
+                        _linux_click(abs_x, abs_y, count, detach=detach_pointer)
                     return
 
                 # Windows: use win32api
@@ -11550,7 +11600,7 @@ class Controller:
     def _start_game_starting_loop(self):
         """Background loop active in GAME_STARTING state.
 
-        Every 5 seconds: press MISSION_J20_KEY and scan the good_luck region for 'Good Luck'.
+        Every 5 seconds: press GOOD_LUCK_EMOTE_KEY and scan the good_luck region for 'Good Luck'.
         Once detected, wait good_luck_wait_s (interruptible on battle-alive
         evidence) then launch mission_j20.
 
@@ -11595,13 +11645,13 @@ class Controller:
                     and not self._mission_cancel.is_set())
 
         def _loop():
-            logger.info("Controller: game_starting loop started - pressing '%s' key every 5s until 'Good Luck' detected", MISSION_J20_KEY)
+            logger.info("Controller: game_starting loop started - pressing '%s' key every 5s until 'Good Luck' detected", GOOD_LUCK_EMOTE_KEY)
             loop_start = time.time()
             max_wait = self._starting_max_wait_s  # safety timeout: GAME_STARTING → GAME_STARTING_STALLED if Good Luck never detected
             health_scan_armed = False
             try:
                 while _in_starting():
-                    # Press MISSION_J20_KEY every interval — unless capture has
+                    # Press GOOD_LUCK_EMOTE_KEY every interval — unless capture has
                     # gone stale (display loss / pipeline stall): the game may no
                     # longer be on screen, so the press would land in whatever
                     # window is focused. The loop itself keeps running so the
@@ -11612,24 +11662,25 @@ class Controller:
                         logger.warning(
                             "Controller: game_starting - no frame for %.1fs "
                             "(limit %.0fs) - suppressing '%s' press",
-                            frame_age, self._capture_stale_inject_s, MISSION_J20_KEY)
+                            frame_age, self._capture_stale_inject_s, GOOD_LUCK_EMOTE_KEY)
                     elif self._simulate_os_input:
-                        self._record_action_intent("key_tap", key=MISSION_J20_KEY, action="game_starting_loop")
-                        logger.info("Controller: game_starting - simulated '%s' key tap", MISSION_J20_KEY)
+                        self._record_action_intent("key_tap", key=GOOD_LUCK_EMOTE_KEY, action="game_starting_loop")
+                        logger.info("Controller: game_starting - simulated '%s' key tap", GOOD_LUCK_EMOTE_KEY)
                     elif keyboard_module:
                         # Bracket + grace so the XRecord echo of OUR OWN press is
-                        # recognizable as programmatic. The 'u' hotkey used to
+                        # recognizable as programmatic. The start hotkey (then
+                        # 'u', the same key; Home since ADR 212) used to
                         # dismiss echoes by FSM state (== GAME_STARTING), which
                         # also ate GENUINE resume presses whenever the FSM was
                         # wedged in GAME_STARTING (2026-08-01: five human
                         # presses in 3s all logged as "XTest echo ... ignoring").
-                        self._inc_programmatic_key(MISSION_J20_KEY)
+                        self._inc_programmatic_key(GOOD_LUCK_EMOTE_KEY)
                         try:
-                            _actuator.tap(MISSION_J20_KEY, "game_starting_loop")
+                            _actuator.tap(GOOD_LUCK_EMOTE_KEY, "game_starting_loop")
                         finally:
-                            self._arm_release_grace(MISSION_J20_KEY)
-                            self._dec_programmatic_key(MISSION_J20_KEY)
-                        logger.info("Controller: game_starting - pressed '%s' key", MISSION_J20_KEY)
+                            self._arm_release_grace(GOOD_LUCK_EMOTE_KEY)
+                            self._dec_programmatic_key(GOOD_LUCK_EMOTE_KEY)
+                        logger.info("Controller: game_starting - pressed '%s' key", GOOD_LUCK_EMOTE_KEY)
 
                     # Start async OCR scan if one isn't already running
                     if self._capture is not None and not ocr_running.is_set():
@@ -11824,7 +11875,7 @@ class Controller:
         # respawn restarts the last mission and keeps the round's arm.
         arm = None
         if name == "j20" and self._j20_acs_share > 0.0:
-            arm = "acs" if self._mission_rng.random() < self._j20_acs_share else "j20"
+            arm = round_trial.draw(self._mission_rng, self._j20_acs_share, "acs", "j20")
             name = arm
         logger.info("Controller: jet %s flies mission %s (ADR 171%s)",
                     self._jet_on_record() or "not read", name,

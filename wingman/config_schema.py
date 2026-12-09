@@ -433,7 +433,7 @@ SCHEMA = Section(
             "capture_stale_inject_s": SECONDS,
             "j20_turn_guard_s": SECONDS,   # ADR 132
             # ADR 144: which mission battle entry launches; ADR 145 makes the
-            # 'u' hotkey launch it too; ADR 160 leaves acs (was su30) and j20
+            # start hotkey (Home, ADR 212) launch it too; ADR 160 leaves acs (was su30) and j20
             "default_mission": Leaf(types=(str,), choices=_MISSIONS),
             "padlock_spread_missiles": _int(0),
             # ADR 137 D5, pre_crash_buffer_s/pre_crash_freshness_s/
@@ -536,6 +536,17 @@ SCHEMA = Section(
             # terrain service's level path is clear for start_level_horizon_s; the
             # wait is how long past the watch a life flies level for a fix. 0: off.
             "start_skip_share": Leaf(types=NUMBER, minimum=0, maximum=1, default=0.0),
+            # ADR 211: `thompson` draws a live run's rounds at the share that
+            # scripts/trial-shares.py wrote after the last session
+            # (test_screenshots/trials/start_climb.json); `fixed`, or a missing
+            # file, draws at start_skip_share. The share stays inside
+            # start_skip_floor .. 1 - start_skip_floor and moves at most
+            # start_skip_max_step for every start_skip_step_rounds new rounds.
+            "start_skip_allocation": Leaf(types=(str,), choices=("fixed", "thompson"),
+                                          default="fixed"),
+            "start_skip_floor": Leaf(types=NUMBER, minimum=0, maximum=0.5, default=0.05),
+            "start_skip_max_step": Leaf(types=NUMBER, minimum=0, maximum=1, default=0.10),
+            "start_skip_step_rounds": Leaf(types=NUMBER, minimum=1, default=30),
             "start_level_horizon_s": Leaf(types=NUMBER, minimum=1, maximum=30, default=8.0),
             "start_terrain_wait_s": Leaf(types=NUMBER, minimum=0, maximum=10, default=2.0),
             "start_fix_max_age_s": Leaf(types=NUMBER, minimum=0.1, maximum=10, default=2.0),
@@ -1474,6 +1485,9 @@ SCHEMA = Section(
             # ttc_m: the path must clear the ground by this much (Design 020, 39 live
             # crashes: 0 m warned 67% at 4.6% of ordinary ticks, 150 m 85% at 6.6%).
             "clearance_margin_m": Leaf(types=NUMBER, minimum=0, default=150.0),
+            # ADR 215: the collision test treats an overhang's free gap (the height file's
+            # floor and ceil) as air. False restores the top-only test.
+            "overhangs": Leaf(types=(bool,), default=True),
             # ADR 174: ttc_y at or under warn_s is a map warning; in the `map` arm,
             # drawn per round with this share, it starts the emergency climb.
             "warn_s": Leaf(types=NUMBER, minimum=0.1, maximum=10, default=2.0),
@@ -1569,10 +1583,11 @@ SCHEMA = Section(
                     # nothing on screen (no marker, no target, no marked objective)
                     "roll_without_marker": Leaf(types=(bool,), default=False),
                     # ADR 210: on the follow arm, an empty-rack search with no marker on screen
-                    # comes down to the nearest ring's height plus ring_descent_margin_m (m), once
-                    # it is ring_descent_start_above_m (m) over that, the ring within
-                    # ring_descent_max_ring_m (m). The descent is no faster than the altitude over
-                    # ring_descent_ttg_s (s), never steeper than ring_descent_max_down_deg, one
+                    # comes down to a ring's height plus ring_descent_margin_m (m), once it is
+                    # ring_descent_start_above_m (m) over that. The ring is the lowest within
+                    # ring_descent_max_ring_m (m), whatever the heading (revised 2026-12-07). The
+                    # descent is no faster than the altitude over ring_descent_ttg_s (s), never
+                    # steeper than ring_descent_max_down_deg, one
                     # pulse of ring_descent_pulse_s (s) per flight-path sample at most every
                     # ring_descent_min_gap_s (s), no pull under ring_descent_min_pull_kph, and
                     # stops after ring_descent_max_s (s). The control arm logs it. Named guesses.
@@ -1595,6 +1610,20 @@ SCHEMA = Section(
                 "turn_deg_s": Leaf(types=NUMBER, minimum=1, maximum=45, default=12.0),
                 "decide_s": Leaf(types=NUMBER, minimum=0.5, maximum=10, default=3.0),
                 "max_fix_age_s": Leaf(types=NUMBER, minimum=0.2, maximum=10, default=2.0),
+            }),
+            # ADR 214: on a terrain warning, fly the way out that stays in known-good air (the
+            # free-airspace record and the golden paths' corridors), drawn per round. share 0 is
+            # off. warn_s: ttc_y or ttc_m at or under it triggers (before 88% of December's
+            # crashes at 3 s, on 14% of ticks with a fix). min_known_s: a way out needs this much
+            # known-good air over the way-out horizon. hold_s: how long a manoeuvre keeps the
+            # airframe from the chase and from an objective in view. golden_halfwidth_m: a golden
+            # path's corridor either side.
+            "known_air": Section(children={
+                "share": Leaf(types=NUMBER, minimum=0, maximum=1, default=0.0),
+                "warn_s": Leaf(types=NUMBER, minimum=0.1, maximum=10, default=3.0),
+                "min_known_s": Leaf(types=NUMBER, minimum=0, maximum=10, default=1.0),
+                "hold_s": Leaf(types=NUMBER, minimum=0, maximum=10, default=4.0),
+                "golden_halfwidth_m": Leaf(types=NUMBER, minimum=0, maximum=1000, default=150.0),
             }),
         }),
 

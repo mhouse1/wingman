@@ -22,30 +22,27 @@ from __future__ import annotations
 
 import random
 
+from .round_trial import RoundTrial
+
 # The session summary's own grouping; tests/test_evade_trial.py holds the two equal.
 VOLLEY_GROUP_S = 3.0
 
 
-class EvadeTrial:
+class EvadeTrial(RoundTrial):
     """The arm of the current round and engagement. Two callers, both on the main
-    loop: the flare handler's alert edge, and its round start."""
+    loop: the flare handler's alert edge, and its round start.
+
+    Unlike the other trials, the round's arm is drawn at its first engagement in a
+    pursuit, not at the round start; `arm` is that round arm once drawn."""
 
     def __init__(self, share: float, rng: "random.Random | None" = None,
                  volley_s: float = VOLLEY_GROUP_S) -> None:
-        if not 0.0 <= share <= 1.0:
-            raise ValueError(f"pursuit_share {share!r} is outside 0 to 1")
-        self.share = float(share)
-        self._rng = rng if rng is not None else random.Random()
+        super().__init__(share, "evade", "control", label="pursuit_share", rng=rng)
         self._volley_s = float(volley_s)
         self._last_alert_ts: "float | None" = None
         self._arm: "str | None" = None          # the current engagement's
         self._round_arm: "str | None" = None    # drawn on the round's first one in a pursuit
         self.engagements = 0        # engagements in the trial, either arm
-        self.rounds = 0             # rounds whose arm was drawn
-
-    @property
-    def enabled(self) -> bool:
-        return self.share > 0.0
 
     def new_round(self) -> None:
         """A round has started: its arm is drawn afresh, and no engagement
@@ -53,6 +50,7 @@ class EvadeTrial:
         self._round_arm = None
         self._last_alert_ts = None
         self._arm = None
+        self.arm = None
 
     def on_alert(self, ts: float, in_pursuit: bool) -> "tuple[str | None, bool]":
         """This alert's engagement arm (None when it is not in the trial), and
@@ -63,8 +61,7 @@ class EvadeTrial:
             self._arm = None
             if in_pursuit and self.enabled:
                 if self._round_arm is None:
-                    self._round_arm = "evade" if self._rng.random() < self.share else "control"
-                    self.rounds += 1
+                    self._round_arm = self.draw()
                 self._arm = self._round_arm
                 self.engagements += 1
         return self._arm, opened

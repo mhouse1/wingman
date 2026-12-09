@@ -49,7 +49,7 @@ class ControllerConfig:
     j20_turn_guard_s: float = 10.0      # ADR 132
     # ADR 144: which mission battle entry launches. "j20" is the pre-existing
     # behaviour; "acs" selects ACS_MISSION, the scripted sequence (ADR 160: it was
-    # "su30", and the other missions were removed). The 'u' hotkey launches the
+    # "su30", and the other missions were removed). The start hotkey (Home, ADR 212) launches the
     # same one.
     default_mission: str = "j20"
 
