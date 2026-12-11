@@ -613,6 +613,9 @@ class ClimbCondition:
         self._pullout_reaction_s = float(pullout_reaction_s)
         self._pullout_active = False
         self._last_pullout_lowest: "float | None" = None
+        # ADR 222: the lowest point computed on this tick, firing or not; None on a tick
+        # that computed none (respawn, a missing or clamped reading).
+        self._fresh_pullout_lowest: "float | None" = None
         # Code Review 019 cycle 25: two terrain warnings agreeing is a hard
         # emergency (ttg's and terrain-ahead's footing), unless in shadow.
         self._agreement_enabled = agreement_enabled
@@ -714,6 +717,14 @@ class ClimbCondition:
         live (enabled, not in shadow, firing), else None."""
         if self._pullout_enabled and not self._pullout_shadow and self._pullout_active:
             return self._last_pullout_lowest
+        return None
+
+    @property
+    def fresh_pullout_lowest(self) -> "float | None":
+        """ADR 222: the predicted lowest point computed on this tick, whether or not the
+        alarm fires; None in shadow, disabled, or on a tick that computed none."""
+        if self._pullout_enabled and not self._pullout_shadow:
+            return self._fresh_pullout_lowest
         return None
 
     @property
@@ -891,6 +902,7 @@ class ClimbCondition:
         # that did fire managed 43%, at the same 4.7 alarms a mission and 17%
         # precision. Missing inputs freeze the verdict, as for the other triggers.
         if self._pullout_enabled:
+            self._fresh_pullout_lowest = None
             alt_now = getattr(snapshot, "altitude_now", None)
             spd = getattr(snapshot, "speed_kph", None)
             path = getattr(snapshot, "path_deg", None)
@@ -900,6 +912,7 @@ class ClimbCondition:
                     and abs(path) < _PULLOUT_CLAMPED_PATH_DEG):
                 lowest = lowest_point_m(alt_now, spd, path, self._pullout_reaction_s)
                 self._last_pullout_lowest = lowest
+                self._fresh_pullout_lowest = lowest
                 fires = lowest < self._pullout_floor_m
                 if fires and not self._pullout_active:
                     logger.warning(
@@ -1153,6 +1166,8 @@ class _BuildContext:
     # Code Review 019 cycle 36: the live pull-out alarm's predicted lowest point
     # (None while it is not firing), for the controller's objective hold-off.
     climb_pullout_lowest_fn: "Callable[[], float | None] | None" = None
+    # ADR 222: this tick's predicted lowest point, firing or not.
+    climb_pullout_fresh_fn: "Callable[[], float | None] | None" = None
     # ADR 147: the mission in play's own altitude doctrine, read by the Climb
     # slot. Both default to None — the tree's configured floor and sustain band
     # apply unchanged — so every mission but mission_acs is untouched.
@@ -1364,6 +1379,10 @@ def _build_climb_slot(ctx: "_BuildContext"):
         return getattr(_e, "live_pullout_lowest", None)
     ctx.climb_pullout_lowest_fn = _climb_pullout_lowest_fn
 
+    def _climb_pullout_fresh_fn(_e=emergency):
+        return getattr(_e, "fresh_pullout_lowest", None)
+    ctx.climb_pullout_fresh_fn = _climb_pullout_fresh_fn
+
     # HLDD 001 Phase 1: exposed so BehaviorTreeHandler can capture evidence
     # on the FALSE→TRUE edge — same "read a named property, don't re-derive
     # it" relationship climb_emergency_fn already has to emergency_active.
@@ -1552,6 +1571,7 @@ def build_tree(bt_cfg: dict, clock=time.time,
     # above, one property read instead of a new actuator-contract parameter.
     tree.climb_terrain_ahead_fn = ctx.climb_terrain_ahead_fn
     tree.climb_pullout_lowest_fn = ctx.climb_pullout_lowest_fn
+    tree.climb_pullout_fresh_fn = ctx.climb_pullout_fresh_fn
     return tree
 
 

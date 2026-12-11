@@ -4,6 +4,9 @@
 |----------|------------|-----------------|
 | Draft    | 2026-12-08 | 1.10.0          |
 
+> Superseded in part by [ADR 217](217-the-end-of-round-guard-waits-for-the-click-through-and-the-summary-click-needs-a-reading.md): D1's
+> summary click needs two successful empty reads in a row, and the stall guard waits for the watcher.
+
 [ADR 209](209-leave-the-end-screens-when-the-lobby-is-seen.md)'s watcher reads the frames after the
 "Click to Continue" pages. It clicks the prompt (within the page budget) and CONTINUE, and waits up to
 `LOBBY_WAIT_S` (12 s) for the lobby. Any other screen sits there for the full 12 s. Then the FSM is

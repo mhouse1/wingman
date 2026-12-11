@@ -214,16 +214,21 @@ def write_golden(path: str, arena: str, rows: list, sites: "list | None" = None)
     automatically). A path the operator pinned stays pinned across rebuilds. The ring sites go
     with them, so wingman's GOLDENPATH: shadow (wingman/golden_path.py) can tell which ring a run
     heads for, each as [x, z, alt]: alt is the median altitude of the site's re-arms, the ring's
-    height for the ADR 206 D8 ring return (revised 2026-12-03)."""
+    height for the ADR 206 D8 ring return (revised 2026-12-03).
+
+    The file is written whole to a temporary file, then renamed over `path` (CR-020-07): the
+    ADR 202 loop rebuilds it while the next session starts, and that session reads it."""
     pinned = set()
     if os.path.exists(path):
         with open(path) as fh:
             pinned = {(p["log"], p["t"]) for p in json.load(fh)["paths"] if p.get("pinned") or p.get("accepted")}
     paths = [dict(r, pinned=(r["log"], r["t"]) in pinned) for r in rows if r["verdict"] == "candidate"]
     paths.sort(key=lambda p: (not p["pinned"], -p.get("score", 0.0)))
-    with open(path, "w") as fh:
+    tmp = f"{path}.tmp"
+    with open(tmp, "w") as fh:
         json.dump({"arena": arena, "auto": True, "updated": dt.datetime.now().strftime("%Y-%m-%d %H:%M"),
                    "sites": [list(s_[:3]) for s_ in sites or []], "paths": paths}, fh)
+    os.replace(tmp, path)
     return paths
 
 

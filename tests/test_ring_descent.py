@@ -10,7 +10,7 @@ import pytest
 import yaml
 
 from tests.test_golden_follow import _ctrl_for_tick, _fixes, _tick_handler
-from tests.test_golden_path import _east_path, _golden
+from tests.test_golden_path import T0, _east_path, _golden
 from tests.test_pursuit_mode import (_AnalyzerStub, _FrameCapture, _make_ctrl, _TrackerStub,
                                      _wait_for_pursuit_to_settle)
 from wingman import controller as controller_module
@@ -123,6 +123,67 @@ def test_a_higher_ring_on_the_way_down_does_not_end_the_descent():
     assert law.ended == "at 690 m, the target 700 m"
 
 
+
+# --- CR-020-05: the ground under the descent ---------------------------------------------------
+
+def test_the_descent_stops_over_the_ground_whatever_the_ring():
+    """A ring 4 km off at 642 m set a target under a 1,700 m plateau: the HUD altitude is the
+    map's height, not the height over the ground."""
+    law = _law()
+    assert law.update(0.0, 2100.0, -5.0, -2.0, 1, 600.0, 410.0, ground=1700.0) is None
+    assert not law.active, "2,100 m is within start_above_m of the ground plus the margin"
+    assert law.update(0.0, 2500.0, -5.0, -2.0, 2, 600.0, 410.0, ground=1700.0) == "down"
+    assert "down to 2000 m (the ground 1700 m)" in law.started
+    assert law.target_m == pytest.approx(710.0), "the ring's own target is kept"
+    assert law.update(3.0, 1990.0, -5.0, -2.0, 3, 600.0, 410.0, ground=1700.0) is None
+    assert not law.active and "the target 2000 m (the ground 1700 m)" in law.ended
+
+
+def test_the_descent_is_paced_by_the_height_over_the_ground():
+    """800 m over a 1,700 m plateau is 800 m of room, not 2,500: at 45 s to ground the fastest
+    descent is 17.8 m/s, not 55.6."""
+    assert _law().update(0.0, 2500.0, -20.0, -8.0, 1, 600.0, 410.0) == "down"
+    assert _law().update(0.0, 2500.0, -20.0, -8.0, 1, 600.0, 410.0, ground=1700.0) == "up"
+    assert _law().fastest_mps(800.0) == pytest.approx(800.0 / 45.0)
+
+
+def test_ground_that_rises_under_the_descent_ends_it():
+    law = _law()
+    assert law.update(0.0, 2500.0, -5.0, -2.0, 1, 600.0, 410.0, ground=300.0) == "down"
+    assert law.update(3.0, 2400.0, -5.0, -2.0, 2, 600.0, 410.0, ground=2200.0) is None
+    assert not law.active and "(the ground 2200 m)" in law.ended
+
+
+class _GroundAhead:
+    def __init__(self, ahead):
+        self.ahead = ahead
+
+    def ground_ahead(self, _now):
+        if isinstance(self.ahead, Exception):
+            raise self.ahead
+        return self.ahead
+
+
+@pytest.mark.parametrize("under, ahead, handed", [
+    (None, None, None),
+    (300.0, None, 300.0),
+    (300.0, 1700.0, 1700.0),         # the higher of under the fix and along the track
+    (900.0, 400.0, 900.0),
+    (300.0, RuntimeError("no map"), 300.0),
+])
+def test_the_tick_hands_the_highest_ground_to_the_controller(tmp_path, monkeypatch,
+                                                             under, ahead, handed):
+    from wingman.terrain_service import Fix, TerrainReading
+    ctrl, _ = _ctrl_for_tick(monkeypatch, share=1.0)
+    handler = _tick_handler(tmp_path, ctrl)
+    handler._terrain = _GroundAhead(ahead)
+    ctrl._resupply_run_active = True
+    for k, z in enumerate((-3100.0, -2800.0, -2500.0)):
+        handler._observe_golden("TEST MAP", TerrainReading(
+            fix=Fix(T0 + 1.5 * k, 700.0, z, 0.9, 0.4), ground=under), 1500.0, 0.0)
+    assert ctrl._ring_height[5] == handed
+
+
 def test_without_a_ring_height_nothing_flies():
     law = _law()
     assert law.update(0.0, 2500.0, +20.0, +10.0, 1, 600.0, None) is None
@@ -154,8 +215,9 @@ def test_the_tick_hands_a_rings_height_to_the_controller(tmp_path, monkeypatch):
     handler = _tick_handler(tmp_path, ctrl)
     ctrl._resupply_run_active = True
     _fixes(handler, 0.0)
-    ring, alt, ring_m, closing, _ts = ctrl._ring_height
+    ring, alt, ring_m, closing, _ts, ground = ctrl._ring_height
     assert ring == 0 and alt == pytest.approx(1500.0) and 0 < ring_m < 4000 and closing is False
+    assert ground is None, "no terrain service, and the reading has no ground"
 
 
 def test_the_descent_aims_for_the_lowest_ring_within_reach():
@@ -180,7 +242,7 @@ def test_the_tick_hands_the_lowest_ring_in_reach_not_the_ring_ahead(tmp_path, mo
         tmp_path, [], sites=((3000.0, 0.0, 1700.0), (-3000.0, 0.0, 642.0)))))
     ctrl._resupply_run_active = True
     _fixes(handler, 0.0)
-    ring, alt, ring_m, _closing, _ts = ctrl._ring_height
+    ring, alt, ring_m, _closing, _ts, _ground = ctrl._ring_height
     assert ring == 1 and alt == pytest.approx(642.0) and ring_m == pytest.approx(4465.4, abs=1.0)
 
 
@@ -191,7 +253,7 @@ def test_no_ring_in_reach_hands_over_no_height(tmp_path, monkeypatch):
         tmp_path, [], sites=((9000.0, 0.0, 400.0), (-9000.0, 0.0, 642.0)))))
     ctrl._resupply_run_active = True
     _fixes(handler, 0.0)
-    ring, alt, ring_m, _closing, _ts = ctrl._ring_height
+    ring, alt, ring_m, _closing, _ts, _ground = ctrl._ring_height
     assert ring is None and alt is None and ring_m == float("inf")
 
 
@@ -219,7 +281,7 @@ class _HighAndClimbing(_AnalyzerStub):
             taken_at_s=now, stale_after_s=6.0)
 
 
-def _blind_search(monkeypatch, caplog, *, arm=None, ring_alt=410.0):
+def _blind_search(monkeypatch, caplog, *, arm=None, ring_alt=410.0, ground=None):
     caplog.set_level("DEBUG", logger="wingman.controller")
     monkeypatch.setattr(controller_module, "find_resupply_marker", lambda _frame, **_kw: None)
     monkeypatch.setattr(controller_module.cv2, "imwrite", lambda path, frame: True)
@@ -237,8 +299,8 @@ def _blind_search(monkeypatch, caplog, *, arm=None, ring_alt=410.0):
 
     def feed():                                  # a fix every 0.3 s, as the tick would
         while not stop.wait(0.3):
-            ctrl.set_ring_height(3, ring_alt, 2500.0)
-    ctrl.set_ring_height(3, ring_alt, 2500.0)
+            ctrl.set_ring_height(3, ring_alt, 2500.0, ground=ground)
+    ctrl.set_ring_height(3, ring_alt, 2500.0, ground=ground)
     feeder = threading.Thread(target=feed, daemon=True)
     feeder.start()
     ctrl.pursue_and_engage(weapon_already_switched=True)
@@ -267,4 +329,10 @@ def test_the_control_arm_logs_the_descent_and_presses_nothing(monkeypatch, caplo
 
 def test_a_ring_near_the_aircrafts_height_starts_nothing(monkeypatch, caplog):
     text = _blind_search(monkeypatch, caplog, ring_alt=2100.0)
+    assert "RINGDESCENT" not in text
+
+
+def test_a_descent_over_high_ground_is_not_started(monkeypatch, caplog):
+    """CR-020-05: 2,500 m over 2,300 m ground is 200 m of room, under the margin and the start."""
+    text = _blind_search(monkeypatch, caplog, ground=2300.0)
     assert "RINGDESCENT" not in text

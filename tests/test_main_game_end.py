@@ -2,10 +2,14 @@ import logging
 import threading
 from types import SimpleNamespace
 
+import pytest
+
 from wingman.main import (FINAL_CONTINUE_MAX_CLICKS, FINAL_CONTINUE_RECLICK_S,
-                          GAME_END_MAX_CLICKS, LOBBY_WAIT_S, PROMPT_RECLICK_MAX,
-                          PROMPT_RECLICK_S, REVEAL_ALL_MAX_CLICKS, REVEAL_SECOND_CLICK_S,
-                          TAP_HERE_MAX_CLICKS, _click_through_game_end, _OneAtATime)
+                          GAME_END_B_HARD_LIMIT_S, GAME_END_B_STALL_S, GAME_END_MAX_CLICKS,
+                          LOBBY_WAIT_S, PROMPT_RECLICK_MAX, PROMPT_RECLICK_S,
+                          REVEAL_ALL_MAX_CLICKS, REVEAL_SECOND_CLICK_S, SUMMARY_EMPTY_READS,
+                          TAP_HERE_MAX_CLICKS, _click_through_game_end, _game_end_b_overdue,
+                          _OneAtATime)
 from wingman.round_performance import MAX_READS, PanelRead, RoundPerformance
 
 
@@ -37,14 +41,14 @@ def _analyzer(prompt_reads=(), continue_showing=False, events=None, after=None):
     """An analyzer whose prompt re-reads return `prompt_reads` in order, then
     False. After the pages each frame shows CONTINUE while `continue_showing`
     says so (True: one frame; a list: its reads in order), then the lobby.
-    `after` instead lists what each read after the pages shows, then the lobby.
-    `events` collects FSM triggers; `offered` the frames handed to the lobby
-    scan, each with the triggers fired by then."""
+    `after` instead lists what each read after the pages shows, then the lobby;
+    None is a read that failed. `events` collects FSM triggers; `offered` the
+    frames handed to the lobby scan, each with the triggers fired by then."""
     reads = list(prompt_reads)
     if after is None:
         shows = [True] if continue_showing is True else list(continue_showing or [])
         after = [{"FINAL_CONTINUE"} if shown else {"PLAY"} for shown in shows]
-    after = [frozenset(a) for a in after]
+    after = [None if a is None else frozenset(a) for a in after]
     events = [] if events is None else events
     offered = []
     return SimpleNamespace(
@@ -656,6 +660,8 @@ def test_a_prompt_still_up_after_the_pages_is_clicked_again_detached(caplog):
     assert all(c["detach_pointer"] for c in again)
     assert again[1]["t"] - again[0]["t"] >= PROMPT_RECLICK_S
     assert "still up after the page clicks" in caplog.text
+    # CR-020-08: the detach is asked for; `_linux_click` logs at DEBUG whether it happened.
+    assert "asking to detach the host pointer" in caplog.text
     assert [name for name in kept if name.startswith("prompt")] == ["prompt_still_up"]
     assert len(analyzer.offered) == 1
 
@@ -764,6 +770,58 @@ def test_the_wait_for_the_lobby_runs_from_the_last_new_click(caplog):
     assert "no lobby" not in caplog.text
 
 
+
+# -- ADR 217 (CR-020-03): the reward summary's click needs reads that succeeded --
+
+def test_a_failed_read_clicks_nothing_on_the_summary_spot():
+    """A failed read returned an empty set, the summary's own evidence, so a run
+    of them after REVEAL ALL clicked the summary spot whatever was on screen. On
+    the lobby that spot is the mode tile above PLAY (2026-12-04 15:57)."""
+    ctrl = _FakeController()
+    analyzer = _analyzer(after=[{"REVEAL_ALL"}] + [None] * 20 + [{"PLAY"}])
+
+    _run(ctrl, analyzer)
+
+    assert _regions(ctrl) == ["click_to_continue", "REVEAL_ALL"]
+    assert len(analyzer.offered) == 1
+
+
+def test_failed_reads_between_empty_ones_break_the_run():
+    ctrl = _FakeController()
+    analyzer = _analyzer(after=[{"REVEAL_ALL"}] + [None, set()] * 20 + [{"PLAY"}])
+
+    _run(ctrl, analyzer)
+
+    assert _regions(ctrl) == ["click_to_continue", "REVEAL_ALL"]
+
+
+@pytest.mark.parametrize("run, clicked", [(SUMMARY_EMPTY_READS - 1, False),
+                                          (SUMMARY_EMPTY_READS, True)])
+def test_the_summary_click_waits_for_its_run_of_empty_reads(run, clicked):
+    """Past REVEAL_SECOND_CLICK_S, failed reads, then `run` empty reads in a row."""
+    ctrl = _FakeController()
+    failed = int(REVEAL_SECOND_CLICK_S / 0.3) + 2
+    analyzer = _analyzer(after=[{"REVEAL_ALL"}] + [None] * failed + [set()] * run
+                         + [None] * 5 + [{"PLAY"}])
+
+    _run(ctrl, analyzer)
+
+    assert _regions(ctrl).count("REVEAL_ALL") == (2 if clicked else 1)
+
+
+def test_the_summary_click_keeps_its_frame(caplog):
+    kept = []
+    ctrl = _FakeController()
+    analyzer = _analyzer(after=[{"REVEAL_ALL"}] + [set()] * 12 + [{"PLAY"}])
+
+    with caplog.at_level(logging.INFO):
+        _run(ctrl, analyzer,
+             save_end_screen=lambda _frame, name: kept.append(name.split("_", 2)[2]))
+
+    assert "reward_summary" in kept
+    assert "empty reads in a row" in caplog.text
+
+
 class _EndScreens:
     """The end screens as the game showed them on 2026-12-08 at 17:02. A prompt
     click sent with the pointer attached does not take; any other click does
@@ -827,3 +885,45 @@ def test_one_click_through_at_a_time():
     assert runner.start(_target, args=("third",))
     runner._thread.join(timeout=5.0)
     assert ran == ["first", "third"]
+
+
+def test_the_runner_says_whether_its_target_still_runs():
+    release = threading.Event()
+    runner = _OneAtATime("click-through")
+    assert not runner.alive(), "nothing started yet"
+
+    runner.start(lambda: release.wait(timeout=5.0))
+    assert runner.alive()
+    release.set()
+    runner._thread.join(timeout=5.0)
+    assert not runner.alive()
+
+
+# -- ADR 217 (CR-020-02): the stall guard waits for a running click-through ----
+
+@pytest.mark.parametrize("waited, alive, overdue", [
+    (GAME_END_B_STALL_S, False, False),             # not yet past the stall limit
+    (GAME_END_B_STALL_S + 0.1, False, True),        # past it, nothing running
+    (GAME_END_B_STALL_S + 0.1, True, False),        # past it, the click-through runs
+    (GAME_END_B_HARD_LIMIT_S, True, False),
+    (GAME_END_B_HARD_LIMIT_S + 0.1, True, True),    # a click-through that hangs
+])
+def test_the_game_end_b_guard_waits_for_the_click_through(waited, alive, overdue):
+    """2026-12-08 07:11 and 17:52: the guard forced GAME_LOBBY at 30 s while the
+    watcher, its wait restarted by each new click, still ran, and the lobby scan
+    clicked beside it."""
+    assert _game_end_b_overdue(waited, alive) is overdue
+
+
+def test_the_main_loop_guard_asks_whether_the_click_through_runs():
+    """The guard in `main()` uses the rule tested above, with the runner that starts the
+    click-through."""
+    import inspect
+
+    from wingman import main as main_module
+    src = inspect.getsource(main_module.main)
+    guard = src[src.index("GAME_END_B stall guard"):]
+    guard = guard[:guard.index("GAME_STARTING_STALLED guard")]
+    assert "watching = click_through.alive()" in guard
+    assert "_game_end_b_overdue(waited, watching)" in guard
+    assert 'analyzer.trigger_event("manual_reset")' in guard

@@ -219,9 +219,6 @@ class _Ctrl:
     def flare_roll(self, flares_done):
         return True
 
-    def pursuit_evade_on_alert(self, ts):
-        return (None, False)
-
 
 class _Stats:
     def __init__(self):

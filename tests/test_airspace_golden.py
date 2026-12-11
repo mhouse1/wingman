@@ -174,6 +174,19 @@ def test_every_candidate_becomes_golden_best_first_and_a_pin_survives(tmp_path):
     assert [(p["id"], p["pinned"]) for p in paths] == [(0, True), (2, False)]
 
 
+
+def test_the_golden_file_is_replaced_whole(tmp_path):
+    """CR-020-07: wingman reads the file at a session's start, while the ADR 202 loop may be
+    rebuilding it."""
+    rows = [{"id": 0, "log": "x.log", "t": 1.0, "verdict": "candidate", "score": 0.5}]
+    path = str(tmp_path / "a-golden.json")
+    gp.write_golden(path, "a", rows)
+    gp.write_golden(path, "a", rows)
+    assert [f.name for f in tmp_path.iterdir()] == ["a-golden.json"]
+    with open(path) as fh:
+        assert [p["id"] for p in json.load(fh)["paths"]] == [0]
+
+
 def test_the_golden_file_carries_its_ring_sites_for_the_live_shadow(tmp_path):
     """wingman's GOLDENPATH: shadow reads the sites from the file (wingman/golden_path.py)."""
     from wingman.golden_path import GoldenArena

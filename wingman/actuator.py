@@ -1,37 +1,43 @@
-"""The single place wingman injects a key. CR-018-09 Phase 1.
+"""The single place wingman injects a key (CR-018-09).
 
-Before this, five press paths in controller.py called the keyboard backend
-directly, each applying its own subset of the guarantees a press needs. Phase 1
-moves every raw press and release behind this object WITHOUT changing what any
-of them does, following ADR 139's "replicate, do not fix":
+Every press and release of the keyboard backend goes through one ``Actuator``.
+``tests/test_actuator.py`` fails if another module calls the backend itself.
+What the object guarantees:
 
-- ``focus_gate`` is ADR 098's focus guard. The sites that pressed through
-  ``_press_key`` pass True; ``_climb_key``, the eject sequence's unwatched keys
-  and the missile-evade burner never had it and pass False.
-- Simulate-mode intents, the echo bracket and release grace for watched keys,
-  and the SAF-001 refusal stay with their callers for now.
-- Errors propagate exactly as the backend raised them, so each caller's own
-  handling is unchanged. The one exception is ``release_all``, which is the
-  loop both sweeps already ran.
+- **The press veto** (ADR 224). ``set_press_veto`` installs the rule every press
+  passes first. The controller's rule is SAF-001's: while the operator holds the
+  aircraft, no key but flares goes down, whichever writer asks. A writer that
+  forgets its own takeover check is refused here. A release is never vetoed: a
+  vetoed release is a latched key.
+- **The focus gate** (ADR 098). A press made with ``focus_gate=True`` presses
+  nothing when the focus guard refuses it; the caller's hold and release go on as
+  if it had (gate the injection, never the control flow).
+- **Owners and leases.** Every press names its owner, and ``held()`` reports who
+  holds what. For a ``leased_keys`` key, an owner's release lifts the key only
+  when no remaining owner may hold it now; who may is the controller's policy
+  (``set_hold_policy``), and ``reevaluate`` lifts the key the moment that policy
+  turns against every holder.
+- **Atomic decisions** (ADR 224). The lease bookkeeping and the backend call are
+  made under one lock, so a release that decided "no other holder" cannot lift a
+  key another owner pressed in between. The backend serialises on its own lock
+  and calls nothing back, so holding this one across it adds no lock order.
 
-Phase 2 unifies the gates here, one key at a time, each with a live check.
-
-The object also records which owner holds which key. For most keys nothing acts
-on that: a DEBUG line notes each release that drops a key another owner pressed
-(the re-press race CR-018-09 describes), and the takeover log reports the snapshot.
-
-Phase 2 (2026-09-27) makes the record authoritative for ``leased_keys``, starting
-with AFTERBURNER_KEY, one key at a time as the review asks. For a leased key an
-owner's release lifts the key only when no other owner that may hold it right now
-still does, so a climb ending no longer drops the burn that cruise is holding. Who
-may hold it is the controller's policy table (``set_hold_policy``), and
-``reevaluate`` lifts the key the moment that policy turns against every holder.
+Errors from the backend reach the caller unchanged, except in ``release_all``,
+which keeps sweeping past a failed key.
 """
 
 import logging
 import threading
+import time
+
+from .suppressed import log_suppressed
 
 logger = logging.getLogger(__name__)
+
+# A refused press is logged at WARNING the first time for its key and owner, then
+# at most once per this many seconds with the count, so a writer pressing every
+# steering cycle cannot flood the log.
+_REFUSAL_LOG_EVERY_S = 10.0
 
 
 class Actuator:
@@ -42,32 +48,73 @@ class Actuator:
     still reaches every press.
     """
 
-    def __init__(self, keyboard, may_inject, *, leased_keys=()):
+    def __init__(self, keyboard, may_inject, *, leased_keys=(), clock=time.monotonic):
         self._keyboard = keyboard
         self._may_inject = may_inject
         self._leased = frozenset(leased_keys)
         self._may_hold = lambda _key, _owner: True
+        self._veto = None
+        self._clock = clock
         self._held: "dict[str, set[str]]" = {}
+        self._refusals: "dict[tuple[str, str], list]" = {}   # (key, owner) -> [logged_at, unlogged]
         self._lock = threading.Lock()
 
     def set_hold_policy(self, may_hold) -> None:
         """``may_hold(key, owner) -> bool``: may this owner's lease count now."""
         self._may_hold = may_hold
 
+    def set_press_veto(self, veto) -> None:
+        """``veto(key, owner) -> str | None``: why this press must not happen now,
+        or None. ``None`` as the veto refuses nothing (the default)."""
+        self._veto = veto
+
+    def _refused(self, key: str, owner: str) -> bool:
+        veto = self._veto
+        if veto is None:
+            return False
+        try:
+            why = veto(key, owner)
+        except Exception as exc:
+            # Fail open: the veto guards flight keys, and a broken rule must not
+            # also stop the flares.
+            log_suppressed(logger, "actuator_press_veto", exc)
+            return False
+        if not why:
+            return False
+        now = self._clock()
+        with self._lock:
+            entry = self._refusals.get((key, owner))
+            if entry is None:
+                self._refusals[(key, owner)] = [now, 0]
+                more = None
+            elif now - entry[0] >= _REFUSAL_LOG_EVERY_S:
+                more, entry[0], entry[1] = entry[1], now, 0
+            else:
+                entry[1] += 1
+                return True
+        logger.warning("Actuator: refused %s pressing %r — %s%s", owner, key, why,
+                       "" if not more else f" ({more} more refused since the last line)")
+        return True
+
+    def refusals(self) -> "dict[tuple[str, str], int]":
+        """Refused presses seen so far, by (key, owner): 1 or more each."""
+        with self._lock:
+            return {k: 1 + v[1] for k, v in self._refusals.items()}
+
     def press(self, key: str, owner: str, *, focus_gate: bool) -> bool:
         """Press ``key`` for ``owner``. True if the key was actually pressed.
 
-        A focus-gated press that the guard refuses returns False and presses
-        nothing; the caller's hold and release proceed as if it had (ADR 098:
-        gate the injection, never the control flow).
+        A vetoed or focus-refused press returns False and presses nothing.
         """
         kb = self._keyboard()
         if kb is None:
             return False
+        if self._refused(key, owner):
+            return False
         if focus_gate and not self._may_inject("key"):
             return False
-        kb.press(key)
         with self._lock:
+            kb.press(key)
             self._held.setdefault(key, set()).add(owner)
         return True
 
@@ -86,16 +133,15 @@ class Actuator:
                 owners.discard(owner)
                 if not owners:
                     self._held.pop(key, None)
-                remaining = sorted(owners)
-            holding = [o for o in remaining if self._may_hold(key, o)]
+                holding = [o for o in sorted(owners) if self._may_hold(key, o)]
+                if not holding:
+                    kb.release(key)
             if holding:
                 logger.debug("Actuator: %s released %r; still held for %s",
                              owner, key, ", ".join(holding))
-                return
-            kb.release(key)
             return
-        kb.release(key)
         with self._lock:
+            kb.release(key)
             owners = self._held.pop(key, set())
         others = owners - {owner}
         if others:
@@ -114,15 +160,22 @@ class Actuator:
             return
         with self._lock:
             owners = sorted(self._held.get(key, ()))
-        if owners and not any(self._may_hold(key, o) for o in owners):
-            kb.release(key)
+            lift = bool(owners) and not any(self._may_hold(key, o) for o in owners)
+            if lift:
+                kb.release(key)
+        if lift:
             logger.info("Actuator: %r released: its holders (%s) all yield now",
                         key, ", ".join(owners))
 
-    def tap(self, key: str, owner: str) -> None:  # noqa: ARG002 - owner names the writer at the call site
-        """Press and release ``key`` in one backend call."""
+    def tap(self, key: str, owner: str) -> None:
+        """Press and release ``key`` in one backend call. Vetoed like a press.
+
+        Not under the lock: the backend waits between the two events, and a tap
+        records no lease."""
         kb = self._keyboard()
         if kb is None:
+            return
+        if self._refused(key, owner):
             return
         kb.press_and_release(key)
 
@@ -132,12 +185,12 @@ class Actuator:
         kb = self._keyboard()
         if kb is None:
             return
-        for key in keys:
-            try:
-                kb.release(key)
-            except Exception:
-                logger.error("%s release of %r failed — %s", context, key, latch_note)
         with self._lock:
+            for key in keys:
+                try:
+                    kb.release(key)
+                except Exception:
+                    logger.error("%s release of %r failed — %s", context, key, latch_note)
             self._held.clear()
 
     def held(self) -> "dict[str, tuple[str, ...]]":

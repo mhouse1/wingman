@@ -91,8 +91,31 @@ def test_read_after_round_names_every_crop_the_frame_shows(analyzer):
     assert len(pool.read) == len(AFTER_ROUND_CROPS), "one batch, every crop"
 
 
-def test_read_after_round_without_a_frame_sees_nothing(analyzer):
-    assert analyzer.read_after_round(None) == frozenset()
+def test_read_after_round_without_a_frame_reads_nothing(analyzer):
+    """ADR 217 (CR-020-03): no frame is a failed read (None), not a frame that
+    shows nothing (an empty set), which the watcher counts as summary evidence."""
+    assert analyzer.read_after_round(None) is None
+
+
+def test_read_after_round_that_fails_reads_nothing(analyzer):
+    import numpy as np
+
+    class _Broken(_Pool):
+        def submit(self, *_a, **_k):
+            raise RuntimeError("pool shut down")
+
+    analyzer._ocr_executor = _Broken(shows=set())
+    analyzer._ocr_executor_initialized = True
+
+    assert analyzer.read_after_round(np.zeros((1440, 2560, 3), dtype=np.uint8)) is None
+
+
+def test_read_after_round_of_a_blank_frame_is_an_empty_set(analyzer):
+    import numpy as np
+    analyzer._ocr_executor = _Pool(shows=set())
+    analyzer._ocr_executor_initialized = True
+
+    assert analyzer.read_after_round(np.zeros((1440, 2560, 3), dtype=np.uint8)) == frozenset()
 
 
 def test_an_offered_frame_is_the_lobby_scans_next_and_wakes_it(analyzer):

@@ -4,6 +4,9 @@
 |----------|------------|-----------------|
 | Draft    | 2026-12-06 | 1.10.0          |
 
+> Superseded in part by [ADR 218](218-the-ring-descent-stays-over-the-ground.md): the descent's target and pace (D2, D3)
+> count the ground under the aircraft and along its track.
+
 Ends the ring return of [ADR 206](206-follow-a-golden-path-only-when-it-is-on-the-way.md) D8
 by that ADR's Validation 3 rule. Follows up
 [Anomaly 017](../anomaly/017-an-empty-rack-search-circles-above-a-ring-it-cannot-see.md).

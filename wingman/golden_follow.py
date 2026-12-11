@@ -317,6 +317,14 @@ class RingDescent:
     `closing` (the map says the path ahead meets the ground within its decide window) turns a
     "down" into a "hold". It never climbs: the terrain avoidance does that.
 
+    `ground` (CR-020-05) is the highest ground under the aircraft and along its track, from the
+    terrain service; None when the map cannot say. The HUD altitude is the map's height, not the
+    height over the ground. Without it, Crucible's ring 0 (642 m, 4 km off) sets a target of
+    942 m wherever the aircraft is, under any higher ground on the way, and 1,900 m over a
+    1,700 m plateau is paced as 1,900 m of room. With it, the descent stops at the ground plus
+    `margin_m` whatever the ring, and the fastest descent allowed is the height over that ground
+    over `ttg_s` (ADR 218).
+
     `update` returns None while no descent is flying. `started` and `ended` say why it began and
     why it stopped, for the log."""
 
@@ -349,37 +357,45 @@ class RingDescent:
             self.ended = why
 
     def fastest_mps(self, alt: float) -> float:
-        """The fastest descent allowed at this altitude (m/s, positive)."""
+        """The fastest descent allowed at this height (m/s, positive): the height over the ground
+        when it is known (CR-020-05), else the altitude."""
         return max(0.0, float(alt)) / self.ttg_s
 
     def update(self, now: float, alt: "float | None", rate: "float | None",
                angle: "float | None", sample_ts, speed_kph: "float | None",
-               ring_alt: "float | None", closing: bool = False) -> "str | None":
+               ring_alt: "float | None", closing: bool = False,
+               ground: "float | None" = None) -> "str | None":
         if ring_alt is None:
             self.stop("no ring height")
             return None
         target = float(ring_alt) + self.margin_m
+        if self.active:
+            # Revised 2026-12-07: the ring fed can change on the way down, and a higher one ended
+            # every descent that logged "at the target" from 2026-12-06 13:51 to 12-07 07:05, at
+            # 1,338 to 1,949 m, none at its own ring (Anomaly 017). The ring's target only falls.
+            target = min(target, self.target_m)
+        # CR-020-05: the ground under the aircraft and ahead, plus the margin, is a floor the
+        # ring's target never goes under. It moves with the ground, so it may rise.
+        floor = None if ground is None else float(ground) + self.margin_m
+        goal = target if floor is None or floor <= target else floor
         if not self.active:
-            if alt is None or alt <= target + self.start_above_m:
+            if alt is None or alt <= goal + self.start_above_m:
                 return None
             # The last pulse and sample are kept across a restart: a marker flickering in and
             # out of view stops and restarts the descent, and must not reopen the pulse gap.
-            self.active, self.target_m, self._since = True, target, now
+            self.active, self._since = True, now
             self.ended = None
-            self.started = f"{alt:.0f} m, the ring {ring_alt:.0f} m, down to {target:.0f} m"
-        else:
-            # Revised 2026-12-07: the ring fed can change on the way down, and a higher one ended
-            # every descent that logged "at the target" from 2026-12-06 13:51 to 12-07 07:05, at
-            # 1,338 to 1,949 m, none at its own ring (Anomaly 017). The target only falls.
-            target = min(target, self.target_m)
+            self.started = (f"{alt:.0f} m, the ring {ring_alt:.0f} m, down to {goal:.0f} m"
+                            + ("" if goal == target else f" (the ground {ground:.0f} m)"))
         self.target_m = target
         if now - self._since >= self.max_s:
             self.stop(f"time limit at {alt:.0f} m" if alt is not None else "time limit")
             return None
         if alt is None or angle is None or rate is None:
             return "hold"
-        if alt <= target:
-            self.stop(f"at {alt:.0f} m, the target {target:.0f} m")
+        if alt <= goal:
+            self.stop(f"at {alt:.0f} m, the target {goal:.0f} m"
+                      + ("" if goal == target else f" (the ground {ground:.0f} m)"))
             return None
         # A sample read inside the gap is spent there: it predates the last pulse's effect.
         if sample_ts == self._sample_ts:
@@ -387,7 +403,8 @@ class RingDescent:
         self._sample_ts = sample_ts
         if self._last_pulse_at is not None and now - self._last_pulse_at < self.min_gap_s:
             return "hold"
-        fastest = self.fastest_mps(alt)
+        # CR-020-05: time to the ground below, not to the map's zero height.
+        fastest = self.fastest_mps(alt if ground is None else alt - float(ground))
         descent = -float(rate)
         if descent > fastest:
             if speed_kph is not None and speed_kph < self.min_pull_kph:

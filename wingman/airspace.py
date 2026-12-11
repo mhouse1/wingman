@@ -162,14 +162,15 @@ class HeightMap:
 
     def inside(self, x, z, alt, tol: float = INSIDE_GROUND_M) -> np.ndarray:
         """Whether each point is inside the ground: more than `tol` under the top surface and
-        not in an overhang's free gap."""
+        not in an overhang's free gap, which has `tol` at both ends (CR-020-01, as
+        terrain_service's `_MapData.inside`)."""
         i, j, on = self._index(x, z)
         alt = np.asarray(alt, dtype=np.float64)
         top = np.where(on, self.top[i, j], self.water)
         lo = np.where(on, self.floor[i, j], np.nan)
         hi = np.where(on, self.ceil[i, j], np.nan)
         with np.errstate(invalid="ignore"):
-            in_gap = np.isfinite(hi) & (alt >= lo - tol) & (alt <= hi)
+            in_gap = np.isfinite(hi) & (alt >= lo - tol) & (alt <= hi + tol)
         return (alt < top - tol) & ~in_gap
 
     def per_cell(self, cell: float, origin: float, n: int) -> "tuple[np.ndarray, np.ndarray, np.ndarray]":
@@ -234,11 +235,16 @@ class AirspaceRecord:
         return self.origin + (j + 0.5) * self.cell, self.origin + (i + 0.5) * self.cell
 
     def save(self, path: str) -> None:
-        np.savez_compressed(path, cell=self.cell, origin=self.origin, floor=self.floor,
+        """Written whole to a temporary file, then renamed over `path` (CR-020-07): the ADR 202
+        loop rebuilds the records while the next session starts, and a session that loads one
+        mid-write would read a truncated file."""
+        tmp = f"{path}.tmp.npz"
+        np.savez_compressed(tmp, cell=self.cell, origin=self.origin, floor=self.floor,
                             floor2=self.floor2, passes=self.passes, near_floor=self.near_floor,
                             last_t=self.last_t, crash_alt=self.crash_alt, crash_n=self.crash_n,
                             overhang=self.overhang, crashes=self.crashes, rearms=self.rearms,
                             meta=json.dumps(self.meta, sort_keys=True))
+        os.replace(tmp, path)
 
     @classmethod
     def load(cls, path: str) -> "AirspaceRecord":

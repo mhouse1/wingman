@@ -4,6 +4,9 @@
 |----------|------------|-----------------|
 | Draft    | 2026-12-08 | 1.10.0          |
 
+> Superseded in part by [ADR 216](216-the-start-climb-trial-compares-its-arms-within-each-session.md): D2's resamples
+> compare the arms within each session, not by rates pooled across sessions.
+
 The first use of [Design 022](../hldd/022-reinforcement-learning-over-wingmans-choices-hldd.md)
 Phase 5: one per-round trial whose share follows its own outcomes. The trial is
 [ADR 204](204-skip-the-start-climb-when-the-level-path-is-clear.md)'s start climb (operator, 2026-12-08).

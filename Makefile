@@ -45,7 +45,7 @@
 #   make p1          -> capture screenshots for PATH1 using live Wingman play
 #   make p2          -> capture screenshots for PATH2 using live Wingman play
 
-.PHONY: hooks upgrade-linux fsm session-report sr airspace-build trial-shares airspace grafana-check grafana grafana-ingest grafana-down leak-check leak-check-gate test test1 test2 docker-build docker-test docker-shell require-veda tp tp-full runtime-perf-csv-release runtime-perf-csv-preview runtime-perf-release runtime-perf-preview clean wrelease s d c t f n p squash q nb g updater r invite hud clip launch-game wait-game setup-capture capture-frame find-game move-game-window undecorate-game-window debug-crops y newpaths p1 p2 p3 rr-path1 rr-validate-path1 rr-path1-gate rr-live-path1 rr-live-validate-path1 rr-live-path1-gate calibrate recalibrate calibrate-crop add-crops screenshot ti preflight tree v frame
+.PHONY: hooks upgrade-linux fsm hud-digits hud-digits-eval fast-pullout-lead size-ratchet session-report sr airspace-build trial-shares airspace grafana-check grafana grafana-ingest grafana-down leak-check leak-check-gate test test1 test2 docker-build docker-test docker-shell require-veda tp tp-full runtime-perf-csv-release runtime-perf-csv-preview runtime-perf-release runtime-perf-preview clean wrelease s d c t f n p squash q nb g updater r invite hud clip launch-game wait-game setup-capture capture-frame find-game move-game-window undecorate-game-window debug-crops y newpaths p1 p2 p3 rr-path1 rr-validate-path1 rr-path1-gate rr-live-path1 rr-live-validate-path1 rr-live-path1-gate calibrate recalibrate calibrate-crop add-crops screenshot ti preflight tree v frame
 
 PYTHON ?= python
 HAS_UV := $(shell if command -v uv >/dev/null 2>&1; then echo 1; else echo 0; fi)
@@ -286,6 +286,30 @@ tree:
 fsm:
 	@$(PYTHON_RUN) scripts/render-fsm.py --write-doc
 
+# ADR 225: the HUD digit templates (wingman/hud_digit_glyphs.py), rebuilt from the
+# labelled telemetry corpus and the oldest HUD_DIGIT_FRAMES archived full frames
+# under test_screenshots/corpus, labelled by the production EasyOCR. Then
+# hud-digits-eval reads the newest HUD_DIGIT_EVAL frames both ways. Both need the
+# untracked test_screenshots/ and run niced: EasyOCR is CPU-bound.
+HUD_DIGIT_FRAMES ?= 250
+HUD_DIGIT_EVAL ?= 150
+hud-digits:
+	nice -n 19 $(PYTHON_RUN) scripts/hud-digit-templates.py build --dir corpus --ocr-frames $(HUD_DIGIT_FRAMES)
+
+hud-digits-eval:
+	nice -n 19 $(PYTHON_RUN) scripts/hud-digit-templates.py evaluate --dir corpus --frames $(HUD_DIGIT_EVAL)
+
+# ADR 230: the fast pull-out check's alarms against the live trigger's, before the
+# crashes (scripts/fast-pullout-lead.py). Every log written with the check on
+# (logs/*.log and wingman.log), or one: make fast-pullout-lead LOG=logs/<session>.log
+fast-pullout-lead:
+	$(PYTHON_RUN) scripts/fast-pullout-lead.py $(if $(LOG),$(LOG),)
+
+# ADR 229: lower tests/size_ratchet.json to today's sizes after code shrinks.
+# It never raises a ceiling or adds an entry; tests/test_size_ratchet.py fails on growth.
+size-ratchet:
+	@$(PYTHON_RUN) scripts/size-ratchet.py --lower
+
 # The gate set both preview targets must run. Shared so the two cannot drift:
 # tp-full is documented as "tp + the ADR037 real-OCR lane" (CLAUDE.md), and it
 # had silently fallen behind — reqs-gate was missing, and leak-check-gate was
@@ -349,13 +373,14 @@ sr: session-report
 # `make airspace` serves the jet flying through the scene at http://127.0.0.1:8765/,
 # following wingman.log; `LOG=logs/wingman_<stamp>.log` replays a session (SPEED=8, START=HH:MM).
 # Both only read logs and terrain data, so they are safe beside a running session.
-# ADR 211: the start-climb trial's next share, from every session's stats file
-# (scripts/trial-shares.py; writes nothing while the allocation is fixed).
+# ADR 211 and ADR 221: the adaptive trials' next shares (the start climb on crashes, ADR 172's
+# resupply holdoff on score), from every session's stats file (scripts/trial-shares.py; writes
+# nothing for a trial whose allocation is fixed).
 # airspace-build runs it first because the ADR 202 loop runs airspace-build,
 # detached, after every session, so a loop already running picks it up. A
 # failure is printed and ignored, and the airspace rebuild still runs.
 trial-shares:
-	@$(PYTHON_RUN) scripts/trial-shares.py || echo "trial-shares: failed, ignored (ADR 211)"
+	@$(PYTHON_RUN) scripts/trial-shares.py || echo "trial-shares: failed, ignored (ADR 211, ADR 221)"
 
 airspace-build: trial-shares
 	@$(PYTHON_RUN) scripts/airspace-record.py --with-live

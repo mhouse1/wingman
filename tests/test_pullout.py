@@ -135,13 +135,15 @@ def test_disabled_it_changes_nothing():
 
 
 def test_the_shipped_config_flies_it():
-    """Cycle 34: live after the MiG-31 shadow baseline of cycle 32."""
+    """Cycle 34: live after the MiG-31 shadow baseline of cycle 32. ADR 230: the
+    check on every new picture runs beside it, in shadow."""
     import pathlib
     cfg = yaml.safe_load((pathlib.Path(__file__).resolve().parents[1] / "wingman" / "config.yaml")
                          .read_text(encoding="utf-8"))
     pullout = cfg["behavior_tree"]["climb"]["pullout"]
     assert pullout == {"enabled": True, "shadow": False, "floor_m": 600, "reaction_s": 2.0,
-                       "bypass_holdoff_below_m": 300}
+                       "bypass_holdoff_below_m": 300, "rock_share": 0.5, "rock_margin_m": 150,
+                       "rock_max_age_s": 3.0, "fast_shadow": True, "fast_reaction_s": 0.75}
 
 
 # -- the wiring: the real analyzer, handler and shipped config --------------------
@@ -179,6 +181,9 @@ def test_a_fast_low_dive_on_the_hud_is_logged_by_the_real_tick(caplog):
         # Cycle 36: the live lowest point reaches the controller every tick.
         pushed = [c.args[0] for c in ctrl.set_pullout_lowest_m.call_args_list]
         assert pushed and pushed[-1] is not None and pushed[-1] < 600
+        # ADR 222: so does this tick's lowest point, firing or not.
+        fresh = [c.args[0] for c in ctrl.set_pullout_fresh_m.call_args_list]
+        assert fresh and fresh[-1] == pytest.approx(pushed[-1])
     finally:
         analyzer.cleanup()
 

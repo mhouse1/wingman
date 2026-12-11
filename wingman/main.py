@@ -41,6 +41,7 @@ from .hud import HudRenderer
 from .clear_path import PathPerception
 from .depth_view import DepthPerception
 from .kill_card import KillCardReader, read_card
+from .fast_pullout import start_fast_pullout
 from .warning_agreement import WarningAgreement
 from .agreement_trial import AgreementTrial
 from .terrain_loom import TerrainLoom
@@ -169,10 +170,14 @@ PROMPT_RECLICK_MAX = GAME_END_MAX_CLICKS
 # ADR 213: REVEAL ALL after CONTINUE (13 of the 20 waits that ran out on
 # 2026-12-08) is clicked when seen. The reward summary it brings up takes a second
 # click on the same spot REVEAL_SECOND_CLICK_S later, as the lobby scan makes it
-# (ADR 026, ADR 196 D10), but only on a frame that shows no lobby button.
-# REVEAL_ALL_MAX_CLICKS bounds the clicks on that spot.
+# (ADR 026, ADR 196 D10). ADR 217 (CR-020-03): only once SUMMARY_EMPTY_READS
+# reads in a row have succeeded and shown nothing, neither an end-screen button
+# nor a lobby button. A failed read is no evidence: `read_after_round` returned
+# an empty set for one, and on the lobby that spot is the mode tile above PLAY
+# (2026-12-04 15:57). REVEAL_ALL_MAX_CLICKS bounds the clicks on that spot.
 REVEAL_SECOND_CLICK_S = 3.0
 REVEAL_ALL_MAX_CLICKS = 3
+SUMMARY_EMPTY_READS = 2
 # ADR 213: TAP HERE TO CONTINUE is clicked when seen, again only this long after
 # the last click, at most this many times.
 TAP_HERE_RECLICK_S = 3.0
@@ -410,10 +415,11 @@ def _watch_for_the_lobby(ctrl, analyzer, logger, grab_frame, sleep_fn, clock,
     clicked again with the host pointer detached, `PROMPT_RECLICK_S` apart, at
     most `PROMPT_RECLICK_MAX` times; the frame of the first is kept. REVEAL ALL
     and TAP HERE TO CONTINUE are clicked as the lobby scan clicks them,
-    including REVEAL ALL's second click on the reward summary, which needs a
-    frame that shows none of `END_SCREEN_BUTTONS`. The wait for the lobby runs
-    `LOBBY_WAIT_S` from the pages or from the last of these clicks, whichever
-    is later.
+    including REVEAL ALL's second click on the reward summary. ADR 217: that
+    click needs `SUMMARY_EMPTY_READS` successful reads in a row that showed
+    nothing, and its frame is kept. A read that failed (None) clicks nothing and
+    breaks the run. The wait for the lobby runs `LOBBY_WAIT_S` from the pages or
+    from the last of these clicks, whichever is later.
     """
     started = clock()
     wait_from = started
@@ -427,12 +433,13 @@ def _watch_for_the_lobby(ctrl, analyzer, logger, grab_frame, sleep_fn, clock,
     summary_owed = False
     tap_clicks = 0
     last_tap = None
+    empty_reads = 0
     while True:
         frame = grab_frame()
         if frame is None:
             return None
         seen = analyzer.read_after_round(frame)
-        if seen & LOBBY_BUTTONS:
+        if seen is not None and seen & LOBBY_BUTTONS:
             if first_seen is None:
                 first_seen = clock()
                 if save_frame is not None:
@@ -444,7 +451,13 @@ def _watch_for_the_lobby(ctrl, analyzer, logger, grab_frame, sleep_fn, clock,
                             clock() - started, clock() - first_seen)
                 return frame
         now = clock()
-        if seen & LOBBY_BUTTONS:
+        # ADR 217: successful reads in a row that show nothing are the reward summary's
+        # evidence. A failed read (None) breaks the run, as anything on screen does.
+        empty_reads = (empty_reads + 1 if seen is not None
+                       and not seen & (END_SCREEN_BUTTONS | LOBBY_BUTTONS) else 0)
+        if seen is None:
+            pass   # a failed read says nothing about the screen: nothing is clicked on it
+        elif seen & LOBBY_BUTTONS:
             pass   # a greyed lobby button: nothing is clicked on it (D4, D5)
         elif "click_to" in seen and prompt_clicks_left > 0:
             logger.info("End-of-round: 'Click to Continue' is back, clicking it (ADR 209)")
@@ -454,8 +467,10 @@ def _watch_for_the_lobby(ctrl, analyzer, logger, grab_frame, sleep_fn, clock,
         elif "click_to" in seen and reclicks < PROMPT_RECLICK_MAX and (
                 last_reclick is None or now - last_reclick >= PROMPT_RECLICK_S):
             if not reclicks:
+                # CR-020-08: asked for, not promised. `_linux_click` detaches only on the
+                # nested display with nested.isolate_pointer on, and logs at DEBUG whether it did.
                 logger.warning("End-of-round: 'Click to Continue' still up after the page "
-                               "clicks; clicking it again with the host pointer detached "
+                               "clicks; clicking it again, asking to detach the host pointer "
                                "(ADR 213)")
                 if save_frame is not None:
                     save_frame(frame, f"{stamp}_prompt_still_up")
@@ -484,9 +499,11 @@ def _watch_for_the_lobby(ctrl, analyzer, logger, grab_frame, sleep_fn, clock,
             summary_owed = True
         elif (summary_owed and reveal_clicks < REVEAL_ALL_MAX_CLICKS
               and now - last_reveal >= REVEAL_SECOND_CLICK_S
-              and not seen & END_SCREEN_BUTTONS):
+              and empty_reads >= SUMMARY_EMPTY_READS):
             logger.info("End-of-round: REVEAL ALL's second click, on the reward summary "
-                        "(ADR 196 D10, ADR 213)")
+                        "after %d empty reads in a row (ADR 196 D10, ADR 217)", empty_reads)
+            if save_frame is not None:
+                save_frame(frame, f"{stamp}_reward_summary")
             ctrl.click_crop(analyzer.crops["REVEAL_ALL"], block=True, count=1,
                             region_name="REVEAL_ALL")
             reveal_clicks += 1
@@ -605,6 +622,19 @@ def _click_through_game_end(ctrl, analyzer, logger, settle_seconds: float = 0.8,
         panel.look_at_later_pages(later_pages)
 
 
+def _lobby_on_screen(cap, analyzer, logger) -> frozenset:
+    """ADR 217 (CR-020-03): the lobby buttons a fresh frame shows, read the way the
+    end-of-round watcher reads them. Empty when none shows, and when the frame or
+    its read failed: no evidence of the lobby either way."""
+    try:
+        frame = cap.grab_from_thread()
+        seen = analyzer.read_after_round(frame) if frame is not None else None
+    except Exception as exc:
+        log_suppressed(logger, "reveal_all_lobby_check", exc)
+        return frozenset()
+    return frozenset() if seen is None else frozenset(seen & LOBBY_BUTTONS)
+
+
 def _keep_the_lobby_frames(lobby_frame, grab_frame, sleep_fn, save_frame, stamp) -> None:
     """ADR 209: keep the frame that showed the lobby and `LOBBY_AFTER_FRAMES`
     more, `LOBBY_POLL_S` apart, named by tenths of a second after it."""
@@ -627,12 +657,37 @@ class _OneAtATime:
         self._thread: "threading.Thread | None" = None
 
     def start(self, target, args=(), kwargs=None) -> bool:
-        if self._thread is not None and self._thread.is_alive():
+        if self.alive():
             return False
         self._thread = threading.Thread(target=target, args=args, kwargs=kwargs or {},
                                         name=self._name, daemon=True)
         self._thread.start()
         return True
+
+    def alive(self) -> bool:
+        """Whether the last target started is still running (CR-020-02)."""
+        return self._thread is not None and self._thread.is_alive()
+
+
+# ADR 217 (CR-020-02): the GAME_END_B stall guard forces GAME_LOBBY this long after
+# GAME_END_B was entered, but not while the end-of-round click-through still runs.
+# Since ADR 213 the watcher's wait restarts after each new click, and on 2026-12-08
+# at 07:11 and 17:52 the guard fired at 30 s with it still running, so the lobby
+# scan clicked beside it. GAME_END_B_HARD_LIMIT_S still frees a click-through that
+# hangs (a stuck OCR read or click). In the 104 rounds of 2026-12-08 16:27 to
+# 2026-12-09 03:47 the click-through ran at most 31 s from GAME_END_B (17:52, the
+# guard's firing above); every other round ended within 25 s.
+GAME_END_B_STALL_S = 30.0
+GAME_END_B_HARD_LIMIT_S = 120.0
+
+
+def _game_end_b_overdue(waited_s: float, click_through_alive: bool) -> bool:
+    """ADR 217: whether the GAME_END_B stall guard takes the FSM to GAME_LOBBY now:
+    past `GAME_END_B_STALL_S` with no click-through running, or past
+    `GAME_END_B_HARD_LIMIT_S` whatever runs."""
+    if waited_s <= GAME_END_B_STALL_S:
+        return False
+    return not click_through_alive or waited_s > GAME_END_B_HARD_LIMIT_S
 
 
 # Popups whose detection crop is not the button to click: the crop the click goes
@@ -658,6 +713,34 @@ def _invite_click_target(accept_invite: bool, crops) -> "str | None":
     """
     target = "INVITED" if accept_invite else "REJECT"
     return target if target in crops else None
+
+
+# Seconds between two clicks on a party-invite dialog, in place of the 30 s
+# every other popup waits. On 2026-12-10 an ACCEPT click at 07:11:45 did not take,
+# and the dialog then sat for 34 s of cooldown. A second invite at 07:11:29 waited
+# out the 07:11:11 click's cooldown for 16 s. The floor: the quick-scan reads
+# frames up to 3 s old, and the dialog closes within 1.5 s of a click that takes,
+# so a frame read 6 s after a click cannot show the dialog that click closed.
+INVITE_RECLICK_S = 6.0
+_POPUP_COOLDOWN_S = {"INVITED": INVITE_RECLICK_S}
+
+
+def _invite_still_up(shown: "bool | None", logger) -> bool:
+    """True when the frame grabbed after ACCEPT still shows the invite dialog.
+
+    The caller then neither logs the invite accepted nor readies up: the lobby
+    scan clicks ACCEPT again once `INVITE_RECLICK_S` has passed. A failed read
+    (None) is not evidence either way, and the accept carries on as before.
+    """
+    if shown:
+        logger.warning("📋 INVITED: ACCEPT did not take — the dialog is still up 1.5 s "
+                       "after the click; the lobby scan clicks it again %.0f s after it",
+                       INVITE_RECLICK_S)
+        return True
+    if shown is None:
+        logger.info("INVITED: could not read whether the dialog closed — carrying on "
+                    "as accepted")
+    return False
 
 
 # An accepted invite puts the aircraft in someone else's squad. The lobby frame
@@ -983,6 +1066,26 @@ def _cancel_signal_ack_watchdog() -> None:
         globals()["_SIGNAL_ACK_WATCHDOG_TIMER"] = None
 
 
+def _start_shadow_readers(cfg, cap, analyzer, stats_tracker, *, live: bool):
+    """The shadow readers that run on threads of their own, started. Live sessions
+    only: a replay's respawn screens and pictures are archived screenshots, not
+    this session's.
+
+    - Code Review 019 cycle 19: each death's cause from the game's kill card, read
+      on the analyzer's OCR pool. ADR 172: each verdict goes to the round's record,
+      the terrain trial's crashes.
+    - ADR 230: the pull-out check on every new picture; None when it is off.
+    """
+    kill_card = KillCardReader(
+        read_fn=lambda frame: analyzer.run_ocr(read_card, frame),
+        enabled=bool((cfg.get("kill_card") or {}).get(
+            "enabled", schema_default("kill_card.enabled"))) and live,
+        on_verdict=lambda verdict: stats_tracker.on_event(
+            "death_card_" + verdict.replace(" ", "_"), time.time()))
+    kill_card.start()
+    return kill_card, (start_fast_pullout(cfg, cap, analyzer) if live else None)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="wingman/config.yaml")
@@ -1171,6 +1274,8 @@ def main():
     pointer_isolated_display = None
     # ADR 157: the guard that releases modifiers left held on the nested display.
     stuck_modifier_guard = None
+    # ADR 220: the guard that puts a framed game window back to borderless.
+    window_frame_guard = None
     present_copy_guard = None
     nested_size_guard = None
     if _nested_on and sys.platform != "win32":
@@ -1238,6 +1343,13 @@ def main():
             stuck_modifier_guard.start()
             logger.info("ADR 157: releasing modifier keys held on %s for more "
                         "than 1.5s", nested_display)
+        # ADR 220: whatever leaves Wine believing Alt is down, the operator's
+        # next Enter frames the game window and shifts every crop. Put it back.
+        if bool(_nested.get("repair_window_frame",
+                            schema_default("nested.repair_window_frame"))):
+            from .window_frame_guard import WindowFrameGuard
+            window_frame_guard = WindowFrameGuard(nested_display)
+            window_frame_guard.start()
         # ADR 099 V3: the game falls to one frame a second while its window on
         # the desktop is not shown (measured 2026-10-04). Off by default.
         if bool(_nested.get("block_page_flips", schema_default("nested.block_page_flips"))):
@@ -1406,7 +1518,10 @@ def main():
         )
     else:
         cap = Capture(region, monitor_index, game_window_offset=game_window_offset,
-                      display=nested_display)
+                      display=nested_display,
+                      # Future 020 item 5: thread grabs over one X connection.
+                      shared_grab=bool(nested_display) and bool(_nested.get(
+                          "shared_grab", schema_default("nested.shared_grab"))))
 
     tracker = PerformanceTracker(cfg, version=WINGMAN_VERSION)
     analyzer = GameStateAnalyzer(cfg, tracker=tracker)  # also usable as a context manager via __enter__/__exit__
@@ -1594,7 +1709,10 @@ def main():
         if current not in POPUP_DISMISS_STATES:
             logger.debug("Lobby popup '%s' suppressed — state is %s", popup, current.name)
             return
-        if not ctrl.popup_click_allowed(popup):
+        cooldown_s = _POPUP_COOLDOWN_S.get(popup)
+        allowed = (ctrl.popup_click_allowed(popup) if cooldown_s is None
+                   else ctrl.popup_click_allowed(popup, cooldown=cooldown_s))
+        if not allowed:
             logger.debug("Lobby quick-scan: popup '%s' click suppressed by cooldown", popup)
             return
         logger.info("\033[93m📋 Lobby quick-scan: dismissing popup '%s' (state=%s)\033[0m",
@@ -1638,6 +1756,14 @@ def main():
                 if analyzer.game_state not in POPUP_DISMISS_STATES:
                     logger.debug("REVEAL_ALL second click suppressed — state is %s", analyzer.game_state)
                     return
+                # ADR 217 (CR-020-03): not on a lobby already up. There the spot is the
+                # mode tile above PLAY, and a click opened SELECT GAME MODE (2026-12-04
+                # 15:57). A frame or read that failed says nothing: the click goes out.
+                lobby = _lobby_on_screen(cap, analyzer, logger)
+                if lobby:
+                    logger.info("REVEAL_ALL second click suppressed — the lobby is up (%s; "
+                                "ADR 217)", "/".join(sorted(lobby)))
+                    return
                 logger.info("\033[93m📋 REVEAL_ALL second click after 3s delay\033[0m")
                 ctrl.click_crop(analyzer.crops["REVEAL_ALL"], block=False, count=1, region_name="REVEAL_ALL")
             threading.Thread(target=_reveal_all_second_click, daemon=True).start()
@@ -1655,6 +1781,8 @@ def main():
                 new_frame = cap.grab_from_thread()
                 if new_frame is None:
                     logger.warning("INVITED: frame capture returned None")
+                    return
+                if _invite_still_up(analyzer.invite_dialog_shown(new_frame), logger):
                     return
                 _save_invite_screenshot(new_frame, logger)
                 ready = analyzer.scan_region_for_play_button(new_frame)
@@ -2047,6 +2175,7 @@ def main():
     last_click_to_alert_ts = 0.0
     click_through = _OneAtATime("click-through")   # ADR 209
     game_end_b_since = 0.0    # timestamp of GAME_END_B entry; used by stall timeout guard
+    game_end_b_wait_noted = False   # the guard logged waiting for the click-through (ADR 217)
     # ADR 094: when the final continue click landed. Written by the click-through
     # daemon thread, read by the deferred-exit check. A one-element list because
     # the writer is a thread and a bare rebind would not be visible here.
@@ -2094,6 +2223,16 @@ def main():
             logger.info("Terrain mapping disabled on %s; map data is VEDA-only",
                         terrain_hostname)
         terrain = TerrainService(terrain_cfg)
+        # ADR 223: with allocation `thompson`, ADR 174's map warning draws at the share
+        # scripts/trial-shares.py wrote from score per round after the last session, as
+        # ADR 221 does for the resupply holdoff. A share of 0 keeps the trial off.
+        if terrain.enabled and terrain.trial_share > 0.0 and (terrain_cfg or {}).get(
+                "trial_allocation", schema_default("terrain_service.trial_allocation")) == "thompson":
+            terrain.trial_share, _from_file, _note = read_share(
+                TRIALS_DIR / "map_warning.json", terrain.trial_share)
+            (logger.info if _from_file else logger.warning)(
+                "MAP TRIAL: share %.2f from %s (ADR 223)", terrain.trial_share, _note)
+        terrain.start_preload()     # ADR 219: identify's maps load off the main loop
         behavior_tree.set_terrain_service(terrain, round_note=stats_tracker.on_event)  # ADR 174
         # Code Review 019 step 3a: the same measurement on the pursuit's own
         # frames, with its own detector instances. Live only, for the reason
@@ -2118,9 +2257,21 @@ def main():
             behavior_tree.set_warning_agreement(warning_agreement)
             ctrl.set_warning_agreement(warning_agreement)
             # ADR 172: in a share of rounds the agreement leaves the resupply alone.
-            ctrl.set_agreement_trial(AgreementTrial(float(_agree_cfg.get(
+            # ADR 221: with allocation `thompson`, at the share scripts/trial-shares.py
+            # wrote from score per round after the last session, as ADR 211 does for
+            # the start climb. A share of 0 keeps the trial off.
+            _holdoff_share = float(_agree_cfg.get(
                 "resupply_holdoff_share", schema_default(
-                    "behavior_tree.climb.warning_agreement.resupply_holdoff_share")))))
+                    "behavior_tree.climb.warning_agreement.resupply_holdoff_share")))
+            if _holdoff_share > 0.0 and _agree_cfg.get(
+                    "resupply_holdoff_allocation", schema_default(
+                        "behavior_tree.climb.warning_agreement.resupply_holdoff_allocation")
+                    ) == "thompson":
+                _holdoff_share, _from_file, _note = read_share(
+                    TRIALS_DIR / "agree_resupply.json", _holdoff_share)
+                (logger.info if _from_file else logger.warning)(
+                    "RESUPPLY HOLDOFF TRIAL: share %.2f from %s (ADR 221)", _holdoff_share, _note)
+            ctrl.set_agreement_trial(AgreementTrial(_holdoff_share))
         # ADR 174 revision 2: the map's climb is not refused on a climbing path.
         ctrl.set_terrain_service(terrain)
         # Cycle 11: relative depth from a monocular model, in a worker process
@@ -2161,18 +2312,9 @@ def main():
         icon_cfg=IconSteeringConfig.from_dict(
             (cfg.get("pursuit_mode") or {}).get("icon_steering")),
     )
-    # Code Review 019 cycle 19 (shadow): each death's cause from the game's kill
-    # card, read on the analyzer's OCR pool. Live only: a replay's respawn
-    # screens are archived screenshots, not this session's deaths.
-    kill_card = KillCardReader(
-        read_fn=lambda frame: analyzer.run_ocr(read_card, frame),
-        enabled=(bool((cfg.get("kill_card") or {}).get(
-            "enabled", schema_default("kill_card.enabled")))
-            and not replay_mode and not capture_mode),
-        # ADR 172: each verdict to the round's record, the terrain trial's crashes.
-        on_verdict=lambda verdict: stats_tracker.on_event(
-            "death_card_" + verdict.replace(" ", "_"), time.time()))
-    kill_card.start()
+    # Code Review 019 cycle 19 and ADR 230: the shadow readers on their own threads.
+    kill_card, fast_pullout = _start_shadow_readers(
+        cfg, cap, analyzer, stats_tracker, live=not replay_mode and not capture_mode)
     respawn = RespawnHandler(
         analyzer, ctrl, mission_cfg,
         enemy_presence=enemy_presence, ammo_events=ammo_events,
@@ -2515,6 +2657,7 @@ def main():
                         cycle.rounds, cycle.wait_s, FINISH_ROUND_THEN_EXIT)
                 if new_game_state == GameState.GAME_END_B:
                     game_end_b_since = time.time()
+                    game_end_b_wait_noted = False
                     # GAME_END_B is not a respawn flow; clear the respawn latch
                     # and any pending alive event so the match-end click-through
                     # cannot relaunch a mission.
@@ -2657,13 +2800,23 @@ def main():
             if waiting_fallback.tick(frame, current_game_state):
                 continue
 
-            # GAME_END_B stall guard: if click-to OCR cache gets stuck, force recovery
-            if (current_game_state == GameState.GAME_END_B
-                    and game_end_b_since > 0
-                    and time.time() - game_end_b_since > 30.0):
-                logger.warning("GAME_END_B timeout — click-to OCR may be stuck; forcing recovery to GAME_LOBBY")
-                analyzer.trigger_event("manual_reset")
-                game_end_b_since = 0.0
+            # GAME_END_B stall guard: if click-to OCR cache gets stuck, force recovery.
+            # ADR 217: not while the end-of-round click-through still runs, up to a hard limit.
+            if current_game_state == GameState.GAME_END_B and game_end_b_since > 0:
+                waited = time.time() - game_end_b_since
+                watching = click_through.alive()
+                if _game_end_b_overdue(waited, watching):
+                    logger.warning(
+                        "GAME_END_B timeout — click-to OCR may be stuck; forcing recovery to "
+                        "GAME_LOBBY%s", f" (the click-through still running after {waited:.0f}s, "
+                        "ADR 217)" if watching else "")
+                    analyzer.trigger_event("manual_reset")
+                    game_end_b_since = 0.0
+                elif watching and waited > GAME_END_B_STALL_S and not game_end_b_wait_noted:
+                    game_end_b_wait_noted = True
+                    logger.info("GAME_END_B for %.0fs: the end-of-round click-through is still "
+                                "running, so the stall guard waits for it, up to %.0fs (ADR 217)",
+                                waited, GAME_END_B_HARD_LIMIT_S)
 
             # GAME_STARTING_STALLED guard: re-enter GAME_UNKNOWN after a short hold so
             # the unknown-state classifier can route to lobby or battle from live screen state.
@@ -2871,8 +3024,10 @@ def main():
         # emit-before-cleanup rule as the shadow summary above.
         dropout_summary = analyzer.health_dropout_summary()
         logger.info("Health dropout histogram (ADR 080): %s", json.dumps(dropout_summary))
-        # Code Review 019 cycle 19: the session's DEATH CARDS line, before cleanup.
+        # Code Review 019 cycle 19 and ADR 230: the shadow readers' last lines, before cleanup.
         kill_card.stop()
+        if fast_pullout is not None:
+            fast_pullout.stop()
         # ADR 099: a first Backspace ends the session but leaves MetalStorm up so
         # the operator can keep flying by hand. The hotkey hooks must therefore
         # survive cleanup(), or the second press has nothing listening for it.
@@ -2912,6 +3067,8 @@ def main():
         # inject a release into a display that is being torn down.
         if stuck_modifier_guard is not None:
             stuck_modifier_guard.stop()
+        if window_frame_guard is not None:
+            window_frame_guard.stop()
         if present_copy_guard is not None:
             present_copy_guard.stop()
         if nested_size_guard is not None:

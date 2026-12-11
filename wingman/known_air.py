@@ -13,12 +13,13 @@ air** (Design 017):
 
 Neither counts a point the map's mesh puts inside the ground.
 
-Among the manoeuvres the mesh calls clear for the way-out horizon, the one with the most seconds
-in known-good air is flown, ties going to the one that reaches it first, then to the one that
-turns least. Holding course is a candidate: when it is clear and stays in known-good air at least
-as long as any manoeuvre, nothing is flown. When no clear manoeuvre reaches `min_known_s` of
-known-good air, the escape flies what the map arm flies today (ADR 174): the mesh's own way out,
-which is the climb when nothing beats holding course.
+Among the paths the mesh calls clear for the way-out horizon, holding course among them, the one
+with the most seconds in known-good air is flown (ADR 214 D2). Ties go to the one that reaches
+known-good air first, then to the earlier in the map arm's order: holding course, climb, left,
+right, then the climbing turns. So a manoeuvre with as much known-good air as holding course, but
+reached sooner, is flown. When holding course wins, nothing is flown. When no clear path reaches
+`min_known_s` of known-good air, the escape flies what the map arm flies today (ADR 174): the
+mesh's own way out, which is the climb when nothing beats holding course.
 
 The escape is triggered by the measured warning (`ttc_y` or `ttc_m` at or under `warn_s`; before
 88% of December's crashes, on about 14% of ticks with a fix) or by whatever would start the map

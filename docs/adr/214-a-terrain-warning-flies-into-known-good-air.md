@@ -6,6 +6,14 @@
 
 ## Decision
 
+**Verdict, 2026-12-10: the arm is off (`terrain_service.known_air.share` 0), by Validation 5.**
+
+Over 13 sessions (276 rounds, 2026-12-08 21:49 to 2026-12-10 06:03), escape rounds scored 88 a round
+less than control rounds within sessions (p 0.022, two-sided, from shuffles of the arm labels among
+each session's rounds). Crash deaths were 0.18 a round fewer, and that is not significant (p 0.135).
+The rows are in [Performance 012](../performance/012-the-known-air-trial-by-round.md). The decision
+below is kept as the record of what flew.
+
 Operator, 2026-12-08: the next high-value item is terrain avoidance, by flying the golden paths
 and known-good air. The operator then chose, with `/proceed`, to let the escape break
 [ADR 181](181-the-chase-stays-on-its-target-through-missile-and-terrain-warnings.md)'s target
@@ -144,3 +152,22 @@ Sessions and an offline preview are tracked in
    rounds a day.
 5. **Score and re-arms by arm.** The arm goes off if it lowers score or re-arms at p under 0.05.
    Like ADR 206, it is judged by rounds within sessions.
+
+   **Met on 2026-12-10 for score: the arm goes off.** The read was by rounds within sessions over 13
+   sessions (276 rounds: 126 escape, 150 control), to 06:03:
+
+   | Per round | escape | control | Escape minus control, within sessions | p |
+   |---|---|---|---|---|
+   | Score | 513 | 580 | −88 | 0.022 |
+   | Re-arms | 0.27 | 0.37 | −0.11 | 0.117 |
+   | Kills | 2.92 | 3.16 | −0.34 | 0.098 |
+   | Deaths | 3.64 | 3.63 | +0.10 | 0.587 |
+   | Crash deaths | 0.75 | 0.97 | −0.18 | 0.135 |
+
+   - **Not one session.** Escape lost on score in 8 of the 13 sessions. The ten-session read to
+     00:43 gave −40 (p 0.323). The three sessions since, all `make r3` (acct3, F-14), lost by 202,
+     336 and 335.
+   - **The crash advantage faded.** Validation 4's 0.27 fewer crash deaths a round (p 0.040) became
+     0.18 (p 0.135).
+   - **The config is `known_air: {share: 0.0}`.** `tests/test_known_air.py` pins it: no round is drawn
+     or tagged, and ADR 174's way out flies in every round.

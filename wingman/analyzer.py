@@ -23,6 +23,7 @@ from .gun_heat import GunHeatReader
 from .special_weapon import SpecialWeaponReader
 from .panel_read_watch import PanelReadWatch
 from .weapon_name import SelectedWeapon, WeaponNameReader, classify
+from .suppressed import log_suppressed
 from .telemetry import TelemetryProcessor, pitch_band_from_angle_deg
 # CR-018-15: the FSM vocabulary lives in the leaf module .state, so code that
 # needs only these names does not import EasyOCR through this module. Every
@@ -1758,6 +1759,17 @@ class GameStateAnalyzer:
         self._telemetry_frame_ts = 0.0
         self._telemetry_tick_counter = 0
         self._telemetry_every_n_ticks = max(1, int(_telemetry_cfg.get("ocr_every_n_ticks", 2)))
+        # ADR 225 (shadow): the glyph-template reader reads every crop the OCR
+        # reads, on the same pool thread once the OCR is done, and logs how the
+        # two compare. Nothing reads its values.
+        self._glyph_shadow = None
+        if _telemetry_cfg.get("glyph_shadow", schema_default("telemetry.glyph_shadow")):
+            try:
+                from .hud_digits import GlyphShadow
+                shadow = GlyphShadow(on_disagree=self._save_glyph_disagreement)
+                self._glyph_shadow = shadow if shadow.ready else None
+            except Exception as exc:  # noqa: BLE001 - a shadow never stops the analyzer
+                log_suppressed(logger, "hud_glyph_shadow_init", exc)
 
         # Static frame detection: two consecutive identical incoming_region frames → GAME_END
 
@@ -2186,6 +2198,39 @@ class GameStateAnalyzer:
         fut = executor.submit(_process_telemetry_region, telemetry_frame)
         self._telemetry_future = fut
         fut.add_done_callback(self._on_telemetry_done)
+        if self._glyph_shadow is not None:
+            # After the harvest, so the reading reaches the filter first.
+            fut.add_done_callback(
+                lambda f, crop=telemetry_frame: self._glyph_shadow_compare(f, crop))
+
+    _GLYPH_SAVES_PER_SESSION = 40
+    _glyph_saves = 0
+
+    def _save_glyph_disagreement(self, crop, glyph, ocr) -> None:
+        """ADR 225: save a crop the glyph reader and the OCR read differently,
+        named by both readings, at most 40 a session, under the capture budget."""
+        if self._glyph_saves >= self._GLYPH_SAVES_PER_SESSION:
+            return
+        self._glyph_saves += 1
+        from . import capture_budget
+        out = Path("test_screenshots/hud_digits")
+        if not capture_budget.admit(out, "HUDDIGITS disagreement"):
+            return
+        out.mkdir(parents=True, exist_ok=True)
+        name = "%s_glyph%s_%s_ocr%s_%s.png" % (
+            time.strftime("%Y%m%d_%H%M%S"), *glyph, *ocr)
+        cv2.imwrite(str(out / name), crop)
+
+    def _glyph_shadow_compare(self, fut, crop) -> None:
+        """ADR 225: the glyph reader on the crop this OCR pass read."""
+        shadow = self._glyph_shadow
+        if shadow is None or fut.cancelled() or fut.exception(timeout=0) is not None:
+            return
+        try:
+            speed, altitude, _ocr_s = fut.result(timeout=0)
+            shadow.compare(crop, speed, altitude)
+        except Exception as exc:  # noqa: BLE001 - a shadow never stops the analyzer
+            log_suppressed(logger, "hud_glyph_shadow", exc)
 
     def _on_telemetry_done(self, fut) -> None:
         """Done-callback of a telemetry OCR pass: harvest it now."""
@@ -5765,6 +5810,26 @@ class GameStateAnalyzer:
             logger.warning("Analyzer: Event refresh scan failed: %s", e)
             return False
 
+    def invite_dialog_shown(self, frame) -> "bool | None":
+        """Whether a party-invite dialog is on `frame`, read as the quick-scan reads it.
+
+        None when the frame or the read failed, so a caller cannot take a failed
+        read for a closed dialog. On 2026-12-10 at 07:11:45 an ACCEPT click did not
+        close the dialog, and the log said "accepted" anyway.
+        """
+        executor = self.ocr_executor
+        if executor is None or frame is None or "INVITED" not in self.crops:
+            return None
+        try:
+            crop = self.crops["INVITED"]
+            detected, _, _text = executor.submit(
+                _process_text_region, _crop_for_ocr(frame, crop[:4]), crop.text or []
+            ).result(timeout=30)
+            return bool(detected)
+        except Exception as e:
+            logger.warning("Analyzer: invite dialog read failed: %s: %s", type(e).__name__, e)
+            return None
+
     def scan_region_for_play_button(self, frame) -> "str | None":
         """Scan PLAY, READY, and UNREADY crops in parallel.
 
@@ -5812,13 +5877,18 @@ class GameStateAnalyzer:
             logger.warning("Analyzer: Play button scan failed: %s", e)
             return None
 
-    def read_after_round(self, frame) -> frozenset:
+    def read_after_round(self, frame) -> "frozenset | None":
         """ADR 209: the names of the `AFTER_ROUND_CROPS` a frame shows, read in
         one parallel batch. No side effects: the lobby scan does its own reads
-        of the lobby buttons, with their bookkeeping, once the lobby is up."""
+        of the lobby buttons, with their bookkeeping, once the lobby is up.
+
+        None when the frame could not be read (no OCR pool, no frame, a read
+        that failed or timed out), as against an empty set for a frame read
+        that shows none of the crops. ADR 217 (CR-020-03): the end-of-round
+        watcher clicks the reward summary only on reads that succeeded."""
         executor = self.ocr_executor
         if executor is None or frame is None:
-            return frozenset()
+            return None
         try:
             futures = {
                 crop: executor.submit(_process_text_region,
@@ -5829,7 +5899,7 @@ class GameStateAnalyzer:
             return frozenset(crop for crop, fut in futures.items() if fut.result(timeout=30)[0])
         except Exception as e:
             logger.warning("Analyzer: after-round read failed: %s", e)
-            return frozenset()
+            return None
 
     def lobby_button_lit(self, frame, crop: str) -> bool:
         """ADR 209 D5: whether the PLAY or READY button in `frame` is lit. A

@@ -142,7 +142,10 @@ def register_hotkeys(ctrl, keyboard_module) -> None:
             def start_j20_mission(_e):
                 # Our own game_starting-loop presses echo back through
                 # XRecord — recognize them by the programmatic bracket +
-                # release grace, NOT by FSM state.
+                # release grace, NOT by FSM state. Since ADR 212 the key is
+                # Home, which wingman never presses, so this cannot match
+                # today; it stays for a rebinding to a key wingman presses
+                # (CR-020-09).
                 with ctrl._programmatic_key_lock:
                     if (ctrl._programmatic_key_counts.get(MISSION_J20_KEY, 0) > 0
                             or time.time() < ctrl._prog_release_grace_until.get(

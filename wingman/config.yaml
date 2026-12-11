@@ -23,6 +23,11 @@ nested:
   # operator Alt+Tabs away, and the game then reads the next Enter as Alt+Enter
   # and drops to a framed window that shifts every crop.
   release_stuck_modifiers: true
+  # ADR 220: send Alt+Enter when the game window grows a frame (larger than the
+  # Wine desktop on two reads in a row). Catches what ADR 157 cannot see: an
+  # Alt+Tab away and back inside 1.5 s still leaves Wine believing Alt is
+  # down, and the next Enter frames the window (2026-12-09, Anomaly 010).
+  repair_window_frame: true
   # ADR 099 V3: the nested display is a window on the desktop, and while the
   # desktop is not drawing it (covered, minimised, another workspace) the game
   # falls to one frame a second: measured 2026-10-04, covered by a
@@ -36,6 +41,12 @@ nested:
   # grab fails: 2026-10-25, 3 pixels lost, ten minutes blind (Anomaly
   # 015). true sets the screen back to `size` within a second of it shrinking.
   restore_size: true
+  # ADR 226: every thread grab (the pursuit's six a second among them)
+  # opens and closes its own X connection. true serves them from one thread over
+  # one connection, falling back to a connection of its own when that thread
+  # does not answer within 1 s. Off until a session confirms the frames are as
+  # fresh: compare the CAPTURE lines' repeat share with this off and on.
+  shared_grab: false
 
 # Design 011 (ACS Mode), step 1: which weapon-employment tactic the active
 # airframe supports. Read once at startup into AnalyzerSnapshot.has_padlock.
@@ -485,11 +496,17 @@ crops:
   # same at 18:35 ('+225TOKENDOOUBIERS'). Every card label starts with "+N", so
   # '+' catches the next reward type too: on 170 archived lobby, popup and
   # blackout frames this crop read a '+' only on crate cards (11 frames).
+  # UPGRADE, and the crop taller (0.3425 to 0.375): a jet-parts card puts the jet's
+  # name first and "READY TO UPGRADE! +75" on the line below, so the old strip read
+  # nothing. An "F-35 Lightning" card stranded the lobby until the 900 s liveness
+  # limit on 2026-12-10 09:00 (acct1). The taller crop reads it as
+  # 'LIGHTNINGREADYTOUPGRADEI+75', still reads the four earlier cards, and fired on
+  # no other archived lobby, invite, end-of-round or blackout frame.
   STALL_PARTS_CRATE:
     coords:
     - [0.0901, 0.325]
-    - [0.2641, 0.3425]
-    text: [PARTS, UNIVERSAL, SILVER, IDEAL, MANEUVER, TOKEN, '+']
+    - [0.2641, 0.375]
+    text: [PARTS, UNIVERSAL, SILVER, IDEAL, MANEUVER, TOKEN, UPGRADE, '+']
   STALL_PARTS_CRATE_DISMISS:
     coords:
     - [0.6365, 0.5608]
@@ -1096,23 +1113,16 @@ behavior_tree:
   # ADR 128 / FR-008: hold the afterburner while a missile is inbound, until
   # incoming has not been seen for afterburner_clear_s. Flares change what the
   # missile is tracking; speed changes whether it can still reach the aircraft.
-  # ADR 163: pursuit_share is the part of the engagements inside a pursuit that
-  # get the ADR 070 evade, the pursuit yielding to it. Drawn per engagement, with
-  # ADR 164's flare roll in both arms, the evade arm survived 61% against the
-  # control arm's 85% (V3, 2026-10-27), and the share went to 0. ADR 165: the
-  # arm is now drawn once per ROUND, so the session summary can set each arm's
-  # score and K/D/A per round beside its engagement survival ("pursuit trial");
-  # after share 0, assists per round fell on both accounts measured. 0.5 runs
-  # that trial; 0 is no evade inside a pursuit. 0 from 2026-11-04 (ADR 165
-  # V3): over 848 read rounds the evade arm scored 382 a round against 398 and
-  # trailed on kills, deaths and assists, and survived 64% of engagements
-  # against 69% (z 3.5).
+  # ADR 227: no evade starts inside a pursuit. The trial of ADR 163 and ADR 165
+  # closed at share 0 on 2026-11-04 (the evade arm lost on score, K/D/A and
+  # survival) and its code is gone. An evade the tree started still flies on
+  # into a pursuit, which yields to it.
   # FR-011 / ADR 164: every alert also holds roll-right, a barrel roll that leaves
   # the flight path alone, until flare_roll_after_s after the burst's last flare
   # (the operator's 2 s); a fault cap at flare_roll_max_s. Independent of enabled.
   missile_evade: {afterburner_clear_s: 4.0, afterburner_max_s: 20.0,
     enabled: true, clear_seconds: 3.0, min_clear_samples: 2, max_manoeuvre_s: 6.0,
-    max_hold_s: 15.0, pitch_down: false, pursuit_share: 0.0,
+    max_hold_s: 15.0, pitch_down: false,
     flare_roll_after_s: 2.0, flare_roll_max_s: 15.0}
   # ADR 134 D8: a real hysteresis band, not one shared threshold. Burn from
   # wherever fuel is down to min_fuel_pct, then let it recharge (ADR 075) up
@@ -1285,8 +1295,12 @@ behavior_tree:
     # does not break off a resupply approach (the pull-out's break under 300 m still
     # does). Over 340 such overrides (2026-10-26 to 11-04) a crash followed within
     # 12 s 13.5% of the time and 48% rearmed anyway. 0 turns the trial off.
+    # ADR 221 (2026-12-09): the share follows score per round, compared within sessions
+    # (scripts/trial-shares.py writes test_screenshots/trials/agree_resupply.json after each
+    # session; resupply_holdoff_share is the fallback). Over 356 sessions the holdoff arm
+    # crashed 9% more a round and scored 14 more (P 0.939 that it scores more).
     warning_agreement: {enabled: true, shadow: false, window_s: 1.0, hold_s: 3.0,
-      resupply_holdoff_share: 0.5}
+      resupply_holdoff_share: 0.5, resupply_holdoff_allocation: thompson}
     # Code Review 019 cycle 32 (HLDD 001 part 2): the emergency climb starts when a
     # pull-out started reaction_s from now would bottom out under floor_m, from the
     # raw altitude, speed and path and the nose-up rates measured in cycle 21. Over
@@ -1299,8 +1313,18 @@ behavior_tree:
     # hold-off, as two agreeing warnings do: over 401 missions the hold-off acted
     # within 10 s before 55% of the crashes, and alarms under 300 m during it were
     # followed by a crash 24% of the time, 1.0 a mission.
+    # ADR 222 (Anomaly 021): the HUD altitude is mesh y, so over high rock the 300 m
+    # floor lies under the ground. In December 57% of crashes came over rock above
+    # 300 m, and there the bypass fired 3 s or more ahead of 11% of those the chase
+    # held. In rock_share of the rounds it also breaks the hold when the tree's lowest
+    # point lies under the rock under the latest fix plus rock_margin_m (39% of them,
+    # at 4.0 episodes a round against 1.8). Judged on score within sessions.
+    # ADR 230: fast_shadow runs the same check on every new picture, read by glyph
+    # (ADR 225) a few times a second, with fast_reaction_s for the reaction. It is in
+    # shadow: it logs FASTPULLOUT lines, and scripts/fast-pullout-lead.py scores them.
     pullout: {enabled: true, shadow: false, floor_m: 600, reaction_s: 2.0,
-      bypass_holdoff_below_m: 300}
+      bypass_holdoff_below_m: 300, rock_share: 0.5, rock_margin_m: 150, rock_max_age_s: 3.0,
+      fast_shadow: true, fast_reaction_s: 0.75}
   # HLDD 013 Phase 1: wires the existing, already-selected TACTIC_ATTACK_SUPPORT
   # fallback slot to the existing boundary reading — roll away from the nearest
   # map edge on ticks where nothing else steers at all. Ships shadow-only
@@ -2681,6 +2705,10 @@ telemetry:
   # triggers, 2026-10-18/19), 1.1 s of it a finished reading waiting for the next
   # tick. Live runs only; 0 turns it off.
   bt_wait_s: 0.75
+  # ADR 225 (shadow): the glyph-template reader (wingman/hud_digits.py) reads every
+  # crop the OCR reads, about 1 ms on the same pool thread, and logs HUDDIGITS:
+  # agreement every 10 minutes. Nothing steers on it.
+  glyph_shadow: true
   eject_closed_loop: {enabled: true, check_interval_s: 1.5, confirm_consecutive: 2,
     legacy_nose_hold_s: 5.0, over_rotation_after_s: 6.0, target_dive_angle_deg: 65.0,
     dive_angle_floor_deg: 55.0, descent_target_mps: 100.0, descent_floor_mps: 50.0,
@@ -2698,6 +2726,16 @@ terrain_service:
   # ADR 215 (2026-12-09): the air under an overhang is air, not rock. Crucible's rim: 33 of
   # 183 crashes in six days came within 6 s of a fix under it, read as inside_ground.
   overhangs: true
+  # ADR 219 (2026-12-09): after 8 weak matches in a row on the lobby's map, the minimap names the
+  # map, and the rest of the battle is read on it. A round started across the :00/:30 rotation
+  # flies the new map under the old name: 48 of 1,417 December rounds read weak all round, 34 of
+  # them among the 103 started within a minute of the turnover (Anomaly 019). 0 is off.
+  reidentify_after_weak: 8
+  # ADR 223 (2026-12-10): ADR 174's map warning draws its rounds at the share scripts/trial-shares.py
+  # writes from score per round after each session (test_screenshots/trials/map_warning.json;
+  # trial_share is the fallback). Over 331 sessions the map arm scored 19.6 a round less than control
+  # within sessions (P(map scores more) 0.021) and crashed 6.6% less (P 0.992).
+  trial_allocation: thompson
   # Design 020 Phase 7 (ADR 176, shadow): the chase's own pitch and roll command projected
   # through the height map on every steering tick, logged as STEERGUARD:. Flies nothing yet.
   steer_guard: {enabled: true, pitch_deg_s: 10, turn_deg_s: 12, decide_s: 3.0, max_fix_age_s: 2.0}
@@ -2735,7 +2773,10 @@ terrain_service:
   # record and the golden paths' corridors. Drawn per round (`known_air` tag). In `escape` rounds
   # it replaces ADR 174's way out, falls back to it where no way out reaches known-good air, and
   # holds the airframe from the chase (ADR 181 included) for hold_s. share 0 is off.
-  known_air: {share: 0.5}
+  # ADR 214 Validation 5 (2026-12-10): off. Over 13 sessions (276 rounds, 2026-12-08 21:49 to
+  # 2026-12-10 06:03) the escape scored 88 a round less than control within sessions (p 0.022,
+  # two-sided); its 0.18 fewer crash deaths a round were not significant (p 0.135).
+  known_air: {share: 0.0}
   # The game's map names (MATCH:) to their data. ICEBOUND = arctic-3 and STORMBREAK =
   # seastacks are inferred from the minimaps; a wrong pairing shows as weak-match fixes.
   # Variants share their day geometry (measured: under 0.02% of cells differ); ICEBOUND

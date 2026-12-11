@@ -152,6 +152,54 @@ def test_the_second_reveal_click_runs_wherever_the_first_could():
     assert "!= GameState.GAME_LOBBY" not in body
 
 
+
+def test_the_second_reveal_click_looks_for_the_lobby_first():
+    """ADR 217 (CR-020-03): the blind second click, 3 s after REVEAL ALL, landed on
+    the lobby's mode tile above PLAY on 2026-12-04 at 15:57."""
+    src = Path("wingman/main.py").read_text(encoding="utf-8")
+    body = src[src.index("def _reveal_all_second_click"):]
+    body = body[:body.index("threading.Thread(target=_reveal_all_second_click")]
+    assert body.index("_lobby_on_screen(cap, analyzer, logger)") < body.index("ctrl.click_crop(")
+
+
+class _Cap:
+    def __init__(self, frame=None, error=None):
+        self.frame, self.error = frame, error
+
+    def grab_from_thread(self):
+        if self.error is not None:
+            raise self.error
+        return self.frame
+
+
+class _Reader:
+    def __init__(self, seen):
+        self.seen = seen
+
+    def read_after_round(self, _frame):
+        return self.seen
+
+
+def test_the_lobby_check_names_the_lobby_buttons_it_sees():
+    import logging
+    from wingman.main import _lobby_on_screen
+    seen = _lobby_on_screen(_Cap(frame=object()), _Reader(frozenset({"PLAY", "REVEAL_ALL"})),
+                            logging.getLogger("test"))
+    assert seen == frozenset({"PLAY"})
+
+
+def test_the_lobby_check_without_a_reading_is_no_evidence():
+    """A failed grab or read leaves the click to go out, as before ADR 217."""
+    import logging
+    from wingman.main import _lobby_on_screen
+    log = logging.getLogger("test")
+    assert _lobby_on_screen(_Cap(frame=None), _Reader(frozenset({"PLAY"})), log) == frozenset()
+    assert _lobby_on_screen(_Cap(frame=object()), _Reader(None), log) == frozenset()
+    assert _lobby_on_screen(_Cap(error=RuntimeError("gone")), _Reader(frozenset({"PLAY"})),
+                            log) == frozenset()
+    assert _lobby_on_screen(_Cap(frame=object()), _Reader(frozenset()), log) == frozenset()
+
+
 def test_a_collect_miss_saves_its_frame_once(tmp_path, monkeypatch):
     """ADR 196 D9: 2026-11-20 06:33:33, COLLECT read with no button found and
     no frame to say why. The miss frame is now kept, once per 10 minutes."""

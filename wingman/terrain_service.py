@@ -30,6 +30,7 @@ import logging
 import math
 import os
 import random
+import threading
 import time
 from dataclasses import dataclass
 
@@ -37,6 +38,7 @@ import cv2
 import numpy as np
 
 from . import round_trial
+from .airspace import INSIDE_GROUND_M
 from .config_schema import schema_default
 
 logger = logging.getLogger(__name__)
@@ -197,17 +199,24 @@ class _MapData:
                 return y - margin < self.floor[ij] or y + margin > c
         return True
 
-    def inside(self, x: float, z: float, y: float, tol: float = 30.0) -> bool:
+    def inside(self, x: float, z: float, y: float, tol: float = INSIDE_GROUND_M) -> bool:
         """Whether height y is `tol` or more under the top surface at (x, z) and outside an
         overhang's free gap: a fix off at a cliff or a stale altitude, not a real state
-        (airspace.HeightMap.inside agrees)."""
+        (airspace.HeightMap.inside agrees). The gap has the tolerance at both ends (CR-020-01):
+        a lagging fix or altitude puts a climb a few metres into the underside, as it puts a
+        descent a few metres into the floor or the top, and none of them is a fault."""
         ij = self._cell(x, z)
         if ij is None:
             return y < self._off_map - tol
         if y >= self.top[ij] - tol:
             return False
+        return not self.in_gap(x, z, y, tol)
+
+    def in_gap(self, x: float, z: float, y: float, tol: float = INSIDE_GROUND_M) -> bool:
+        """ADR 215: whether height y lies in an overhang's free gap at (x, z), `tol` either side
+        of its floor and its underside (CR-020-01)."""
         gap = self.gap(x, z)
-        return not (gap is not None and gap[0] - tol <= y <= gap[1])
+        return gap is not None and gap[0] - tol <= y <= gap[1] + tol
 
 
 class TerrainService:
@@ -262,9 +271,52 @@ class TerrainService:
         self._ident: "str | None" = None
         self._ident_votes: list = []
         self._ident_tries = 0
+        # ADR 219: weak matches in a row on the map being read, and the map the minimap named in
+        # place of the lobby's for this battle.
+        self._reidentify_after = int(get("reidentify_after_weak"))
+        self._weak_run = 0
+        self._renamed: "str | None" = None
+        # ADR 219: the maps identify() searches, loaded off the main loop (start_preload). Set
+        # when the loads are in; the thread hands them over in _preloaded.
+        self._preload: "threading.Event | None" = None
+        self._preloaded: dict = {}
 
     def has_map(self, map_name: "str | None") -> bool:
         return map_name is not None and map_name in self._maps
+
+    def map_for(self, named: "str | None", crop: np.ndarray, north_bearing: "float | None") -> "str | None":
+        """The map to read this tick: the lobby's name; the one the minimap names when the lobby
+        named none with data (Design 020, 2026-11-27); or, after `reidentify_after_weak` weak
+        matches in a row on the lobby's map, the one the minimap names in its place (ADR 219).
+
+        The game turns its map rotation over at :00 and :30. A round that starts across the
+        turnover flies the new map under the lobby's old name: in December 48 of 1,417 rounds
+        read weak all round, 34 of them among the 103 that started within a minute of the
+        turnover, and each of the 46 with a round after it was named differently from that
+        round (Anomaly 019). Once named, the map holds for the battle. A name sharing the lobby
+        map's minimap texture is the lobby's map: identify cannot tell them apart, and the
+        lobby's name is the more specific (Icebound Snow has its own height map). None when
+        there is no map to read."""
+        if self._renamed is not None:
+            return self._renamed
+        if not self.has_map(named):
+            return self.identify(crop, north_bearing)
+        if self._reidentify_after <= 0 or self._weak_run < self._reidentify_after:
+            return named
+        found = self.identify(crop, north_bearing, REIDENT_MAX_TRIES)
+        if found is None or self._same_texture(found, named):
+            return named
+        logger.info("TERRAIN: the minimap shows %s, not the lobby's %s, after %d weak matches in a "
+                    "row: the rest of the battle is read on %s (ADR 219)", found, named,
+                    self._weak_run, found)
+        self._renamed, self._weak_run = found, 0
+        return found
+
+    def _same_texture(self, a: str, b: str) -> bool:
+        """Whether two map names read the same minimap texture: a lighting variant and its map, or
+        Icebound and Icebound Snow, whose height maps differ."""
+        ea, eb = self._maps.get(a) or {}, self._maps.get(b) or {}
+        return ea.get("minimap") == eb.get("minimap")
 
     def new_round(self) -> "str | None":
         """ADR 174: draw this round's arm, `map` or `control`; None while the trial is off."""
@@ -286,17 +338,74 @@ class TerrainService:
         return self.arm == "map"
 
     def _data(self, map_name: str) -> "_MapData | None":
+        self._adopt_preload()
         if map_name not in self._loaded:
-            entry = self._maps.get(map_name) or {}
-            try:
-                self._loaded[map_name] = _MapData(str(entry.get("minimap")), str(entry.get("height")),
-                                                  self._overhangs)
-                logger.info("TERRAIN: loaded %s (%s)", map_name, os.path.dirname(str(entry.get("height"))))
-            except Exception as exc:
-                logger.warning("TERRAIN: no data for %s (%s); answering nothing on this map",
-                               map_name, exc)
-                self._loaded[map_name] = None
+            self._loaded[map_name] = self._load(map_name)
         return self._loaded[map_name]
+
+    def _load(self, map_name: str) -> "_MapData | None":
+        """One map's data from disk, or None when it cannot be read. Touches no shared state, so
+        the preload thread calls it too (ADR 219)."""
+        entry = self._maps.get(map_name) or {}
+        try:
+            data = _MapData(str(entry.get("minimap")), str(entry.get("height")), self._overhangs)
+        except Exception as exc:
+            logger.warning("TERRAIN: no data for %s (%s); answering nothing on this map",
+                           map_name, exc)
+            return None
+        logger.info("TERRAIN: loaded %s (%s)", map_name, os.path.dirname(str(entry.get("height"))))
+        return data
+
+    def _ident_names(self) -> list:
+        """One map name for each texture identify() searches: lighting variants share theirs."""
+        names, seen = [], set()
+        for name, entry in self._maps.items():
+            key = (entry.get("minimap"), entry.get("mpp_at_320px") or self._mpp_ref)
+            if key not in seen:
+                seen.add(key)
+                names.append(name)
+        return names
+
+    def start_preload(self) -> "threading.Thread | None":
+        """ADR 219: load the maps identify() searches on a background thread, so that its first
+        try in a battle costs the searches and not the loads. On the main loop the first try took
+        2.7 s on VEDA, nearly all of it decoding the seven textures, and peak memory rose 473 MB:
+        a stall in the middle of a battle. Started with the session, the loads are in long before
+        its first battle, and identify() spends no try until they are. Only while
+        reidentify_after_weak is on, so that off nothing changes. A one-shot daemon thread that
+        ends within seconds; the main loop alone writes the loaded maps, when it takes them over."""
+        if not self.enabled or self._reidentify_after <= 0 or self._preload is not None:
+            return None
+        names = self._ident_names()
+        if not names:
+            return None
+        done = threading.Event()
+        self._preload = done
+
+        def run() -> None:
+            loaded: dict = {}
+            t0 = time.monotonic()
+            try:
+                for name in names:
+                    loaded[name] = self._load(name)
+            finally:
+                self._preloaded = loaded
+                done.set()
+            logger.info("TERRAIN: %d of %d maps loaded for identify in %.1f s, off the main loop "
+                        "(ADR 219)", sum(d is not None for d in loaded.values()), len(names),
+                        time.monotonic() - t0)
+
+        thread = threading.Thread(target=run, name="terrain-preload", daemon=True)
+        thread.start()
+        return thread
+
+    def _adopt_preload(self) -> None:
+        """ADR 219: the background loads, once in, join the main loop's own; a map the main loop
+        loaded meanwhile keeps its own copy."""
+        if self._preload is not None and self._preload.is_set() and self._preloaded:
+            for name, data in self._preloaded.items():
+                self._loaded.setdefault(name, data)
+            self._preloaded = {}
 
     def _mask(self, h: int, w: int):
         key = (h, w)
@@ -362,10 +471,13 @@ class TerrainService:
         return tpl, msk, mpp, half, padded
 
     def reset_identity(self) -> None:
-        """A new battle: the map identified from the minimap is forgotten."""
+        """A new battle: the map identified from the minimap is forgotten, with the map named in
+        place of the lobby's and the run of weak matches (ADR 219)."""
         self._ident, self._ident_votes, self._ident_tries = None, [], 0
+        self._renamed, self._weak_run = None, 0
 
-    def identify(self, crop: np.ndarray, north_bearing: "float | None") -> "str | None":
+    def identify(self, crop: np.ndarray, north_bearing: "float | None",
+                 max_tries: "int | None" = None) -> "str | None":
         """The map the minimap shows, when the lobby never named it; None until two tries agree.
 
         A session started into a match already loading goes from GAME_UNKNOWN straight to battle
@@ -374,21 +486,20 @@ class TerrainService:
         texture is searched whole once (lighting variants share theirs); the best must fix at
         min_score and min_gap and beat the next map by IDENT_MARGIN, and two tries in a row must
         agree. At most IDENT_MAX_TRIES tries a battle, so a map without data costs a few searches,
-        not one every tick."""
+        not one every tick; `max_tries` sets another limit (ADR 219's REIDENT_MAX_TRIES)."""
         if self._ident is not None:
             return self._ident
-        if self._ident_tries >= IDENT_MAX_TRIES or crop is None or north_bearing is None:
+        limit = IDENT_MAX_TRIES if max_tries is None else max_tries
+        if self._ident_tries >= limit or crop is None or north_bearing is None:
             return None
+        if self._preload is not None and not self._preload.is_set():
+            return None          # ADR 219: the maps are still loading off the main loop; not a try
         self._ident_tries += 1
         # Naming the map needs no fine position: the search runs at IDENT_SCALE of the crop's
         # resolution, about 1/IDENT_SCALE**4 of the work. Full size cost 1.3 s a try on VEDA.
         small = cv2.resize(crop, None, fx=IDENT_SCALE, fy=IDENT_SCALE, interpolation=cv2.INTER_AREA)
-        scores, seen = [], set()
-        for name, entry in self._maps.items():
-            key = (entry.get("minimap"), entry.get("mpp_at_320px") or self._mpp_ref)
-            if key in seen:
-                continue
-            seen.add(key)
+        scores = []
+        for name in self._ident_names():
             prepared = self._prepare(name, small, north_bearing)
             if prepared is None:
                 continue
@@ -460,7 +571,9 @@ class TerrainService:
             return TerrainReading(None, "no-compass")
         fix = self.fix(map_name, crop, north_bearing, now)
         if fix is None:
+            self._weak_run += 1                       # ADR 219: map_for counts these
             return TerrainReading(None, "weak-match")
+        self._weak_run = 0
         prev, self._last_fix = self._last_fix, fix
         data = self._data(map_name)
         ground = data.ground(fix.x, fix.z)
@@ -485,8 +598,7 @@ class TerrainService:
         if data.inside(fix.x, fix.z, float(altitude)):
             return TerrainReading(fix, ground=ground, speed=speed, ttc_y=ttc_y, ttc_m=ttc_m,
                                   inside_ground=True, fix_speed=fix_speed)
-        gap = data.gap(fix.x, fix.z)
-        under = gap is not None and gap[0] - 30.0 <= float(altitude) <= gap[1]
+        under = data.in_gap(fix.x, fix.z, float(altitude))
         # Design 020: decide while there is room to. The way out is worked out whenever the
         # straight path meets the ground within decide_s (offline, 107 crashes: deciding at
         # 5 s found a clear way out for 62, at 2 s for 12), or the 2 s warning's spread does.
@@ -497,6 +609,26 @@ class TerrainService:
         return TerrainReading(fix, ground=ground, speed=speed, ttc_y=ttc_y, ttc_m=ttc_m,
                               way_out=outs, way_out_best=best, fix_speed=fix_speed,
                               under_overhang=under)
+
+    def rock_under(self, map_name: str, x: float, z: float, altitude: "float | None") -> "float | None":
+        """ADR 222: the rock under the aircraft at (x, z), in mesh metres: an overhang's gap floor
+        when the altitude lies in its gap (with the gap's tolerance), else the top surface. Off
+        the map, and in a cell with no surface (Crucible's opening), the water plane. None with
+        no data for the map.
+
+        None too when the altitude lies inside the rock: that fix is not a real state, and
+        `warns()` and the way out ignore it. Its top reads above the aircraft, so every pull-out
+        would bottom out under it. Over 13 logs, 2026-12-08 to 12-10, such fixes were 1.5% of
+        the readings under the chase hold but 23% of those that met the rock floor."""
+        data = self._data(map_name)
+        if data is None:
+            return None
+        if altitude is not None and data.inside(x, z, float(altitude)):
+            return None
+        gap = data.gap(x, z)
+        if gap is not None and altitude is not None and data.in_gap(x, z, float(altitude)):
+            return gap[0]
+        return data.ground(x, z)
 
     def steer_check(self, pitch: "str | None", roll: "str | None", altitude: "float | None",
                     altitude_rate: "float | None", now: float) -> "SteerVerdict | None":
@@ -567,8 +699,9 @@ class TerrainService:
         x, z = x + vx * age, z + vz * age
         alt = float(altitude)
         gap = data.gap(x, z)
-        # ADR 215: under an overhang the ground below is its floor.
-        in_gap = gap is not None and gap[0] <= alt <= gap[1]
+        # ADR 215: under an overhang the ground below is its floor. In the gap by the same
+        # tolerance `inside` uses (CR-020-10): 10 m under the floor read as 1,300 m under the top.
+        in_gap = data.in_gap(x, z, alt)
         ground = gap[0] if in_gap else data.ground(x, z)
         over = alt - ground
         if data.blocked(x, z, alt, self._clearance):
@@ -589,6 +722,27 @@ class TerrainService:
                                    f"in {s:.1f}s ({off:+.0f} deg)")
         return True, (f"level path clear for {horizon_s:.0f}s, {over:.0f} m over the ground "
                       f"(fix {age:.1f}s old)")
+
+    def ground_ahead(self, now: float, horizon_s: "float | None" = None,
+                     max_fix_age_s: float = 2.0) -> "float | None":
+        """CR-020-05: the highest top surface under the aircraft and along its track for
+        `horizon_s` (`decide_s` when None), from the last fix with a ground speed carried forward
+        to `now`. The ring descent never aims under it. None with no such fix within
+        `max_fix_age_s`, or no map data. An overhang counts by its top, so no descent flies
+        under one."""
+        state = self._steer_state
+        if state is None:
+            return None
+        map_name, t, x, z, vx, vz = state
+        age = now - t
+        if age < 0 or age > max_fix_age_s:
+            return None
+        data = self._data(map_name)
+        if data is None:
+            return None
+        x, z = x + vx * age, z + vz * age
+        steps = max(0, int(round((self._decide_s if horizon_s is None else horizon_s) / 0.1)))
+        return max(data.ground(x + vx * k * 0.1, z + vz * k * 0.1) for k in range(steps + 1))
 
     def action(self, reading: "TerrainReading | None") -> "str | None":
         """ADR 174 revised: what to fly this tick in the `map` arm — "climb", "left", "right", or None.
@@ -705,6 +859,12 @@ WAY_OUT_CANDIDATES = (
 IDENT_MARGIN = 0.10
 IDENT_MAX_TRIES = 6
 IDENT_SCALE = 1.0 / 3.0
+# ADR 219: the tries a battle when the lobby's map reads weak. On the black-box frames of
+# 2026-12-09 04:03 and 04:04 (a blind round's last seconds before two deaths) the minimap named no
+# map for up to 8 s at a time, and at the tick's spacing two agreeing tries came as late as the
+# seventh and the eighth. A try costs about 25 ms once the maps are loaded (start_preload): forty
+# cost about a second, and only in a battle with a run of weak matches.
+REIDENT_MAX_TRIES = 40
 
 
 def _meets_ground(data):

@@ -48,6 +48,11 @@ _APPROVED_SITES = {
         1, "once per session, on the guard's own thread (ADR 162): it polls the "
            "nested screen's size every second, and an Xlib connection is not safe "
            "to share with the injection thread that owns the shared one"),
+    ("window_frame_guard.py", "_open_display"): (
+        1, "once per session, on the guard's own thread (ADR 220): WindowFrameGuard._run "
+           "opens it before its polling loop and closes it in its finally, and start() "
+           "never runs a second thread; an Xlib connection is not safe to share with the "
+           "injection thread that owns the shared one"),
 }
 
 _GUIDANCE = """

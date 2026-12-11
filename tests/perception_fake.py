@@ -98,7 +98,7 @@ class PerceptionFake:
     def offer_lobby_frame(self, frame, clear_retry: bool = False) -> None:
         self.__dict__.setdefault("offered_lobby_frames", []).append((frame, clear_retry))
 
-    def read_after_round(self, frame) -> frozenset:
+    def read_after_round(self, frame) -> "frozenset | None":
         return frozenset()
 
     def lobby_button_lit(self, frame, crop: str) -> bool:

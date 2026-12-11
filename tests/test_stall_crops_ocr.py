@@ -46,6 +46,9 @@ STALL_CASES = [
     ("STALL_PARTS_CRATE",     "STALL_PARTS_CRATE_TOKEN.png", "IDEALMANEUVER"),
     # And a "+225 TOKEN DOUBLERS" card (2026-12-04 18:35, the stuck frame of 18:39:55).
     ("STALL_PARTS_CRATE",     "STALL_PARTS_CRATE_DOUBLERS.png", "+225TOKEN"),
+    # And a jet-parts card, the jet's name over "READY TO UPGRADE! +75" (2026-12-10
+    # 09:00, acct1, the stuck frame of 09:09:19): the crop runs down to that line.
+    ("STALL_PARTS_CRATE",     "STALL_PARTS_CRATE_UPGRADE.png", "UPGRADE"),
     # ADR 196 D9: the daily-reward window's COLLECT row (2026-11-20 02:44).
     ("EVENT_COLLECT",         "EVENT_COLLECT.png",         "COLLECT"),
     # Anomaly 006: the CHOOSE REWARDS overlay. The reference frame is a

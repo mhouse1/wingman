@@ -1,18 +1,10 @@
-"""ADR 163: the missile evade flies through a pursuit.
+"""ADR 163: the pursuit yields to a missile evade that flies through it.
 
-Measured (Research 019, 193 missions): 556 of 559 shoot-downs came inside a pursuit,
-where the behavior tree cannot select the evade (Idle holds GAME_BATTLE_EJECT), so
-the evade ran in 4 of 434 alerted missile kills while flares and the afterburner
-fired on nearly all of them.
-
-What is pinned here, with a REAL Controller, a real pursuit loop and a real evade
-thread:
-- an alert inside a pursuit starts the evade for the evade arm, and not for the
-  control arm, outside a pursuit (the tree's, ADR 070), at share 0, or while the
-  dive recovery flies (ADR 148);
-- an engagement draws its arm once, and an evade that ends while its engagement
-  goes on starts again on the next alert, as the tree re-selects it;
-- a round draws its arm once, logged once, and the next round draws again (ADR 165);
+The in-pursuit evade trial that started the evade from an alert is gone (ADR 227:
+closed at share 0 on 2026-11-04, the evade arm lost on score, kills, deaths,
+assists and survival). An evade the behavior tree started (ADR 070) can still be
+flying when a pursuit begins, so the pursuit's side of the contract stays, pinned
+here with a REAL Controller, a real pursuit loop and a real evade thread:
 - the chase writes neither axis while the evade flies, says so, and steers again
   after it;
 - the roll keys are leased, so the chase releasing its own roll-right does not
@@ -23,11 +15,9 @@ thread:
 """
 
 import logging
-import pathlib
 import threading
 import time
 
-import yaml
 
 import wingman.controller as controller_module
 from wingman.analyzer import GameState
@@ -35,7 +25,6 @@ from wingman.controller import (
     Controller, NOSE_DOWN_KEY, NOSE_UP_KEY, ROLL_LEFT_KEY, ROLL_RIGHT_KEY,
 )
 from wingman.controller_config import ControllerConfig
-from wingman.evade_trial import EvadeTrial
 
 from tests.test_missile_evade import _FakeIncomingAnalyzer, _FakeKeyboard, _releases
 from tests.test_pursuit_recovery import _CLIMB, _Analyzer, _Capture, _Tracker, _wait
@@ -43,15 +32,7 @@ from tests.test_pursuit_recovery import _CLIMB, _Analyzer, _Capture, _Tracker, _
 _STEER_KEYS = {NOSE_UP_KEY, NOSE_DOWN_KEY, ROLL_LEFT_KEY, ROLL_RIGHT_KEY}
 
 
-class _Draws:
-    def __init__(self, *values):
-        self._values = list(values)
-
-    def random(self):
-        return self._values.pop(0)
-
-
-def _ctrl(monkeypatch, share=1.0, max_manoeuvre_s=1.2, analyzer=None, **pursuit_extra):
+def _ctrl(monkeypatch, max_manoeuvre_s=1.2, analyzer=None, **pursuit_extra):
     monkeypatch.setattr(controller_module, "keyboard_module", None)
     return Controller(
         (0, 0, 1920, 1200),
@@ -68,7 +49,7 @@ def _ctrl(monkeypatch, share=1.0, max_manoeuvre_s=1.2, analyzer=None, **pursuit_
                           "search_resume_delay_s": 0.0, "search_resume_centre_delay_s": 0.0,
                           "empty_confirm_reads": 3, "recovery_max_s": 30.0,
                           **pursuit_extra},
-            missile_evade={"pursuit_share": share, "clear_seconds": 0.3,
+            missile_evade={"clear_seconds": 0.3,
                            "min_clear_samples": 2, "max_manoeuvre_s": max_manoeuvre_s,
                            "max_hold_s": 5.0},
         ),
@@ -106,110 +87,14 @@ def _mark(ctrl):
         return len(ctrl._action_intents)
 
 
-# --- when it starts ---------------------------------------------------------------
-
-def test_an_alert_in_a_pursuit_starts_the_evade_for_the_evade_arm(monkeypatch):
-    ctrl = _start_chase(monkeypatch, share=1.0)
-    try:
-        assert ctrl.pursuit_evade_on_alert(time.time()) == ("evade", True)
-        assert ctrl.is_missile_evading()
-    finally:
-        _end_chase(ctrl)
-
-
-def test_the_control_arm_starts_nothing(monkeypatch):
-    ctrl = _start_chase(monkeypatch, share=0.5)
-    ctrl._evade_trial = EvadeTrial(0.5, rng=_Draws(0.9))
-    try:
-        assert ctrl.pursuit_evade_on_alert(time.time()) == ("control", False)
-        assert not ctrl.is_missile_evading()
-    finally:
-        _end_chase(ctrl)
-
-
-def test_outside_a_pursuit_the_tree_owns_the_evade(monkeypatch):
-    ctrl = _ctrl(monkeypatch, share=1.0)
-    assert ctrl.pursuit_evade_on_alert(time.time()) == (None, False)
-    assert not ctrl.is_missile_evading()
-
-
-def test_share_zero_is_the_old_behaviour(monkeypatch, caplog):
-    with caplog.at_level(logging.INFO, logger="wingman.controller"):
-        ctrl = _start_chase(monkeypatch, share=0.0)
-        try:
-            assert ctrl.pursuit_evade_on_alert(time.time()) == (None, False)
-            assert not ctrl.is_missile_evading()
-        finally:
-            _end_chase(ctrl)
-    assert "MISSILE EVADE[pursuit]" not in caplog.text
-
-
-def test_the_shipped_config_flies_no_evade_inside_a_pursuit():
-    """ADR 165 V3 (2026-11-04): the evade arm trailed on score, kills, deaths and
-    assists over 848 read rounds, and survived fewer engagements (64% against 69%,
-    z 3.5). A share above 0 runs the trial again and needs a new verdict."""
-    cfg = yaml.safe_load((pathlib.Path(__file__).resolve().parents[1] / "wingman" / "config.yaml")
-                         .read_text(encoding="utf-8"))
-    assert cfg["behavior_tree"]["missile_evade"]["pursuit_share"] == 0
-
-
-def test_no_evade_starts_while_the_dive_recovery_flies(monkeypatch, caplog):
-    ctrl = _start_chase(monkeypatch, share=1.0)
-    try:
-        ctrl._pursuit_recovery.set()
-        with caplog.at_level(logging.INFO, logger="wingman.controller"):
-            assert ctrl.pursuit_evade_on_alert(time.time()) == ("evade", False)
-        assert not ctrl.is_missile_evading()
-        assert "not started — the dive recovery has the airframe" in caplog.text
-    finally:
-        _end_chase(ctrl)
-
-
-def test_one_engagement_one_draw_and_the_evade_starts_again_while_it_lasts(monkeypatch):
-    ctrl = _start_chase(monkeypatch, share=1.0, max_manoeuvre_s=0.4)
-    try:
-        t0 = time.time()
-        assert ctrl.pursuit_evade_on_alert(t0) == ("evade", True)
-        assert ctrl.pursuit_evade_on_alert(t0 + 0.3) == (None, False)    # running: extends
-        assert _wait(lambda: not ctrl.is_missile_evading(), timeout=3.0)
-        # The same engagement's next alert (within the 3 s volley): no new draw, a new start.
-        assert ctrl.pursuit_evade_on_alert(t0 + 1.5) == (None, True)
-        assert ctrl._evade_trial.engagements == 1
-    finally:
-        _end_chase(ctrl)
-
-
-def test_a_round_draws_once_and_the_next_round_draws_again(monkeypatch, caplog):
-    """ADR 165: the round's later engagements take its arm without a draw, and
-    the round start the flare handler passes on opens the next draw."""
-    ctrl = _start_chase(monkeypatch, share=0.5)
-    ctrl._evade_trial = EvadeTrial(0.5, rng=_Draws(0.9, 0.95))   # two draws, both control
-    try:
-        t0 = time.time()
-        with caplog.at_level(logging.INFO, logger="wingman.controller"):
-            ctrl.pursuit_evade_new_round()
-            assert ctrl.pursuit_evade_on_alert(t0) == ("control", False)
-            assert ctrl.pursuit_evade_on_alert(t0 + 60.0) == ("control", False)
-            ctrl.pursuit_evade_new_round()
-            assert ctrl.pursuit_evade_on_alert(t0 + 400.0) == ("control", False)
-        assert caplog.text.count(
-            "MISSILE EVADE[pursuit]: round 1 — control arm (ADR 165, share 0.50)") == 1
-        assert caplog.text.count(
-            "MISSILE EVADE[pursuit]: round 2 — control arm (ADR 165, share 0.50)") == 1
-        assert caplog.text.count("MISSILE EVADE[pursuit]: engagement ") == 3
-        assert not ctrl.is_missile_evading()
-    finally:
-        _end_chase(ctrl)
-
-
 # --- the chase yields -------------------------------------------------------------
 
 def test_the_chase_writes_neither_axis_while_the_evade_flies(monkeypatch):
-    ctrl = _start_chase(monkeypatch, share=1.0, max_manoeuvre_s=2.0)
+    ctrl = _start_chase(monkeypatch, max_manoeuvre_s=2.0)
     try:
         time.sleep(0.5)                                   # steering is running
         assert _steering_presses(ctrl), "the chase never steered"
-        ctrl.pursuit_evade_on_alert(time.time())
+        ctrl.missile_evade_mode()
         time.sleep(0.4)                                   # let the loop notice and release
         mark = _mark(ctrl)
         time.sleep(0.9)                                   # several loop cycles, evade still on
@@ -222,9 +107,9 @@ def test_the_chase_writes_neither_axis_while_the_evade_flies(monkeypatch):
 
 def test_the_chase_steers_again_when_the_evade_ends_and_says_so(monkeypatch, caplog):
     with caplog.at_level(logging.INFO, logger="wingman.controller"):
-        ctrl = _start_chase(monkeypatch, share=1.0, max_manoeuvre_s=0.6)
+        ctrl = _start_chase(monkeypatch, max_manoeuvre_s=0.6)
         try:
-            ctrl.pursuit_evade_on_alert(time.time())
+            ctrl.missile_evade_mode()
             time.sleep(0.3)               # yielded: from here the chase presses nothing...
             mark = _mark(ctrl)
             assert _wait(lambda: not ctrl.is_missile_evading(), timeout=3.0)
@@ -346,19 +231,16 @@ def test_no_evade_starts_while_the_emergency_climb_flies(monkeypatch, caplog):
 
 def test_in_a_pursuit_the_recovery_takes_the_airframe_from_the_evade(monkeypatch, caplog):
     with caplog.at_level(logging.INFO, logger="wingman.controller"):
-        ctrl = _start_chase(monkeypatch, share=1.0, max_manoeuvre_s=5.0,
+        ctrl = _start_chase(monkeypatch, max_manoeuvre_s=5.0,
                             dive_safety=False, crash_recovery_clear_view_s=0.0)
         try:
-            t0 = time.time()
-            assert ctrl.pursuit_evade_on_alert(t0) == ("evade", True)
+            ctrl.missile_evade_mode()
+            assert ctrl.is_missile_evading()
             ctrl.climb_mode(target_alt=5000, max_s=5.0, emergency=True)
             assert not ctrl.is_missile_evading()
             assert _wait(ctrl.pursuit_recovery_active), "the recovery never took the airframe"
             assert _wait(lambda: "yielding pitch and roll to the dive recovery (ADR 148)"
                          in caplog.text), "the chase did not yield to the recovery"
-            # The engagement's next alert starts nothing while the recovery flies (D2).
-            assert ctrl.pursuit_evade_on_alert(t0 + 1.0) == (None, False)
-            assert not ctrl.is_missile_evading()
         finally:
             _end_chase(ctrl)
 
@@ -366,10 +248,11 @@ def test_in_a_pursuit_the_recovery_takes_the_airframe_from_the_evade(monkeypatch
 def test_in_a_pursuit_a_held_off_recovery_leaves_the_evade_flying(monkeypatch, caplog):
     """With the target in view the pursuit holds the recovery off (operator,
     2026-10-08): the evade is not ended for a climb that does not start."""
-    ctrl = _start_chase(monkeypatch, share=1.0, max_manoeuvre_s=5.0, dive_safety=False)
+    ctrl = _start_chase(monkeypatch, max_manoeuvre_s=5.0, dive_safety=False)
     try:
         assert _wait(lambda: ctrl._pursuit_objective_in_view() == "target")
-        assert ctrl.pursuit_evade_on_alert(time.time()) == ("evade", True)
+        ctrl.missile_evade_mode()
+        assert ctrl.is_missile_evading()
         with caplog.at_level(logging.INFO, logger="wingman.controller"):
             ctrl.climb_mode(target_alt=5000, max_s=5.0, emergency=True)
         assert ctrl.is_missile_evading() and not ctrl.is_climbing()

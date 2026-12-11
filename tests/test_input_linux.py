@@ -984,6 +984,47 @@ def test_click_wins_over_the_operators_mouse_moving_in_the_window(
     assert "operator's mouse had it at (210,382)" in caplog.text
 
 
+def test_a_detached_click_settles_before_the_host_pointer_is_reattached(
+        monkeypatch, isolation):
+    """2026-12-10 07:11:45: an ACCEPT click sent with the operator's mouse over
+    the window at (1648, 64) did not close the invite dialog. Reattaching puts
+    the pointer back under their mouse, so the release must have time to reach
+    the game first."""
+    calls, attach = isolation
+    fake = _FakePointerDisplay(over_window=True, host_mouse_path=[(1648, 64)])
+    attach(fake)
+    timeline = []
+    from wingman import pointer_isolation
+    switch = pointer_isolation.set_host_pointer_isolated
+
+    def recording_switch(display_name, isolated):
+        timeline.append(("isolated", isolated))
+        return switch(display_name, isolated)
+
+    monkeypatch.setattr(pointer_isolation, "set_host_pointer_isolated", recording_switch)
+
+    def sleep(s):
+        timeline.append(("sleep", s, len([e for e in fake.events if e[0] == "release"])))
+
+    _click_with(monkeypatch, fake, 1188, 717, 1, sleep=sleep)
+
+    assert fake.delivered == [True]
+    reattach = timeline.index(("isolated", False))
+    assert timeline[reattach - 1] == ("sleep", input_linux._REATTACH_SETTLE_S, 1)
+
+
+def test_a_click_that_detached_nothing_adds_no_settle_wait(monkeypatch, isolation):
+    """The settle wait belongs to the reattach: a click with the operator's mouse
+    at rest over the window touches no device and keeps its old timing."""
+    _calls, attach = isolation
+    fake = _FakePointerDisplay(over_window=True, start=(400, 300))
+    attach(fake)
+    slept = []
+    _click_with(monkeypatch, fake, 1751, 1096, 1, sleep=slept.append)
+
+    assert input_linux._REATTACH_SETTLE_S not in slept
+
+
 def test_the_operators_mouse_at_rest_in_the_window_is_left_alone(monkeypatch, isolation):
     """Their mouse is over the window and not moving: the click lands without
     touching a device, and their mouse stays live throughout."""

@@ -29,6 +29,12 @@
   A climb toward the underside reads as an impact, so the way out there is to hold course or turn
   out. No candidate pushes the nose down, so the map cannot level a climb already under way. That
   is left for a later change.
+- Within the margin of the underside, every candidate reads blocked at once. The map arm's act is
+  then still the climb on the warning (`way_out_act`'s default), and ADR 214 falls back to it. It
+  was seen twice in the first session with the change, on Countdown, and ADR 086's dive recovery
+  was forcing a climb both times as well
+  ([Performance 012](../performance/012-the-known-air-trial-by-round.md)). Validation 3 watches
+  it.
 - An aircraft approaching an overhang below its top no longer reads every way out as blocked at
   the edge. Round 27 on 2026-12-09 read all six at 0.2 s.
 - The HUD altitude's dropped minus is untouched: under 0 m wingman logs |y|.
@@ -61,6 +67,32 @@ Measured; details and method in
    and Stormbreak. The share of Crucible readings that are `inside_ground` falls from 8.3% (1,929
    of 23,252, 2026-12-04 to 09) toward the 6.3% that lay outside any gap.
 2. **No cost.** The `ms=` of `TERRAIN:` lines stays within its spread before the change.
+
+   **Read on 2026-12-09 over six sessions** ([Anomaly 018](../anomaly/018-the-terrain-service-reads-the-air-under-an-overhang-as-rock.md)):
+   the median is unchanged at 17 ms, and the lines that test every way out moved from 24 to 27 ms at
+   p90. The session p90 rose from 28 to 49 ms, in the plain lines. That rise follows full `make test`
+   runs on the same machine (p90 up to 161 ms in their windows, 19 to 34 ms in most windows without one),
+   so it is load, not the reading (inferred). Met for the reading.
 3. **Fewer crashes under overhangs.** Crashes within 6 s of a fix in a gap, per Crucible and
    Stormbreak round, against 2026-12-04 to 09. It is a small count (49 in six days), so it is read
    over a week. A rise in crashes after `under_overhang` readings sets `overhangs` to false.
+
+   **So far, 2026-12-09 03:27 to 18:13** ([Anomaly 018](../anomaly/018-the-terrain-service-reads-the-air-under-an-overhang-as-rock.md)):
+   3 crashes in a gap in 32 Crucible and Stormbreak rounds (0.094 a round), against 40 in 304 before
+   (0.132). There is no rise, so `overhangs` stays on. Two of the seven crashes near an overhang reading
+   climbed into the underside with every way out blocked, the case the Consequences leave for later.
+   Neither climb was the map's own clear way out: one was the behaviour tree's climb in a `control` round,
+   the other ADR 214's fallback climb under the dive recovery.
+
+   **With the operator's `make r3` session, 18:27 to 21:47:** that session had 1 crash in a gap in 12
+   Crucible and Stormbreak rounds. The total is 4 in 44 rounds (0.091 a round), against 0.132 before,
+   so `overhangs` stays on. Of the session's three crashes near an `under_overhang` reading, one more
+   climbed into the underside (21:40:08, Crucible), one was boxed in under the overhang (19:43:10,
+   Countdown), and one was a chase-held dive that passed under it at the end (19:04:59, Crucible).
+
+   **With the same loop's next session, 21:47 to 00:43:** 2 crashes in a gap in 10 Crucible and
+   Stormbreak rounds (0.200 a round). The total is 6 in 54 rounds (0.111 a round), against 0.132
+   before, so `overhangs` stays on. Both were on Crucible and began as chase-held descents under the
+   overhang ([Anomaly 018](../anomaly/018-the-terrain-service-reads-the-air-under-an-overhang-as-rock.md)),
+   the class [ADR 222](222-in-half-the-rounds-the-chase-hold-bypass-measures-the-pull-out-from-the-rock.md)
+   tests.

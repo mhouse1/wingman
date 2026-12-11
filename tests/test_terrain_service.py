@@ -5,6 +5,7 @@ height map with a wall, and minimap crops cut from the texture at a known place
 and heading. The real map data is built offline and is not in the repository.
 """
 import logging
+import threading
 from unittest.mock import MagicMock
 
 import cv2
@@ -684,6 +685,140 @@ def test_a_battle_tick_with_no_map_named_identifies_it_from_the_minimap(analyzer
     assert lines and all("map=TEST MAP fix=" in line for line in lines)
 
 
+# --- ADR 219: a round started across the game's half-hourly map rotation -----------------------
+# 2026-12-09 04:01: the lobby said Stone Forest, the minimap showed Crimson Canyon, and the whole
+# round read weak-match: no warning, no escape. December: 48 of 1,417 rounds (Anomaly 019).
+
+def test_after_a_run_of_weak_matches_the_minimap_names_the_map_the_lobby_did_not(tmp_path, texture,
+                                                                                caplog):
+    maps, other = _two_maps(tmp_path, texture)
+    svc = TerrainService({"maps": maps, "reidentify_after_weak": 3})
+    crop = _crop(other, 1500.0, -2500.0, 30.0)               # B's minimap, under A's name
+    names, readings = [], []
+    with caplog.at_level(logging.INFO, logger="wingman.terrain_service"):
+        for k in range(6):
+            name = svc.map_for("A", crop, 30.0)
+            names.append(name)
+            readings.append(svc.observe(name, crop, 30.0, 1000.0, 0.0, float(k)))
+    # Three weak matches; then identify's first try is not enough; the second names B.
+    assert names == ["A", "A", "A", "A", "B", "B"]
+    assert [r.reason for r in readings[:4]] == ["weak-match"] * 4
+    assert readings[4].fix is not None and readings[5].fix is not None
+    assert any("the minimap shows B, not the lobby's A" in r.getMessage() for r in caplog.records)
+    svc.reset_identity()                                       # a new battle: the lobby again
+    assert svc.map_for("A", _crop(texture, -2000.0, 1000.0, 0.0), 0.0) == "A"
+
+
+def test_the_minimap_is_asked_past_an_unnamed_maps_budget_once_the_lobbys_map_reads_weak(
+        tmp_path, texture):
+    """Black-box frames of 2026-12-09 04:03 and 04:04: the minimap named no map for up to 8 s at a
+    time, and two agreeing tries came as late as the eighth. The rename keeps asking up to
+    REIDENT_MAX_TRIES a battle, past the IDENT_MAX_TRIES an unnamed map gets."""
+    from wingman import terrain_service as ts
+    maps, other = _two_maps(tmp_path, texture)
+    svc = TerrainService({"maps": maps, "reidentify_after_weak": 2})
+    blank = np.zeros((320, 320, 3), np.uint8)                   # a minimap that names no map
+    for k in range(2 + ts.IDENT_MAX_TRIES + 2):
+        assert svc.map_for("A", blank, 0.0) == "A"
+        assert svc.observe("A", blank, 0.0, 1000.0, 0.0, float(k)).reason == "weak-match"
+    assert svc._ident_tries == ts.IDENT_MAX_TRIES + 2
+    crop = _crop(other, 1500.0, -2500.0, 30.0)                  # then B's minimap, readable
+    assert [svc.map_for("A", crop, 30.0) for _ in range(2)] == ["A", "B"]
+    svc.reset_identity()                                       # a battle whose budget is spent
+    svc._weak_run, svc._ident_tries = 2, ts.REIDENT_MAX_TRIES
+    assert svc.map_for("A", crop, 30.0) == "A" and svc._ident_tries == ts.REIDENT_MAX_TRIES
+
+
+@pytest.mark.parametrize("lobby", ["A NIGHT", "A SNOW"])
+def test_the_lobbys_map_holds_when_the_minimap_names_it_or_a_variant_of_it(tmp_path, texture, lobby):
+    """A lighting variant ("A NIGHT") reads A's files, and Icebound Snow ("A SNOW") reads Icebound's
+    minimap with a height map of its own: the minimap naming A renames neither."""
+    maps, _ = _two_maps(tmp_path, texture)
+    (tmp_path / "snow").mkdir()
+    maps["A SNOW"] = {"minimap": maps["A"]["minimap"],
+                      "height": _write_map(tmp_path / "snow", texture)["height"]}
+    svc = TerrainService({"maps": maps, "reidentify_after_weak": 2})
+    crop = _crop(texture, -2000.0, 1000.0, 0.0)               # A's minimap
+    svc._weak_run = 2                                          # as after two weak matches
+    assert [svc.map_for(lobby, crop, 0.0) for _ in range(3)] == [lobby] * 3
+    assert svc._ident == "A" and svc._renamed is None
+
+
+def test_off_the_lobbys_map_is_read_however_weak(tmp_path, texture):
+    maps, other = _two_maps(tmp_path, texture)
+    svc = TerrainService({"maps": maps, "reidentify_after_weak": 0})
+    crop = _crop(other, 1500.0, -2500.0, 30.0)
+    for k in range(8):
+        assert svc.map_for("A", crop, 30.0) == "A"
+        assert svc.observe("A", crop, 30.0, 1000.0, 0.0, float(k)).reason == "weak-match"
+    assert svc._ident_tries == 0
+
+
+def test_a_battle_tick_reads_the_map_the_minimap_shows_when_the_lobby_named_another(
+        analyzer, caplog, tmp_path, texture, monkeypatch):
+    from wingman import tick_handlers
+    with open(CONFIG_PATH, encoding="utf-8") as f:
+        bt_cfg = yaml.safe_load(f)["behavior_tree"]
+    ctrl = MagicMock()
+    ctrl.padlock_state.return_value = False
+    handler = BehaviorTreeHandler(analyzer, ctrl, bt_cfg)
+    maps, other = _two_maps(tmp_path, texture)
+    handler.set_terrain_service(TerrainService({"maps": {"TEST MAP": maps["A"], "OTHER": maps["B"]},
+                                                "reidentify_after_weak": 2}))
+    analyzer.match_map = "TEST MAP"                            # the rotation's old map
+    crop = _crop(other, 1500.0, -2500.0, 0.0)                  # the new one
+    monkeypatch.setattr(tick_handlers, "get_crop", lambda frame, *coords: crop)
+    monkeypatch.setattr(analyzer, "read_compass_heading", lambda frame: 0.0)
+    frame = cv2.imread(_BATTLE_FRAME)
+    with caplog.at_level(logging.DEBUG, logger="wingman.tick_handlers"):
+        for _ in range(6):
+            handler.tick(frame, GameState.GAME_BATTLE, {"health": 100})
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("TERRAIN: map=")]
+    assert lines[0].startswith("TERRAIN: map=TEST MAP fix=none(weak-match)")
+    assert "map=OTHER fix=" in lines[-1] and "weak-match" not in lines[-1]
+
+
+def test_the_maps_identify_searches_load_off_the_main_loop_before_its_first_try(
+        tmp_path, texture, monkeypatch):
+    """ADR 219: on the main loop, identify's first try took 2.7 s on VEDA loading every map, a
+    stall in the middle of a battle. The preload loads each texture once on its own thread;
+    identify spends no try until the loads are in, and then loads nothing itself. A map the main
+    loop loaded meanwhile keeps its own copy."""
+    from wingman import terrain_service as ts
+    maps, other = _two_maps(tmp_path, texture)
+    svc = TerrainService({"maps": maps, "reidentify_after_weak": 2})
+    real, release, loads = ts._MapData, threading.Event(), []
+
+    def slow(*args, **kwargs):
+        loads.append(threading.current_thread().name)
+        if threading.current_thread().name == "terrain-preload":
+            release.wait(5.0)
+        return real(*args, **kwargs)
+    monkeypatch.setattr(ts, "_MapData", slow)
+    thread = svc.start_preload()
+    assert thread is not None and svc.start_preload() is None          # once a session
+    crop = _crop(other, 1500.0, -2500.0, 30.0)
+    assert svc.identify(crop, 30.0) is None and svc._ident_tries == 0  # still loading: not a try
+    mine = svc._data("B")                                              # the lobby's map, meanwhile
+    release.set()
+    thread.join(5.0)
+    assert not thread.is_alive()
+    svc.identify(crop, 30.0)
+    assert svc.identify(crop, 30.0) == "B" and svc._ident_tries == 2
+    assert svc._data("B") is mine
+    # A and B once each on the preload thread ("A NIGHT" shares A's texture), B once on the
+    # main loop before the preload was in, and nothing loaded by identify itself.
+    assert sorted(loads) == ["MainThread", "terrain-preload", "terrain-preload"]
+
+
+def test_no_preload_while_reidentification_is_off(tmp_path, texture):
+    maps, _ = _two_maps(tmp_path, texture)
+    assert TerrainService({"maps": maps, "reidentify_after_weak": 0}).start_preload() is None
+    assert TerrainService({"maps": maps, "reidentify_after_weak": 8,
+                           "enabled": False}).start_preload() is None
+    assert TerrainService({"maps": {}, "reidentify_after_weak": 8}).start_preload() is None
+
+
 # ADR 215: the air under an overhang. Every map's height file holds, besides the top surface, the
 # free gap under an overhang (floor and ceil, NaN elsewhere). The live service read only the top,
 # so it called that air rock: Crucible, 2026-12-09, rounds 27 and 28 flew seconds there reading
@@ -769,6 +904,59 @@ def test_the_level_path_under_an_overhang_keeps_the_margin_from_its_underside(tm
     assert clear is True and "732 m over the ground" in why
     clear, why = svc.level_clear(700.0, 11.0, 8.0)
     assert clear is False and "100 m under an overhang" in why
+
+
+
+def test_a_fix_a_few_metres_into_the_underside_is_under_the_overhang_not_inside_it(tmp_path, texture):
+    """CR-020-01: the gap had the 30 m tolerance at its floor only. A climb read 20 m into an
+    800 m underside, which a lagging fix or altitude gives, read `inside_ground`, which warns
+    of nothing."""
+    maps = {"M": _write_overhang_map(tmp_path, texture)}
+    data = TerrainService({"maps": maps})._data("M")
+    assert data.in_gap(750.0, 0.0, 820.0) and not data.inside(750.0, 0.0, 820.0)
+    assert not data.in_gap(750.0, 0.0, 840.0) and data.inside(750.0, 0.0, 840.0)
+    assert data.in_gap(750.0, 0.0, -250.0) and not data.inside(750.0, 0.0, -250.0)
+    svc = TerrainService({"maps": maps, "horizon_s": 3.0})
+    svc.observe("M", _crop(texture, 500, 0, 90), 90, 820.0, 0.0, now=10.0)
+    r = svc.observe("M", _crop(texture, 750, 0, 90), 90, 820.0, 0.0, now=11.0)
+    assert r.fix is not None and r.fix.x > 520
+    assert not r.inside_ground and r.under_overhang
+
+
+def test_the_level_path_just_under_a_floor_reads_its_height_over_the_floor(tmp_path, texture):
+    """CR-020-10: 10 m under an overhang's floor read as 1,310 m under its top."""
+    svc = TerrainService({"maps": {"M": _write_overhang_map(tmp_path, texture, floor=200.0)},
+                          "horizon_s": 3.0, "clearance_margin_m": 150.0})
+    svc.observe("M", _crop(texture, 500, 0, 90), 90, 190.0, 0.0, now=10.0)
+    svc.observe("M", _crop(texture, 750, 0, 90), 90, 190.0, 0.0, now=11.0)
+    clear, why = svc.level_clear(190.0, 11.0, 8.0)
+    assert clear is False and "-10 m over the ground" in why
+
+
+def _ridge_service(tmp_path, texture):
+    """Open water, and a 900 m ridge across x = 1,700 to 1,900 m."""
+    top = np.full((1600, 1600), -232.3, np.float32)
+    top[:, 800 + 1700 // 16:800 + 1900 // 16] = 900.0
+    return TerrainService({"maps": {"M": _write_map(tmp_path, texture, top=top)}, "decide_s": 5.0})
+
+
+def test_the_ground_ahead_is_the_highest_top_along_the_track(tmp_path, texture):
+    """CR-020-05: the ring descent aims no lower than the ground the next decide_s of track
+    passes over. The HUD altitude is mesh y, not height over the ground."""
+    svc = _ridge_service(tmp_path, texture)
+    assert svc.ground_ahead(11.0) is None                          # no fix with a ground speed
+    svc._steer_state = ("M", 11.0, 750.0, 0.0, 250.0, 0.0)          # east at 250 m/s
+    assert svc.ground_ahead(11.0) == pytest.approx(900.0)          # 5 s reach x = 2,000 m
+    assert svc.ground_ahead(11.0, horizon_s=3.0) == pytest.approx(-232.3, abs=0.1)
+    assert svc.ground_ahead(12.0, horizon_s=3.0) == pytest.approx(900.0)   # carried forward 1 s
+    assert svc.ground_ahead(14.0) is None                          # the fix is 3 s old
+
+
+def test_the_ground_ahead_follows_the_fixes_the_service_observes(tmp_path, texture):
+    svc = _ridge_service(tmp_path, texture)
+    svc.observe("M", _crop(texture, 500, 0, 90), 90, 1500.0, 0.0, now=10.0)
+    svc.observe("M", _crop(texture, 750, 0, 90), 90, 1500.0, 0.0, now=11.0)
+    assert svc.ground_ahead(11.0) == pytest.approx(900.0)
 
 
 def test_crucibles_rim_is_air_under_its_overhang_at_the_fixes_of_2026_12_09():

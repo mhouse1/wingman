@@ -64,6 +64,7 @@ from .behavior_tree import (
 from .engage_nav import RING_LONG, RING_MID, RING_SHORT, EngageNavigator, bin_rings
 from .golden_follow import FOLLOW, descent_ring
 from .icon_steering import find_ring_icons
+from .known_air import EscapeDecision
 from .resupply import HandRearmWatch
 
 logger = logging.getLogger(__name__)
@@ -997,17 +998,13 @@ class AmmoEventsHandler:
             self._last_missile_count = None
         self._zero_streak = 0
         self._missiles_empty_confirmed = False
-        # ADR 165: a round opens where the session summary opens a mission, on
-        # entering a battle state from outside one; the evade trial draws its arm
-        # once a round. Moves between battle states (an eject, a takeover) do not.
+        # A round opens where the session summary opens a mission, on entering a
+        # battle state from outside one. Moves between battle states (an eject, a
+        # takeover) do not.
         in_battle = new_state in _BATTLE_STATES
         if in_battle and not self._in_battle:
             self._reset_auxiliary_feature()
-            try:
-                self._ctrl.pursuit_evade_new_round()
-            except Exception as exc:
-                log_suppressed(logger, "pursuit_evade_new_round", exc)
-            # ADR 172: the terrain trial draws its arm at the same round start.
+            # ADR 172: the terrain trial draws its arm at the round start.
             try:
                 self._ctrl.agreement_trial_new_round()
             except Exception as exc:
@@ -1032,6 +1029,11 @@ class AmmoEventsHandler:
                 self._ctrl.pursuit_hold_new_round()
             except Exception as exc:
                 log_suppressed(logger, "pursuit_hold_new_round", exc)
+            # ADR 222: and whether the chase-hold bypass measures the pull-out from the rock.
+            try:
+                self._ctrl.pullout_rock_new_round()
+            except Exception as exc:
+                log_suppressed(logger, "pullout_rock_new_round", exc)
             # ADR 204: and whether this round's lives may skip the start climb.
             try:
                 self._ctrl.start_climb_new_round()
@@ -1120,7 +1122,6 @@ class AmmoEventsHandler:
             flares_done = threading.Event()
             flares_done.set()
             self._flare_roll(flares_done)
-            self._pursuit_evade(time.time())
             self.tick_special_weapon(incoming_edge=True)
             self.tick_auxiliary_feature(incoming_edge=True)
             return True
@@ -1169,7 +1170,6 @@ class AmmoEventsHandler:
 
         threading.Thread(target=_flare_burst, daemon=True).start()
         self._flare_roll(flares_done)
-        self._pursuit_evade(alert_ts)
         # ADR 173 D4: a jet whose special weapon answers an incoming missile (the
         # MiG-23's flare burst) spends it here, after the flares are under way.
         self.tick_special_weapon(incoming_edge=True)
@@ -1205,23 +1205,6 @@ class AmmoEventsHandler:
             self._ctrl.flare_roll(flares_done)
         except Exception as exc:
             log_suppressed(logger, "flare_roll", exc)
-
-    def _pursuit_evade(self, alert_ts: float) -> None:
-        """ADR 163: inside a pursuit the airframe's owner decides whether this
-        engagement gets the missile evade, and the session summary counts the
-        engagement, and its round (ADR 165), by arm. After the flares, so nothing
-        here can delay them."""
-        try:
-            arm, started = self._ctrl.pursuit_evade_on_alert(alert_ts)
-        except Exception as exc:
-            log_suppressed(logger, "pursuit_evade", exc)
-            return
-        if self._stats is None:
-            return
-        if arm is not None:
-            self._stats.on_event(f"evade_trial_{arm}", alert_ts)
-        if started:
-            self._stats.on_event("missile_evade", alert_ts)
 
     def handle_low_flares(self) -> None:
         """Press SPECIAL_ABILITY to reload flares when count reaches 2. A jet with a
@@ -2311,6 +2294,7 @@ class BehaviorTreeHandler:
         self._climb_emergency_update_fn = None
         self._climb_terrain_ahead_fn = None
         self._climb_pullout_lowest_fn = None
+        self._climb_pullout_fresh_fn = None
         self._terrain_ahead_prev = False
         # HLDD 001 Phase 1: evidence capture on the FALSE->TRUE edge of the
         # terrain-ahead trigger, same shape as _capture_crash_frame — cap-
@@ -2447,6 +2431,8 @@ class BehaviorTreeHandler:
                 self._tree, "climb_terrain_ahead_fn", None)
             self._climb_pullout_lowest_fn = getattr(
                 self._tree, "climb_pullout_lowest_fn", None)
+            self._climb_pullout_fresh_fn = getattr(
+                self._tree, "climb_pullout_fresh_fn", None)
 
     def set_hud_renderer(self, hud_renderer) -> None:
         """Wire in the HudRenderer so live_hud.png shows the terrain reading.
@@ -2517,13 +2503,28 @@ class BehaviorTreeHandler:
                                     self._ctrl.ring_descent_reach_m())
                 ring, ring_alt, ring_m = pick if pick is not None else (None, None, math.inf)
                 self._ctrl.set_ring_height(ring, ring_alt, ring_m,
-                                           closing=bool(getattr(reading, "way_out", None)))
+                                           closing=bool(getattr(reading, "way_out", None)),
+                                           ground=self._descent_ground(reading))
             if follower is not None and self._ctrl.golden_follow_arm() is not None:
                 # ADR 206 D8: the map's way-out table rides along, for the ring return's side guard.
                 self._golden_follow_pending = (seen, fix.x, fix.z, heading,
                                                getattr(reading, "way_out", None))
         except Exception as exc:
             log_suppressed(logger, "golden_path", exc)
+
+    def _descent_ground(self, reading) -> "float | None":
+        """CR-020-05: the ground the ring descent must stay over: the highest of the reading's
+        ground under the fix and the terrain service's ground along the track for its decide
+        window. None when neither is known."""
+        heights = [getattr(reading, "ground", None)]
+        terrain = self._terrain
+        if terrain is not None and hasattr(terrain, "ground_ahead"):
+            try:
+                heights.append(terrain.ground_ahead(time.time()))
+            except Exception as exc:
+                log_suppressed(logger, "ring_descent_ground", exc)
+        heights = [float(h) for h in heights if h is not None]
+        return max(heights) if heights else None
 
     def _step_golden_follower(self) -> None:
         """ADR 205: the follower's step on this tick's queued fix. Called after
@@ -2619,17 +2620,28 @@ class BehaviorTreeHandler:
             heading = self._analyzer.read_compass_heading(frame)
             bearing = None if heading is None else (360.0 - heading) % 360.0
             crop = get_crop(frame, *crops["MINIMAP"][:4])
-            if not terrain.has_map(map_name):
-                # Design 020, 2026-11-27: a battle the lobby never named (a session started into a
-                # match already loading) logged nothing all round. The minimap says which map.
-                map_name = terrain.identify(crop, bearing)
-                if map_name is None:
-                    return None
+            # Design 020, 2026-11-27: a battle the lobby never named (a session started into a
+            # match already loading) logged nothing all round. ADR 219: a round started across the
+            # game's half-hourly map rotation flies the new map under the lobby's old name, and read
+            # weak all round. The minimap says which map in both cases.
+            map_name = terrain.map_for(map_name, crop, bearing)
+            if map_name is None:
+                return None
             reading = terrain.observe(map_name, crop, bearing, altitude, altitude_rate, time.time(),
                                       hud_horizontal=hud_horizontal)
             if reading is None:
                 return None
             warns = terrain.warns(reading)
+            # ADR 222: the rock under this fix, for a `rock` round's chase-hold bypass.
+            # Guarded on its own: it must never cost the tick its terrain act.
+            fix = getattr(reading, "fix", None)
+            _set_rock = getattr(self._ctrl, "set_rock_under_m", None)
+            _rock_under = getattr(terrain, "rock_under", None)
+            if fix is not None and callable(_set_rock) and callable(_rock_under):
+                try:
+                    _set_rock(_rock_under(map_name, fix.x, fix.z, altitude), time.time())
+                except Exception as exc:
+                    log_suppressed(logger, "terrain_rock_under", exc)
             escape = self._escape
             if escape is not None and escape.flies():
                 act = self._escape_act(terrain, escape, map_name, reading, altitude, altitude_rate)
@@ -2652,8 +2664,14 @@ class BehaviorTreeHandler:
         if not escape.warning(reading) and fallback is None:
             return None
         now = time.time()
-        decision = escape.decide(map_name, terrain.escape_paths(altitude, altitude_rate, now),
-                                 fallback)
+        try:
+            decision = escape.decide(map_name, terrain.escape_paths(altitude, altitude_rate, now),
+                                     fallback)
+        except Exception as exc:
+            # CR-020-06: D1, the escape never flies less than the map arm. A scoring that fails
+            # (a record whose arrays disagree in shape) flies the map arm's act, with its hold.
+            log_suppressed(logger, "terrain_escape", exc)
+            decision = EscapeDecision(fallback, "fallback", f"scoring failed ({exc!r})")
         act = decision.act
         # The hold before the climb request: the pursuit's thread starts the climb on
         # climb_wanted, and the objective hold-off reads the hold at that moment.
@@ -3265,6 +3283,10 @@ class BehaviorTreeHandler:
         _set_pullout = getattr(self._ctrl, "set_pullout_lowest_m", None)
         if self._climb_pullout_lowest_fn is not None and callable(_set_pullout):
             _set_pullout(self._climb_pullout_lowest_fn())
+        # ADR 222: and this tick's lowest point, firing or not, for a `rock` round.
+        _set_fresh = getattr(self._ctrl, "set_pullout_fresh_m", None)
+        if self._climb_pullout_fresh_fn is not None and callable(_set_fresh):
+            _set_fresh(self._climb_pullout_fresh_fn())
         # HLDD 001 Phase 1: capture evidence on the FALSE->TRUE edge, right
         # after the update above refreshes terrain_ahead_active for THIS
         # tick and before the tree consumes it — mirrors the emergency

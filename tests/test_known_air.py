@@ -200,6 +200,18 @@ def test_the_trial_draws_per_round_and_share_zero_is_off():
     assert KnownAirTrial(0.3).first == ESCAPE
 
 
+def test_the_shipped_escape_is_off_after_its_score_verdict():
+    """ADR 214 Validation 5, 2026-12-10: over 13 sessions (276 rounds) the escape scored 88
+    a round less than control within sessions (p 0.022). The shipped share is 0, so no
+    round is drawn or tagged, and ADR 174's way out flies in every round."""
+    with open(CONFIG_PATH) as fh:
+        shipped = yaml.safe_load(fh)["terrain_service"]["known_air"]
+    assert shipped["share"] == 0.0
+    esc = TerrainEscape(shipped, {})
+    assert esc.enabled is False
+    assert esc.new_round() is None and not esc.flies()
+
+
 @pytest.mark.parametrize("ttc_y, ttc_m, inside, warns", [
     (2.9, None, False, True), (None, 3.0, False, True), (3.1, 3.2, False, False),
     (None, None, False, False), (1.0, 1.0, True, False)])
@@ -284,6 +296,23 @@ def test_a_fallback_climb_is_noted_for_the_controller():
     reading = SimpleNamespace(ttc_y=1.5, ttc_m=1.0, inside_ground=False)
     assert handler._escape_act(terrain, esc, "M", reading, 1000.0, 0.0) == "climb"
     assert terrain.noted == ["climb"] and ctrl.hold_terrain_escape.called
+
+
+
+def test_a_scoring_that_fails_flies_the_map_arms_act(caplog):
+    """CR-020-06: an exception in the scoring lost the map arm's act for the tick, and the golden
+    observation after it. D1: the escape never flies less than the map arm."""
+    esc = TerrainEscape({"share": 1.0, "hold_s": 4.0}, {})
+    esc.new_round()
+    esc.decide = MagicMock(side_effect=ValueError("operands could not be broadcast"))
+    ctrl = MagicMock()
+    handler = _handler(ctrl)
+    terrain = _Terrain(map_act="left", paths={HOLD: (1.5, _pts((0.0, 0.0, 100.0)))})
+    reading = SimpleNamespace(ttc_y=1.5, ttc_m=1.0, inside_ground=False)
+    with caplog.at_level(logging.INFO, logger="wingman.tick_handlers"):
+        assert handler._escape_act(terrain, esc, "M", reading, 1000.0, 0.0) == "left"
+    assert terrain.noted == ["left"] and ctrl.hold_terrain_escape.called
+    assert any("choice=fallback why=scoring failed" in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.parametrize("escaping, turns", [(True, True), (False, False)])

@@ -177,11 +177,19 @@ def strict_timing(request):
 def _fresh_actuator_leases():
     """CR-018-09 Phase 2: the module-level Actuator records who holds which key,
     and for the throttle that record decides whether a release lifts the key. A
-    lease left by one test must not keep the next test's throttle down."""
+    lease left by one test must not keep the next test's throttle down.
+
+    ADR 224: nor may the press veto a Controller built by one test installed,
+    which would refuse the next test's presses whenever that controller's
+    analyzer sat in GAME_BATTLE_MANUAL."""
     from wingman import controller as _controller
     _controller._actuator._held.clear()
+    _controller._actuator._refusals.clear()
+    _controller._actuator.set_press_veto(None)
     yield
     _controller._actuator._held.clear()
+    _controller._actuator._refusals.clear()
+    _controller._actuator.set_press_veto(None)
 
 
 @pytest.hookimpl(hookwrapper=True)

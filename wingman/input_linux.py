@@ -105,6 +105,14 @@ def _ensure_xauthority() -> None:
 # A pointer within this many pixels of the requested point counts as on target.
 _CLICK_AIM_TOLERANCE_PX = 2
 
+# Seconds a detached click waits after its last button release before the host
+# pointer is reattached. Reattaching puts the pointer back where the operator's
+# mouse is. On 2026-12-10 at 07:11:45 an ACCEPT click sent with their mouse over
+# the game window at (1648, 64) did not close the invite dialog, while the same
+# click with their mouse off the window closed it at 07:11:11 and at 07:12:19.
+# The game is likely to have handled the click after the pointer had gone back.
+_REATTACH_SETTLE_S = 0.15
+
 # ADR 156: the display whose host-pointer devices a click may detach while it
 # is being sent, or None. Set by main with the nested lane.
 _isolate_pointer_display = None
@@ -182,6 +190,8 @@ def _linux_click(x: int, y: int, count: int = 1, detach: bool = False) -> None:
 
     With their mouse at rest over the window nothing is touched. Outside the
     click the operator's mouse works in the game window as it always did.
+    A detached click waits `_REATTACH_SETTLE_S` after its last release before
+    reattaching, so the game handles the click before the pointer goes back.
 
     ADR 213: `detach` holds the host pointer away for this click in that case
     too. The end-of-round click-through asks for it when it clicks a "Click to
@@ -259,6 +269,7 @@ def _linux_click(x: int, y: int, count: int = 1, detach: bool = False) -> None:
                          if holding else "")
         finally:
             if holding:
+                time.sleep(_REATTACH_SETTLE_S)
                 _release_host_pointer(display_name)
         d.close()
     except Exception as e:
@@ -336,20 +347,20 @@ _manual_state_fn = None
 
 # Keys that must ALWAYS reach the handler on the injection display, in every
 # state — not just the _handback_keys carve-out, which only applies during
-# manual takeover. 'u' (MISSION_J20_KEY) is both an operator hotkey AND a key
-# wingman injects itself (game_starting_loop presses it every 5s while
-# waiting for Good Luck), so the blanket `key not in _injected_keys` filter
-# below silently dropped every genuine press outside GAME_BATTLE_MANUAL —
-# including the one case this key exists for: forcing GAME_BATTLE out of a
-# wedged lobby (observed 2026-09-01: operator's 'u' press while stuck in a
-# GAME_LOBBY blackout did nothing at all, no log line, escape loop kept
-# firing on its own 45s cycle because the FSM never actually moved).
+# manual takeover. The start key (MISSION_J20_KEY) is the operator's way to
+# force GAME_BATTLE out of a wedged lobby. When it was 'u', wingman pressed it
+# too (game_starting_loop, every 5s while waiting for Good Luck), so the
+# blanket `key not in _injected_keys` filter below silently dropped every
+# genuine press outside GAME_BATTLE_MANUAL (observed 2026-09-01: the
+# operator's 'u' while stuck in a GAME_LOBBY blackout did nothing, no log
+# line). Since ADR 212 the key is Home, which wingman never presses and which
+# is not in INJECTABLE_KEYS, so the filter cannot drop it today; main.py keeps
+# the carve-out in case the key is rebound to one wingman presses (CR-020-09).
 #
 # Echo discrimination for these keys is the caller's job (controller.py's
 # `_programmatic_key_counts` bracket + `_prog_release_grace_until` grace
 # window around its own presses) — the same mechanism SAF-001.1 already
-# validated for maneuver keys, just applied here to the one non-maneuver key
-# that shares the same "wingman also presses this" property.
+# validated for maneuver keys.
 _echo_safe_keys = frozenset()
 
 
@@ -423,6 +434,8 @@ def _operator_stopped() -> bool:
 # On the NESTED display bare keys still work: the only way to type there is to
 # focus the game window, which is an explicit act.
 _OPERATOR_MOD_MASK = (1 << 2) | (1 << 3)
+# ADR 220: Mod1Mask, Alt_L and Alt_R on the nested server's keymap.
+_ALT_MASK = 1 << 3
 
 
 def set_injection_display(display_name) -> None:
@@ -489,6 +502,13 @@ def should_deliver_hotkey(display_name: str, key_name: str, state: int) -> bool:
     if _injection_display is None:
         return True
     if display_name == _injection_display:
+        # ADR 220: Enter with Alt held is the game's window-mode toggle, never a
+        # takeover. Wingman's frame repair sends exactly that, and the modifier
+        # state travels in the event itself, so this is race-free where an
+        # echo-timing filter is not. The operator's own Enter carries no Alt in
+        # X even when Wine believes Alt is down (Anomaly 010: `mods=none`).
+        if key_name.lower() == "enter" and state & _ALT_MASK:
+            return False
         # Keys with their own robust echo discrimination (see _echo_safe_keys
         # above) bypass the blanket _injected_keys filter entirely, in every
         # state — checked first since it is unconditional, unlike the
@@ -764,6 +784,44 @@ class StuckModifierGuard:
                 "operator's keyboard left the game window (ADR 157)",
                 name, self._display_name, held_s)
         return [name for name, _ in released]
+
+
+# --- Game window grown a frame (ADR 220) --------------------------------------
+# The game toggles borderless and framed on Alt+Enter. WindowFrameGuard
+# (window_frame_guard.py) sends it here when the window has grown a frame. Alt
+# goes down first, so the Return carries Mod1 in its state and
+# `should_deliver_hotkey` does not take it for the operator's Enter. The Alt
+# release is also the one Wine missed when the frame came from a stuck Alt.
+def send_window_mode_toggle(display_name: str) -> None:
+    """Press and release Alt+Enter on `display_name` through XTest (ADR 220)."""
+    _ensure_xauthority()
+    from Xlib import X as _X, XK as _XK
+    from Xlib.ext import xtest as _xtest
+    with _display_lock:
+        try:
+            d = _shared_xtest_display(display_name)
+            alt = d.keysym_to_keycode(_XK.string_to_keysym("Alt_L"))
+            enter = d.keysym_to_keycode(_XK.string_to_keysym("Return"))
+            if not alt or not enter:
+                raise LookupError(f"no keycode for Alt_L ({alt}) or Return ({enter})")
+            sent = []
+            try:
+                for event_type, keycode in ((_X.KeyPress, alt), (_X.KeyPress, enter),
+                                            (_X.KeyRelease, enter)):
+                    _xtest.fake_input(d, event_type, keycode)
+                    sent.append(keycode)
+                    d.sync()
+            finally:
+                # Alt comes up whatever happened above: a stray Alt left down by
+                # wingman is the very fault this exists to undo.
+                if alt in sent:
+                    _xtest.fake_input(d, _X.KeyRelease, alt)
+                    d.sync()
+            _note_injected_press(display_name)
+            _note_injected_press(display_name)
+        except Exception:
+            _drop_shared_display()
+            raise
 
 
 # Deaf-listener watchdog (2026-09-26, SAF-001). Wingman's own KeyPress

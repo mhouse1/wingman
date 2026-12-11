@@ -53,10 +53,6 @@ _OBJECTIVE_ROWS = (
     ("priority_target", "priority target"),
 )
 
-# ADR 163 / ADR 165: the evade trial's arms, in the order the summary prints them.
-_TRIAL_ARMS = ("evade", "control")
-
-
 def objectives_flown_lines(objectives: dict) -> "list[str]":
     """The objectives block: the total, then a row for each kind, at zero too.
     The session summary prints it, and the pursuit's tally prints it in green
@@ -99,24 +95,6 @@ def squadron_ranking_lines(readings: list) -> "list[str]":
             f"{int(last['trophies']):,}  (last of {len(readings)} reading(s); ADR 166)"]
 
 
-def trial_round_lines(by_arm: dict) -> "list[str]":
-    """ADR 165: each arm's rounds in the evade trial, with their PERFORMANCE
-    readings per round read; nothing until a round has carried an arm."""
-    if not any(int((by_arm.get(arm) or {}).get("rounds", 0)) for arm in _TRIAL_ARMS):
-        return []
-    lines = []
-    for arm in _TRIAL_ARMS:
-        figures = by_arm.get(arm) or {}
-        rounds, read = int(figures.get("rounds", 0)), int(figures.get("rounds_read", 0))
-        line = f"  {arm + ' arm':<15} : {read} of {rounds} rounds read"
-        if read:
-            k, d, a = (int(figures.get(key, 0)) for key in ("kills", "deaths", "assists"))
-            line += (f": score {int(figures.get('score', 0)) / read:.1f}, K / D / A "
-                     f"{k / read:.1f} / {d / read:.1f} / {a / read:.1f} per round read")
-        lines.append(line + "  (ADR 165)")
-    return lines
-
-
 def _fmt_duration(seconds: float) -> str:
     s = int(seconds)
     h, rem = divmod(s, 3600)
@@ -139,7 +117,7 @@ class MissionStatsTracker:
     Wiring:
       on_event()          — call for named events: respawn_detected, missiles_empty,
                             click_to_detected, flare_burst_deployed, flare_reload,
-                            missile_evade, evade_trial_evade, evade_trial_control
+                            missile_evade
       on_fsm_transition() — chain after existing replay/capture FSM callback
       round_awaits_reading() / record_round_performance() — the end-of-round
                             PERFORMANCE panel: whether a round waits for it, its reading
@@ -351,6 +329,11 @@ class MissionStatsTracker:
             # ADR 179: whether the chase brakes on a fast closure this round.
             self._tag_round("close_brake", event_name.rsplit("_", 1)[1], ts)
 
+        elif event_name in ("pullout_arm_rock", "pullout_arm_fixed"):
+            # ADR 222: whether the chase-hold bypass measures the pull-out from the
+            # rock this round. Drawn at the same round start.
+            self._tag_round("pullout_floor", event_name.rsplit("_", 1)[1], ts)
+
         elif event_name in ("hold_arm_hold", "hold_arm_evade"):
             # ADR 181: whether the chase stays on its target through missile and
             # terrain warnings this round. Drawn at the same round start.
@@ -376,14 +359,6 @@ class MissionStatsTracker:
             # "No card" is a crash or self-inflicted, and sometimes a missed card.
             if self._in_mission:
                 self._current["no_card_deaths"] += 1
-
-        elif event_name in ("evade_trial_evade", "evade_trial_control"):
-            arm = event_name.rsplit("_", 1)[1]
-            self._mark_engagement_arm(ts, arm)
-            # ADR 165: the arm is drawn once a round, so the round's record keeps
-            # the first one it sees.
-            if self._in_mission and self._current.get("trial_arm") is None:
-                self._current["trial_arm"] = arm
 
         elif event_name == "special_weapon_used":
             self._total_special_weapon_used += 1
@@ -594,7 +569,6 @@ class MissionStatsTracker:
                 "redetect_after_s": self._immediate_redetects,
             },
             "missile_engagements": self._engagement_summary(),
-            "evade_trial_rounds": self._trial_rounds(),
             "avg_mission_duration_s": round(avg_duration, 1) if avg_duration is not None else None,
             "missions": self._missions,
         }
@@ -646,7 +620,6 @@ class MissionStatsTracker:
             f"Avg mission time  : {avg}",
         ]
         lines += round_performance_lines(s.get("round_performance") or {})
-        lines += trial_round_lines(s.get("evade_trial_rounds") or {})
         lines += squadron_ranking_lines(s.get("squadron_rankings") or [])
         lines += [
             f"Total respawns    : {s['total_respawns']}",
@@ -695,13 +668,6 @@ class MissionStatsTracker:
                 f"  without evade   : "
                 f"{surv(eng['not_evaded_survival'], eng['not_evaded_total'], eng['not_evaded_died'])}",
             ]
-            if eng.get("trial_evade_total") or eng.get("trial_control_total"):
-                lines.append(
-                    f"  pursuit trial   : evade arm "
-                    f"{surv(eng['trial_evade_survival'], eng['trial_evade_total'], eng['trial_evade_died'])}"
-                    f", control arm "
-                    f"{surv(eng['trial_control_survival'], eng['trial_control_total'], eng['trial_control_died'])}"
-                    f"  (ADR 163)")
         # Operator, 2026-10-09: "i only want it to print total counts during
         # wingman session summary." Shown at zero too: a session that flew
         # through nothing is what the line is read for.
@@ -743,7 +709,6 @@ class MissionStatsTracker:
             "last_alert_ts": ts,
             "alerts": 1,
             "evaded": False,
-            "trial_arm": None,
             "died_after_s": None,
         })
 
@@ -753,17 +718,6 @@ class MissionStatsTracker:
         last = self._engagements[-1]
         if ts - last["last_alert_ts"] <= _EVADE_ATTRIBUTION_S:
             last["evaded"] = True
-
-    def _mark_engagement_arm(self, ts: float, arm: str) -> None:
-        """ADR 163: the pursuit trial's arm for the engagement this alert opened.
-
-        The arm is what the engagement was assigned, so the trial is read by arm,
-        whether or not the evade could start (a dive recovery, an eject)."""
-        if not self._engagements:
-            return
-        last = self._engagements[-1]
-        if ts - last["last_alert_ts"] <= _EVADE_ATTRIBUTION_S:
-            last["trial_arm"] = arm
 
     def _attribute_death(self, ts: float) -> None:
         """Attribute a death to the most recent engagement still in window."""
@@ -776,17 +730,11 @@ class MissionStatsTracker:
     def _engagement_summary(self) -> dict:
         """Survival rate split by whether an evade fired — the V5 measure."""
         buckets = {"evaded": [0, 0], "not_evaded": [0, 0]}  # [total, died]
-        trial = {"evade": [0, 0], "control": [0, 0]}         # ADR 163, by arm
         for e in self._engagements:
             key = "evaded" if e["evaded"] else "not_evaded"
             buckets[key][0] += 1
             if e["died_after_s"] is not None:
                 buckets[key][1] += 1
-            arm = e.get("trial_arm")
-            if arm in trial:
-                trial[arm][0] += 1
-                if e["died_after_s"] is not None:
-                    trial[arm][1] += 1
 
         def rate(total: int, died: int):
             return round((total - died) / total, 3) if total else None
@@ -800,32 +748,11 @@ class MissionStatsTracker:
             "not_evaded_total": buckets["not_evaded"][0],
             "not_evaded_died": buckets["not_evaded"][1],
             "not_evaded_survival": rate(*buckets["not_evaded"]),
-            "trial_evade_total": trial["evade"][0],
-            "trial_evade_died": trial["evade"][1],
-            "trial_evade_survival": rate(*trial["evade"]),
-            "trial_control_total": trial["control"][0],
-            "trial_control_died": trial["control"][1],
-            "trial_control_survival": rate(*trial["control"]),
             "detail": [
                 {k: v for k, v in e.items() if k != "last_alert_ts"}
                 for e in self._engagements
             ],
         }
-
-    def _trial_rounds(self) -> dict:
-        """ADR 165: the rounds each arm of the evade trial was drawn for, and the
-        sums of their PERFORMANCE readings. A round is a mission that ended on the
-        end screen, the only kind a reading attaches to, and that wingman flew
-        throughout: one with a manual takeover is left out (operator, 2026-10-29)."""
-        by_arm = {}
-        for arm in _TRIAL_ARMS:
-            rounds = [m for m in self._missions
-                      if m.get("trial_arm") == arm and m.get("outcome") == "click_to"
-                      and not m.get("manual_takeover_count")]
-            read = [m["performance"] for m in rounds if m.get("performance")]
-            by_arm[arm] = {"rounds": len(rounds), "rounds_read": len(read),
-                           **{key: sum(p[key] for p in read) for key in self._round_totals}}
-        return by_arm
 
     def record_jet(self, name: "str | None") -> None:
         """The jet on the lobby as PLAY was clicked (ADR 167), or a new one read
@@ -861,7 +788,6 @@ class MissionStatsTracker:
             "no_card_deaths": 0,        # ADR 172: deaths the kill card read no card for
             "outcome": "unknown",
             "performance": None,
-            "trial_arm": None,          # ADR 165: the evade trial's arm for this round
             "tags": {"jet": self._jet} if self._jet else {},    # ADR 167
         }
         pending, self._tags_pending = self._tags_pending, {}

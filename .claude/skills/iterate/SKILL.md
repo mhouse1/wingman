@@ -1,6 +1,6 @@
 ---
 name: iterate
-description: Run one live-fix cycle on wingman — review the newest session log, diagnose from measurement, fix with tests, pass the gates, LAUNCH wingman live, and watch for the failure to recur. Every cycle ends with wingman running (or a named blocker); invoking this skill is the operator's authorization to run it, so never close a cycle by asking whether to. The same authorization covers the next step each Watch finding names (offline analysis now, code at the next session boundary): do it, do not offer it. Use when the operator says "iterate", reports a live misbehaviour, or asks to review a log and act on it. Also supports a self-directed continuous mode — triggered by phrasing like "iterate with your recommendations", "keep looping", or "until I tell you to stop" — that picks its own target each cycle, keeps a running ELI5 changelog, and reschedules itself until the operator stops it or the session ends.
+description: Run one live-fix cycle on wingman — review the newest session log, diagnose from measurement, fix with tests, pass the gates, LAUNCH wingman live, and watch for the failure to recur. Every cycle ends with wingman running (or a named blocker); invoking this skill is the operator's authorization to run it, so never close a cycle by asking whether to. It also authorizes switching a running session, the operator's included, to newly gated code: finish the round with z, then relaunch the same make target. The same authorization covers the next step each Watch finding names (offline analysis now, code once gated): do it, do not offer it. Use when the operator says "iterate", reports a live misbehaviour, or asks to review a log and act on it. Also supports a self-directed continuous mode — triggered by phrasing like "iterate with your recommendations", "keep looping", or "until I tell you to stop" — that picks its own target each cycle, keeps a running ELI5 changelog, and reschedules itself until the operator stops it or the session ends.
 ---
 
 # Iterate
@@ -25,8 +25,9 @@ exactly as in loop mode. Items 4 and 5 are not optional and are not a question
 for the operator. A report that ends "want me to start a live run?" has skipped
 both: on 2026-09-24 a cycle closed that way, with the gates green and the
 documents written, and the operator had to point out that this skill says to
-run. The only time step 5 lets you ask instead of run is the one case it names
-(a session that is not yours is already running).
+run. A running session that predates the gated change is not a reason to ask
+either: switch it to the new code (step 5, "Switching a running session to new
+code"), whoever started it.
 
 **The same goes for the next step a finding names.** A cycle does not end at the
 first report. While its run is under Watch, every finding that names a next step
@@ -42,11 +43,13 @@ How to act depends on what the step touches:
 
 - **Nothing the run reads** (an offline script over the logs, a measurement, a
   test, a tracking-document row): do it now. It cannot disturb the run.
-- **Code the run executes** (`wingman/`, `config.yaml`) while your own run is
-  live: build it and gate it now. It takes effect at the next session boundary,
-  because the ADR 202 loop relaunches from the working tree every 30 rounds.
-  Say which session is the first with the change, and give it its own row in
-  the tracking document. One change per boundary still holds (step 3).
+- **Code the run executes** (`wingman/`, `config.yaml`) while a run is live,
+  yours or the operator's: build it and gate it now. Once the gate is green, do
+  not wait hours for the next session boundary: switch the running session to the
+  new code (step 5, "Switching a running session to new code"). Let the boundary
+  pick it up only when it is a round or two away. Say which session is the first
+  with the change, and give it its own row in the tracking document. One change
+  per boundary still holds (step 3).
 
   **The working tree is what the next session flies, edited or not.** If a
   boundary arrives while an edit is half done or before its gate is green, the
@@ -61,9 +64,10 @@ How to act depends on what the step touches:
   close but not exact. The boundary itself logs `SESSION CYCLE: round N of N
   finished`. Never copy a change into the main tree within a round or two of
   the boundary.
-- **Something reserved to the operator** (git, their own session, deleting
-  their data, a decision the measurement cannot settle): this is the only kind
-  of step you ask about.
+- **Something reserved to the operator** (git, deleting their data, a decision
+  the measurement cannot settle): this is the only kind of step you ask about.
+  Ending a running session to switch it to gated code is not on this list
+  (operator, 2026-12-10). Neither is relaunching the target it ran.
 
 ## Loop Mode
 
@@ -299,13 +303,44 @@ exists to run (an unattended run is the normal case, not a special one).
      running game and its display, so yours ends with `XIO: fatal IO error on X server ":3"` and
      exit 2), that is not a failure: theirs is now the run. Record what yours produced from the
      rotated log, then Watch theirs read-only. It happened at 00:49 on 2026-09-25.
-   - **A session you did not start is the operator's own.** Do not start a
-     second one — both want `:3` and the account, and `make r1` kills and
-     relaunches the game — and do not stop it. Copy its log into your scratchpad
-     and Watch the copy. If it started before your change it cannot exercise
-     it: report `blocked: your session (started HH:MM) predates the fix; stop
-     it with z when a round ends and I will launch`, and Watch it anyway. That
-     is the only situation where you ask instead of run.
+   - **A session you did not start is the operator's own.** Never start a
+     second one beside it: both want `:3` and the account, and `make r1` kills
+     and relaunches the game. If it started after your change, it is the run:
+     Watch it. If it started before, it cannot exercise the change, so switch
+     it (below) on the same target it runs. Do not ask, and do not wait hours for
+     its boundary. The operator, 2026-12-10: "you should have switched without me
+     asking".
+
+   **Switching a running session to new code.** This applies when the gate is
+   green and the running session, yours or the operator's, predates the change.
+
+   - **When.** Switch unless the loop's boundary is a round or two away (count
+     the rounds as in "Code the run executes" above). There, the loop picks up
+     the gated tree at no cost.
+   - **When not.** Wait while the operator is at the controls: `GAME_BATTLE_MANUAL`,
+     a takeover line in the last few minutes, or `XKey[:3]` key presses that
+     wingman did not make (the inbox and chat fire hotkeys). Also wait if the
+     operator said in this request not to stop it.
+   - **How.**
+     1. Note the target the loop runs: `pgrep -af "[m]ake.* r[123]?( |$)"`, for
+        example `make r3`.
+     2. Press `z` from a battle state with the conditional command in
+        "Stopping" below. Wingman finishes the round, stops at the lobby and closes
+        the game.
+     3. Confirm `FINISH ROUND: requested` within about 15 s.
+     4. Wait for both the interpreter and the loop to exit. A `z` exit is 0, not
+        75, so it ends the ADR 202 loop. The loop still starts the after-session
+        step (`trial-shares`, then the airspace rebuild) in the background. Wait
+        until that step has rewritten
+        `test_screenshots/terrain/airspace-after-session.txt` (a fresh mtime and a
+        `trial-shares:` line) before relaunching, so the new session reads the new
+        trial shares. Never touch the file yourself.
+     5. Relaunch that same target detached (step 2). The relaunch is a new loop
+        on the operator's account. Report it as `switched: <target> relaunched
+        at HH:MM on the gated tree`.
+   - **Record.** Give the cut-short session its row, with its round count and
+     "ended early by `z` to switch to <change>", and give the new session its own
+     row.
 
 2. **Launch detached**, in a later tool call than the pre-flight, after reading
    its output. Use an ordinary foreground Bash call that detaches the run, never
@@ -351,9 +386,15 @@ exists to run (an unattended run is the normal case, not a special one).
 
 **Not launching is legitimate only for these reasons**, and each is reported as
 `blocked: <reason>` in the closing report, never as a question about whether to
-run: the operator's own session is running (above); a gate failed and you cannot
-diagnose it; the operator said in this request not to run; the game or display
-is unavailable (`make nested-status` and the game executable say so).
+run:
+
+- the operator is at the controls (above: wait, then switch);
+- a gate failed and you cannot diagnose it;
+- the operator said in this request not to run, or not to stop their session;
+- the game or display is unavailable (`make nested-status` and the game
+  executable say so).
+
+A running session that predates the change is not on this list: switch it.
 
 **A fix for a rare or intermittent failure is not an exception.** "Small
 samples mislead" (above) means a short check afterward cannot prove the fix
@@ -506,9 +547,16 @@ looking correct.
   ask branch swallowed the run: the cycle closed on "want me to start a live run?"
   with the gates green (2026-09-24). Wanting to be careful with the operator's game
   account is real, and it is already answered — the operator invoked this skill.
-  Check for a session that is not yours, and otherwise launch. Carefulness belongs
-  in the pre-flight and in reading a recipe before you run it, not in withholding
-  the run.
+  Check whether a running session already has the change, and otherwise launch
+  or switch. Carefulness belongs in the pre-flight and in reading a recipe before
+  you run it, not in withholding the run.
+- **"Should we switch?" is the same trap with a running session.** On 2026-12-10
+  ADR 222 passed its gate at 01:30 while the operator's `make r3` loop, started
+  before the change, had about 2 h 20 min to its boundary. The reply recommended
+  switching and asked first, and the operator answered: "you should have switched
+  without me asking". When the gate is green and the session predates the change,
+  end it with `z` and relaunch its target ("Switching a running session to new
+  code", step 5).
 - **"Want me to do X?" is the same trap after the launch.** On 2026-11-29 a Watch
   finding named an offline check that could not touch the run, and the reply
   offered it instead of doing it. A recommendation you would carry out on

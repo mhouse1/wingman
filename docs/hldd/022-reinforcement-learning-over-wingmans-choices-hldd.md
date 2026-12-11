@@ -8,6 +8,53 @@ Operator, 2026-11-29: "create an HLDD doc for implementing RL". This came after 
 [Design 017](017-terrain-map-from-flight-footage-hldd.md) had become reinforcement learning, and whether RL
 should come after Design 017's refinement.
 
+## Revision (2026-12-10, version 1.10.0): ADR 214's verdict is in, so ADR 174 is next
+
+- **ADR 214's escape is off, by its Validation 5** (Performance 012). Over 13 sessions (276 rounds) it
+  scored 88 a round less than its control within sessions (p 0.022). Its crash advantage had shrunk
+  to 0.18 a round (p 0.135).
+- **Three terrain trials, one pattern** (measured, Performance 013). In each, the arm that crashes
+  less scores less:
+  - ADR 172: the `override` arm crashes less.
+  - ADR 174: the `map` arm crashes less, and P(map scores more) is 0.021 over 333 sessions.
+  - ADR 214: the `escape` arm crashes less.
+- **Why, inferred:** a manoeuvre that keeps the aircraft off the ground also keeps it off its target.
+  ADR 214's evidence prices a death at about 41 points and a kill at about 143. So 0.34 fewer kills a
+  round outweigh 0.18 fewer crashes. Crashes alone would have picked the losing arm three times.
+- **ADR 174 is unblocked.** Its share can move on score by its own ADR, as ADR 221 does for ADR 172.
+  That ADR is [ADR 223](../adr/223-the-map-warning-trial-moves-its-share-on-score.md) (2026-12-10), Phase 5's third trial;
+  the dry run moves the map arm's share 0.50 to 0.40 (P(map scores more) 0.018 over 332 sessions).
+  One share moves at a time, and ADR 172's has reached its target: 0.933, equal to its P.
+
+## Revision (2026-12-09, version 1.10.0): score per round, compared within sessions, can be a trial's outcome
+
+- **What was measured** ([Performance 013](../performance/013-crashes-and-score-by-arm-in-the-per-round-trials.md),
+  over every session stats file). In two of the four per-round trials, crashes and score point opposite
+  ways:
+  - [ADR 172](../adr/172-agreeing-terrain-warnings-leave-the-resupply-run-in-half-the-rounds.md)'s
+    resupply holdoff crashes 9% more a round than its `override` arm. It also scores 14 more a round (47
+    in December), over 356 sessions.
+  - [ADR 174](../adr/174-the-map-warning-starts-the-emergency-climb-in-half-the-rounds.md)'s map warning
+    crashes 6% less than its `control` arm and scores 21 less.
+  - A share moved by crashes alone would send both trials toward the arm that scores less.
+  - ADR 204's start climb agrees on both outcomes, so [ADR 211](../adr/211-the-start-climb-trial-moves-its-own-share.md)
+    keeps crashes as its outcome.
+- **What changes.**
+  - The rule "never score per round" (Non-goals, and Phase 5 below) came from score's noise. Score has an
+    SD of about 200 a round and swings between sessions on unchanged code
+    ([Design 018](018-score-per-round-in-grafana-hldd.md)).
+  - Comparing the arms within sessions takes out the swings between sessions. A trial with thousands of
+    rounds then resolves differences of 15 to 50 a round. ADR 172's 6,093 rounds put the chance that its
+    holdoff scores more at 0.939.
+  - So score per round, compared within sessions, can be a per-round trial's outcome. It is also the
+    measure the operator judges wingman by.
+- **The second Phase 5 trial** is ADR 172's holdoff, on score
+  ([ADR 221](../adr/221-the-resupply-holdoff-trial-moves-its-share-on-score.md)).
+- **ADR 174 is next, after ADR 214's verdict.** ADR 214 Validation 3 compares within ADR 174's draw, so
+  ADR 174's share must stay at 0.5 until then.
+- **Still out: score as the golden-path bandit's reward** (Phases 1 to 3). Its decisions are parts of a
+  round, and a round's score cannot be split among them.
+
 ## Revision (2026-12-08, version 1.10.0): the golden-path decision point is blocked
 
 Both golden-path followers lost their trials after this design was written. Phases 1 to 3 and 6 are blocked,
@@ -58,7 +105,8 @@ that loop for **choices**, not for flying:
 | Shadow draws (Phase 2) | Blocked |
 | Flown bandit (Phase 3) | Blocked |
 | Shared round-trial class (Phase 4) | Built 2026-12-08: `wingman/round_trial.py`. The eight classes inherit `RoundTrial`, the two inline draws call its `draw`, and each trial reports its arm's `probability`. `tests/test_round_trial.py` checks each trial draws the same sequence as before and fails on a new copied draw. No log line changed |
-| Adaptive trial shares (Phase 5) | Built 2026-12-08 for one trial: [ADR 211](../adr/211-the-start-climb-trial-moves-its-own-share.md), ADR 204's start climb on crashes per round (`scripts/trial-shares.py` after each session; `round_trial.p_first_better`, `next_share`, `read_share`; read only by a live run). First flown from the next session of the operator's 2026-12-08 02:02 loop |
+| Adaptive trial shares (Phase 5) | Built 2026-12-08 for one trial: [ADR 211](../adr/211-the-start-climb-trial-moves-its-own-share.md), ADR 204's start climb on crashes per round (`scripts/trial-shares.py` after each session; `round_trial.p_first_better`, `next_share`, `read_share`; read only by a live run). First flown from the next session of the operator's 2026-12-08 02:02 loop. Second trial, on score per round: [ADR 221](../adr/221-the-resupply-holdoff-trial-moves-its-share-on-score.md), ADR 172's resupply holdoff (`round_trial.p_first_higher`; the script keeps a table of trials). Its share was first read at 18:13:36 on 2026-12-09, by a session that flew no rounds. The first rounds at the adaptive share are in the operator's `make r3` session from 18:27:27. After its 30 rounds, `trial-shares` moved the share from 0.60 to 0.70 (P 0.936 over 358 sessions), and the session from 21:47:31 flies at 0.70. After that one, 0.70 to 0.80 (P 0.933 over 359 sessions), read at 00:46:08 on 2026-12-10. Override scored more within both sessions (by 47 and 27 a round, each under one standard error) |
+| Per-round trials on the shared class, fixed share | [ADR 222](../adr/222-in-half-the-rounds-the-chase-hold-bypass-measures-the-pull-out-from-the-rock.md) (2026-12-10): the chase-hold bypass measures the pull-out from the rock in `rock` rounds (share 0.5, `pullout_floor` tag), judged on score within sessions with crash deaths beside it. It is built on `RoundTrial` with a fixed share; it gets an adaptive share only by its own ADR, after its verdict. First flown 2026-12-10 from 01:37:58, when the operator's `make r3` loop was switched to it with `z`. In that session's fourth round a fix inside the rock gave a rock above the aircraft. Such fixes were 23% of the readings that met the rock floor, so ADR 222 D2 was amended the same night: such a fix gives no rock |
 | Context by jet (Phase 6) | Blocked: it splits Phase 3's posteriors |
 
 ## Why
@@ -102,7 +150,9 @@ that loop for **choices**, not for flying:
 - **No simulator.** Design 020's meshes give the terrain, not the flight model.
 - **No learning in flight.** Wingman reads the golden file and checks it for a rebuild once a minute, as now.
 - **No tuning of continuous gains** (`kp`, `entry_m`, `capture_m`). See open question 3.
-- **Score per round is never a reward.** It is too noisy ([Design 018](018-score-per-round-in-grafana-hldd.md)).
+- **Score per round is never a reward for decisions inside a round** (Phases 1 to 3). It is too noisy
+  ([Design 018](018-score-per-round-in-grafana-hldd.md)), and a round's score cannot be split among its
+  decisions. A per-round trial may use it, compared within sessions (revision of 2026-12-09).
 - **No choosing the ring.** Phase 5a found no gain from choosing the ring by score (26% against 28%).
 
 ## Terms
@@ -257,7 +307,8 @@ ADR 205's follow arm crashed on 15 of 50 runs against 9 of 45 on control (Fisher
   `allocation: fixed` (the default) or `thompson`. The share stays inside `[floor, 1 - floor]`.
 - **Only for a trial with a clean outcome counted per round or per event.** Examples: re-arms per round
   (the outcome ADR 205 and 206 were judged on), terrain deaths per life (ADR 204's start climb) or crashes
-  per run. Never score per round.
+  per run. Score per round counts too, compared within sessions, where crashes and score disagree
+  (revision of 2026-12-09, ADR 221).
 - **Judged by rounds within sessions.** The arm is drawn per round, and runs within a round cluster: a
   run-level test read z +2.27 over a period with no change. A count per round (re-arms) takes a Gamma
   posterior on its rate; a share per event (a crash per run) takes a Beta. The share is set once per
@@ -268,8 +319,21 @@ ADR 205's follow arm crashed on 15 of 50 runs against 9 of 45 on control (Fisher
   ([ADR 211](../adr/211-the-start-climb-trial-moves-its-own-share.md), operator's choice, 2026-12-08). The
   ring descent named here first ([ADR 210](../adr/210-an-empty-rack-search-comes-down-to-the-rings-height.md))
   has been off since 2026-12-07 09:17, by its Validation 4.
-- The after-session step writes the shares to an untracked file. Open question 4 is where. Tests and replay
-  runs read the shipped default, so `config.yaml` never holds learned state (CR-018-16).
+- **The second** is ADR 172's resupply holdoff, judged on score per round within sessions
+  ([ADR 221](../adr/221-the-resupply-holdoff-trial-moves-its-share-on-score.md), 2026-12-09). Its
+  holdoff arm crashes more and scores more. ADR 174's map warning follows after ADR 214's verdict. That verdict came on 2026-12-10: ADR 214 is off.
+- The after-session step writes the shares to an untracked file, `test_screenshots/trials/<trial>.json`
+  (ADR 211; open question 4). Tests and replay runs read the shipped default, so `config.yaml` never holds
+  learned state (CR-018-16).
+- **A new per-round trial starts on the shared class with a fixed share**, as ADR 222 did (2026-12-10). It
+  is judged on score within sessions, with crash deaths beside it, and is made adaptive only by a later ADR.
+- **An arm takes a perception value on its producer's terms.** If the producer will not act on a reading,
+  the arm does not act on it either. The terrain service never warns from a fix that puts the aircraft
+  inside the rock. ADR 222's first version still read a rock from such fixes. They were 1.5% of the
+  readings under the chase hold but 23% of those where its rock floor broke the hold, and the first live
+  break was one. An arm that adds breaks on bad readings loses on score for a reason that has nothing to
+  do with its idea. Before a trial flies, count how often its condition holds on readings the producer
+  rejects.
 
 ### Context by jet (Phase 6)
 
@@ -350,8 +414,9 @@ stand without them.
 3. **Continuous gains.** `kp`, `entry_m`, `capture_m` and `lookahead_m` are untuned starting values. Bayesian
    optimisation across sessions could tune them, but each point costs tens of hours of play (inferred from
    the sample budget). Not designed.
-4. **Where learned trial shares live.** Next to the golden files in `test_screenshots/terrain/`, or a new
-   untracked state file. Never `config.yaml` or `config.local.yaml`, which hold the operator's settings.
+4. **Where learned trial shares live.** Answered by ADR 211 (2026-12-08): one untracked file per trial,
+   `test_screenshots/trials/<trial>.json`, written after each session by `scripts/trial-shares.py`. Never
+   `config.yaml` or `config.local.yaml`, which hold the operator's settings.
 5. **Takeover censoring.** An operator takeover mid-run drops the decision. If the operator takes over
    because an arm is flying badly, that hides the arm's failures. Count takeovers per arm and look before
    choosing.
@@ -369,7 +434,15 @@ stand without them.
 - [ADR 210](../adr/210-an-empty-rack-search-comes-down-to-the-rings-height.md): the ring descent, first
   named for Phase 5 and off since 2026-12-07.
 - [ADR 211](../adr/211-the-start-climb-trial-moves-its-own-share.md): Phase 5's first trial.
+- [ADR 221](../adr/221-the-resupply-holdoff-trial-moves-its-share-on-score.md): Phase 5's second trial,
+  the first on score. Its evidence is
+  [Performance 013](../performance/013-crashes-and-score-by-arm-in-the-per-round-trials.md).
+- [ADR 222](../adr/222-in-half-the-rounds-the-chase-hold-bypass-measures-the-pull-out-from-the-rock.md): a
+  per-round trial on the shared class with a fixed share, judged the same way (Performance 013).
+- [ADR 223](../adr/223-the-map-warning-trial-moves-its-share-on-score.md): Phase 5's third trial, ADR 174's
+  map warning on score (Performance 013).
 - [Design 020](020-terrain-service-from-the-maps-own-geometry-hldd.md): the position fix every decision rests
   on.
-- [Design 018](018-score-per-round-in-grafana-hldd.md): score per round, kept as a report and never used as
-  a reward.
+- [Design 018](018-score-per-round-in-grafana-hldd.md): score per round. It is a report, and since the
+  2026-12-09 revision it is also a per-round trial's outcome, compared within sessions. It is never a
+  reward for decisions inside a round.

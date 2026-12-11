@@ -9,8 +9,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from wingman.airspace import (FREE, GROUND, NOT_KNOWN, AirspaceQuery, AirspaceRecord, Crash,
-                              HeightMap, Rearm, Sample, build_record, mesh_check)
+from wingman.airspace import (FREE, GROUND, INSIDE_GROUND_M, NOT_KNOWN, AirspaceQuery,
+                              AirspaceRecord, Crash, HeightMap, Rearm, Sample, build_record,
+                              mesh_check)
 
 _SPEC = importlib.util.spec_from_file_location("airspace_record", Path("scripts/airspace-record.py"))
 ar = importlib.util.module_from_spec(_SPEC)
@@ -129,6 +130,25 @@ def test_a_point_inside_the_ground_is_dropped_but_an_overhang_gap_is_free():
     assert rec.overhang[_cell_of(rec, 32.0, 32.0)]
 
 
+
+def test_the_gap_has_the_tolerance_at_its_underside_as_at_its_floor():
+    """CR-020-01: a climb a few metres into an overhang's underside is a lagging fix or
+    altitude, as a descent a few metres into its floor is; neither is inside the ground."""
+    top = np.zeros((160, 160), np.float32)
+    top[80:84, 80:84] = 1000.0
+    floor = np.full_like(top, np.nan)
+    ceil = np.full_like(top, np.nan)
+    floor[80:84, 80:84] = 0.0
+    ceil[80:84, 80:84] = 600.0
+    hm = HeightMap(top, 16.0, -1280.0, floor, ceil)
+
+    def inside(alt):
+        return bool(hm.inside(32.0, 32.0, alt))
+    assert not inside(600.0 + INSIDE_GROUND_M - 1.0)         # just into the underside
+    assert inside(600.0 + INSIDE_GROUND_M + 1.0)             # in the rock
+    assert not inside(1.0 - INSIDE_GROUND_M)                 # just under the floor
+
+
 def test_fill_through_a_ridge_is_dropped_where_it_would_be_inside_rock():
     top = np.zeros((160, 160), np.float32)
     top[:, 80:84] = 2000.0                     # a north-south ridge at x 0..64
@@ -160,6 +180,17 @@ def test_save_and_load_round_trip(tmp_path):
     assert back.floor_at(100.0, 100.0) == 520.0
     np.testing.assert_array_equal(back.passes, rec.passes)
     assert back.rearms.tolist() == [[2.0, 5.0, 6.0, 700.0, 0.0], [3.0, 7.0, 8.0, 650.0, 1.0]]
+
+
+
+def test_a_save_replaces_the_file_whole_and_leaves_no_temporary_file(tmp_path):
+    """CR-020-07: the ADR 202 loop rebuilds the records while the next session starts."""
+    path = tmp_path / "test-airspace.npz"
+    for alt in (500.0, 650.0):
+        rec, _ = _rec([Sample(0.0, 100.0, 100.0, alt, life=1)])
+        rec.save(str(path))
+    assert [f.name for f in tmp_path.iterdir()] == ["test-airspace.npz"]
+    assert AirspaceRecord.load(str(path)).floor_at(100.0, 100.0, trusted=False) == 650.0
 
 
 def test_height_map_rows_are_z_and_columns_are_x():

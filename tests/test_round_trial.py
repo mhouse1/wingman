@@ -10,7 +10,6 @@ import pytest
 
 from wingman.agreement_trial import AgreementTrial
 from wingman.closing_brake import ClosingBrake
-from wingman.evade_trial import EvadeTrial
 from wingman.golden_follow import GoldenFollowTrial
 from wingman.lead_ring import RingAimTrial
 from wingman.pursuit_hold import PursuitHoldTrial
@@ -83,18 +82,6 @@ def test_each_trial_draws_its_own_arms_as_before():
         assert trial.rounds == 50
 
 
-def test_evade_trial_draws_on_its_first_engagement():
-    trial = EvadeTrial(1.0, rng=random.Random(1))
-    trial.new_round()
-    assert trial.rounds == 0 and trial.arm is None
-    arm, opened = trial.on_alert(10.0, in_pursuit=True)
-    assert opened and arm == "evade" and trial.arm == "evade" and trial.rounds == 1
-    trial.on_alert(20.0, in_pursuit=True)
-    assert trial.rounds == 1            # one draw a round
-    trial.new_round()
-    assert trial.arm is None
-
-
 def test_no_module_copies_the_draw():
     """Every per-round draw goes through round_trial; a new copy fails here."""
     offenders = []
@@ -118,7 +105,9 @@ import inspect  # noqa: E402
 import json  # noqa: E402
 
 from wingman import main as main_module  # noqa: E402
-from wingman.round_trial import TRIALS_DIR, next_share, p_first_better, read_share  # noqa: E402
+from wingman.config_schema import schema_default  # noqa: E402
+from wingman.round_trial import (TRIALS_DIR, mean_difference_within, next_share,  # noqa: E402
+                                 p_first_better, p_first_higher, rate_ratio_within, read_share)
 
 REPO = WINGMAN.parent
 
@@ -145,6 +134,74 @@ def test_p_first_better_is_unsure_when_sessions_disagree():
     p = p_first_better(sessions, lower_is_better=True, draws=2000, seed=3)
     assert 0.35 < p < 0.65
     assert p == p_first_better(sessions, lower_is_better=True, draws=2000, seed=3)
+
+
+def test_p_first_better_resamples_as_it_did_before_the_score_outcome():
+    """ADR 221 moved the resampling into one helper for both outcomes; the values
+    were taken from the code before the move."""
+    assert p_first_better([(10, 1, 10, 5), (10, 5, 10, 1)] * 6, lower_is_better=True,
+                          draws=2000, seed=3) == 0.496
+    assert p_first_better([(12, 3, 9, 4), (7, 2, 11, 1), (15, 6, 15, 5), (4, 0, 6, 2),
+                           (20, 9, 3, 1)], lower_is_better=True, draws=1000, seed=7) == 0.528
+
+
+# ADR 221: score per round, compared within sessions. Session A scores 500 a round in both
+# arms and drew mostly `first`; session B scores 200 in both and drew mostly `second`.
+_SCORE_SIMPSON = [([500.0] * 20, [500.0] * 4), ([200.0] * 10, [200.0] * 30)]
+
+
+def test_the_mean_difference_is_taken_within_sessions():
+    assert mean_difference_within(_SCORE_SIMPSON) == 0.0
+    pooled = (20 * 500 + 10 * 200) / 30 - (4 * 500 + 30 * 200) / 34
+    assert pooled > 160, "pooled, `first` looks 165 a round better"
+    assert p_first_higher(_SCORE_SIMPSON * 3, draws=500) == 0.5
+
+
+def test_the_mean_difference_weighs_a_session_by_its_rounds_in_both_arms():
+    # One round of each arm, +100, weighs 1/2; ten of each, -10, weighs 5.
+    assert mean_difference_within([([100], [0]), ([0] * 10, [10] * 10)]) == pytest.approx(0.0)
+    # A session that drew one arm says nothing.
+    assert mean_difference_within([([700, 800], [])]) is None
+    assert mean_difference_within([]) is None
+
+
+def test_p_first_higher_follows_the_scores():
+    higher = [([600, 500, 700], [400, 500, 300])] * 5
+    assert p_first_higher(higher, draws=300) == 1.0
+    assert p_first_higher([(b, a) for a, b in higher], draws=300) == 0.0
+    assert p_first_higher([]) == 0.5
+    assert p_first_higher([([500], [])], draws=100) == 0.5
+    mixed = [([600], [400]), ([400], [600])] * 6
+    p = p_first_higher(mixed, draws=2000, seed=3)
+    assert 0.35 < p < 0.65 and p == p_first_higher(mixed, draws=2000, seed=3)
+
+
+
+# ADR 216 (CR-020-04): one session's arms are compared with each other, never with another
+# session's. Session A crashes every other round in both arms and drew mostly `first`;
+# session B crashes one round in ten in both arms and drew mostly `second`.
+_SIMPSON = [(20, 10, 4, 2), (10, 1, 30, 3)]
+
+
+def test_the_rate_ratio_is_taken_within_sessions():
+    assert rate_ratio_within(_SIMPSON) == pytest.approx(1.0)
+    pooled = (11 / 30) / (5 / 34)
+    assert pooled > 2.4, "pooled, `first` looks two and a half times worse"
+    assert rate_ratio_within([(10, 1, 10, 5)] * 3) == pytest.approx(0.2)
+
+
+def test_the_rate_ratio_needs_a_session_with_both_arms_and_an_event():
+    assert rate_ratio_within([]) is None
+    assert rate_ratio_within([(10, 3, 0, 0), (0, 0, 10, 1)]) is None    # one arm each
+    assert rate_ratio_within([(10, 0, 10, 0)]) is None                  # no event in either
+    assert rate_ratio_within([(10, 2, 10, 0)]) == float("inf")
+    assert rate_ratio_within([(10, 0, 10, 2)]) == 0.0
+
+
+def test_p_first_better_is_even_when_the_arms_differ_only_between_sessions():
+    """The pooled estimator moved 0.904 to 0.736 on three sessions with no difference between
+    the arms (CR-020-04)."""
+    assert p_first_better(_SIMPSON * 3, lower_is_better=True, draws=500) == 0.5
 
 
 def test_next_share_steps_toward_the_chance_inside_the_floor():
@@ -191,6 +248,8 @@ def test_the_share_steps_by_the_new_rounds_not_by_the_session():
     sessions = [(f"run_{i:02d}_stats.json", (10, 1, 10, 5)) for i in range(6)]
     first = decide(sessions, None)
     assert first["share"] == 0.6 and first["new_rounds"] is None   # no file yet: one step
+    assert first["compared"] == "within sessions (ADR 216)"
+    assert first["rate_ratio_within"] == 0.2
     assert first["last_session"] == "run_05_stats.json"
     again = decide(sessions, first)
     assert again["share"] == 0.6 and again["new_rounds"] == 0      # no new session: no step
@@ -207,14 +266,125 @@ def test_the_share_steps_by_the_new_rounds_not_by_the_session():
     assert pruned["new_rounds"] == 30 and pruned["share"] == 0.9133  # old files gone: still counts
 
 
-def test_the_share_file_is_read_only_inside_mains_live_block():
+def test_the_share_files_are_read_only_inside_mains_live_block():
     """Tests and replays must never draw at a share learned on this machine."""
     src = inspect.getsource(main_module.main)
     start, end = _block(src, "if not replay_mode and not capture_mode:\n        behavior_tree.set_terrain_loom(")
-    read = src.index('read_share(TRIALS_DIR / "start_climb.json"')
-    assert start < read < end
-    assert src.count("read_share(") == 1
+    reads = [i for i in range(len(src)) if src.startswith("read_share(", i)]
+    assert len(reads) == len(_trial_shares().TRIALS) == 3
+    assert all(start < read < end for read in reads)
+    for trial in _trial_shares().TRIALS:      # ADR 211, ADR 221 and ADR 223
+        assert f'TRIALS_DIR / "{trial.tag}.json"' in src[start:end]
     assert TRIALS_DIR == REPO / "test_screenshots" / "trials"
+
+
+def test_the_script_reads_scores_in_finished_tagged_rounds():
+    ts = _trial_shares()
+    stats = {"missions": [
+        {"tags": {"agree_resupply": "holdoff"}, "outcome": "click_to", "performance": {"score": 640}},
+        {"tags": {"agree_resupply": "holdoff"}, "outcome": "lobby_exit", "performance": {"score": 90}},
+        {"tags": {"agree_resupply": "holdoff"}, "outcome": "click_to", "performance": {}},
+        {"tags": {"agree_resupply": "override"}, "outcome": "click_to", "performance": {"score": 0}},
+        {"tags": {"agree_resupply": "override"}, "outcome": "click_to", "performance": {"score": 410}},
+        {"tags": {"start_climb": "skip"}, "outcome": "click_to", "performance": {"score": 999}},
+    ]}
+    assert ts.session_rows(stats, ts.AGREE_RESUPPLY) == ([640], [0, 410])
+    assert ts.session_rows(stats) == (1, 0, 0, 0)      # the start climb still counts crashes
+
+
+def test_a_score_trial_heads_for_the_arm_that_scores_more():
+    """ADR 221: ADR 172's holdoff arm crashes more a round and scores more; its share
+    follows the score."""
+    ts = _trial_shares()
+    sessions = [(f"run_{i:02d}_stats.json", ([600, 520, 700], [450, 480])) for i in range(6)]
+    first = ts.decide(sessions, None, fixed_share=0.5, floor=0.05, max_step=0.10, step_rounds=30,
+                      draws=200, trial=ts.AGREE_RESUPPLY)
+    assert first["share"] == 0.6 and first["p_first_better"] == 1.0
+    assert first["outcome"].startswith("score per round") and first["adr"] == 221
+    assert first["mean_difference_within"] == 141.7
+    assert first["rounds"] == {"holdoff": 18, "override": 12}
+    assert first["mean_score"] == {"holdoff": 606.7, "override": 465.0}
+    sessions.append(("run_06_stats.json", ([300], [700, 650])))     # 3 new rounds
+    again = ts.decide(sessions, first, fixed_share=0.5, floor=0.05, max_step=0.10, step_rounds=30,
+                      draws=200, trial=ts.AGREE_RESUPPLY)
+    assert again["new_rounds"] == 3 and again["share"] == 0.61      # 3/30 of a step
+    assert 0.85 < again["p_first_better"] < 1.0
+    line = ts.summary_line(again, ts.AGREE_RESUPPLY)
+    assert f"P(holdoff scores more) {again['p_first_better']:.3f} over 7 sessions" in line
+    assert "holdoff less override +97.9 a round within sessions" in line
+
+
+def test_every_adaptive_trial_has_its_settings_in_the_schema():
+    ts = _trial_shares()
+    assert [t.tag for t in ts.TRIALS] == ["start_climb", "agree_resupply", "map_warning"]
+    for trial in ts.TRIALS:
+        defaults = {what: schema_default(trial.schema_key(what)) for what in ts.SETTINGS}
+        # ADR 174's map warning was drawn at 0.5 before ADR 223 moved it; its share
+        # keeps that default as the fallback.
+        assert defaults["allocation"] == "fixed"
+        assert defaults["share"] == (0.5 if trial is ts.MAP_WARNING else 0.0)
+        assert ts.trial_config({}, trial) == defaults
+
+
+def test_the_map_warning_trial_heads_for_the_arm_that_scores_more():
+    """ADR 223: ADR 174's `map` arm crashes less and scores less; its share follows the
+    score, read from finished rounds tagged `map_warning`, and the shipped config reads
+    the file."""
+    ts = _trial_shares()
+    assert ts.MAP_WARNING.schema_key("allocation") == "terrain_service.trial_allocation"
+    stats = {"missions": [
+        {"tags": {"map_warning": "map"}, "outcome": "click_to", "performance": {"score": 300}},
+        {"tags": {"map_warning": "control"}, "outcome": "click_to", "performance": {"score": 700}},
+        {"tags": {"map_warning": "map"}, "outcome": "lobby_exit", "performance": {"score": 999}},
+        {"tags": {"agree_resupply": "holdoff"}, "outcome": "click_to", "performance": {"score": 5}},
+    ]}
+    assert ts.session_rows(stats, ts.MAP_WARNING) == ([300], [700])
+    sessions = [(f"run_{i:02d}_stats.json", ([400, 450], [600, 520, 560])) for i in range(6)]
+    first = ts.decide(sessions, None, fixed_share=0.5, floor=0.05, max_step=0.10, step_rounds=30,
+                      draws=200, trial=ts.MAP_WARNING)
+    assert first["share"] == 0.4 and first["p_first_better"] == 0.0 and first["adr"] == 223
+    assert "P(map scores more) 0.000" in ts.summary_line(first, ts.MAP_WARNING)
+    shipped = ts.trial_config(ts.live_config(), ts.MAP_WARNING)
+    assert shipped["allocation"] == "thompson" and shipped["share"] == 0.5
+
+
+def test_the_script_writes_a_score_trial_only_when_its_allocation_is_thompson(
+        tmp_path, monkeypatch, capsys):
+    ts = _trial_shares()
+    stats_dir, trials = tmp_path / "current", tmp_path / "trials"
+    stats_dir.mkdir()
+    rounds = [{"tags": {"agree_resupply": arm}, "outcome": "click_to", "performance": {"score": score}}
+              for arm, score in (("holdoff", 700), ("override", 300)) * 3]
+    for i in range(4):
+        (stats_dir / f"run_2026120{i}_stats.json").write_text(json.dumps({"missions": rounds}))
+    monkeypatch.setattr(ts, "TRIALS_DIR", trials)
+
+    def cfg(allocation):
+        return {"behavior_tree": {"climb": {"warning_agreement": {
+            "resupply_holdoff_share": 0.5, "resupply_holdoff_allocation": allocation}}}}
+    ts.run_trial(ts.AGREE_RESUPPLY, cfg("fixed"), dry_run=False, dirs=[stats_dir])
+    assert not (trials / "agree_resupply.json").exists()
+    assert "allocation fixed" in capsys.readouterr().out
+    ts.run_trial(ts.AGREE_RESUPPLY, cfg("thompson"), dry_run=False, dirs=[stats_dir])
+    written = json.loads((trials / "agree_resupply.json").read_text())
+    assert written["share"] == 0.6 and written["sessions"] == 4
+    assert written["last_session"] == "run_20261203_stats.json"
+    assert "resupply holdoff share 0.500 -> 0.600" in capsys.readouterr().out
+
+
+def test_one_trials_failure_leaves_the_others(monkeypatch, capsys):
+    ts = _trial_shares()
+    ran = []
+
+    def run_trial(trial, cfg, dry_run):
+        ran.append(trial.tag)
+        if trial is ts.START_CLIMB:
+            raise RuntimeError("no stats")
+    monkeypatch.setattr(ts, "run_trial", run_trial)
+    monkeypatch.setattr(ts, "live_config", lambda: {})
+    assert ts.main([]) == 0
+    assert ran == ["start_climb", "agree_resupply", "map_warning"]
+    assert "start climb failed (no stats)" in capsys.readouterr().out
 
 
 def test_set_start_climb_share_replaces_the_trial(monkeypatch, caplog):

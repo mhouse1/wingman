@@ -894,6 +894,14 @@ class TestRewardCrateInALobbyBlackout:
         text = load_config()["crops"]["STALL_PARTS_CRATE"]["text"]
         assert "IDEAL" in text and "MANEUVER" in text
 
+    def test_the_label_reads_jet_upgrade_cards(self):
+        """2026-12-10 09:00: an "F-35 Lightning / READY TO UPGRADE! +75" card stranded
+        the lobby until the liveness limit. The jet's name comes first and the "+75" a
+        line lower, so the crop runs down to that line and reads UPGRADE."""
+        crop = load_config()["crops"]["STALL_PARTS_CRATE"]
+        assert "UPGRADE" in crop["text"]
+        assert crop["coords"][1][1] >= 0.37
+
     def test_the_label_reads_any_plus_card(self):
         """2026-12-04 18:35: '+225 TOKEN DOUBLERS', the third card type to strand the
         lobby. Every card label starts with '+N', so '+' covers the next one."""
@@ -945,3 +953,32 @@ class TestJoinRefusedHoldsReady:
         src = Path("wingman/analyzer.py").read_text(encoding="utf-8")
         click = src.index("self.emit(GameEvent.LOBBY_PLAY_CLICK, crop, frame)")
         assert "self._join_refused_ts = 0.0" in src[click - 200:click]
+
+
+class TestInviteDialogShown:
+    """2026-12-10 07:11:45: ACCEPT did not close the dialog and the log said
+    'accepted'. The read that decides it must tell a failed read from a closed
+    dialog."""
+
+    def _read(self, analyzer, monkeypatch, result):
+        def _ocr(_img, tokens):
+            if isinstance(result, Exception):
+                raise result
+            return (result, 0.0, "ACCEPT" if result else None)
+
+        monkeypatch.setattr(analyzer_module, "_process_text_region", _ocr)
+        monkeypatch.setattr(type(analyzer), "ocr_executor",
+                            property(lambda self: _InlineExecutor()), raising=False)
+        return analyzer.invite_dialog_shown(np.zeros((1200, 1920, 3), np.uint8))
+
+    def test_dialog_up(self, analyzer, monkeypatch):
+        assert self._read(analyzer, monkeypatch, True) is True
+
+    def test_dialog_closed(self, analyzer, monkeypatch):
+        assert self._read(analyzer, monkeypatch, False) is False
+
+    def test_a_failed_read_is_not_a_closed_dialog(self, analyzer, monkeypatch):
+        assert self._read(analyzer, monkeypatch, RuntimeError("ocr died")) is None
+
+    def test_no_frame_is_not_a_closed_dialog(self, analyzer):
+        assert analyzer.invite_dialog_shown(None) is None

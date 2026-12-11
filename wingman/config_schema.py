@@ -575,10 +575,6 @@ SCHEMA = Section(
                 "max_manoeuvre_s": SECONDS,
                 "max_hold_s": SECONDS,
                 "pitch_down": BOOL,
-                # ADR 163 / ADR 165: the share of rounds whose engagements inside a
-                # pursuit the evade may fly, drawn per round. 0 is no evade inside a
-                # pursuit.
-                "pursuit_share": Leaf(types=NUMBER, minimum=0, maximum=1, default=0.0),
                 # FR-011 / ADR 164: roll-right through each flare burst, held this
                 # long after its last flare, and at most flare_roll_max_s.
                 "flare_roll_after_s": Leaf(types=NUMBER, minimum=0, default=2.0),
@@ -683,6 +679,19 @@ SCHEMA = Section(
                     # break off a resupply approach; 0 is cycle 25 as it was.
                     "resupply_holdoff_share": Leaf(types=NUMBER, minimum=0, maximum=1,
                                                    default=0.0),
+                    # ADR 221: `thompson` draws a live run's rounds at the share
+                    # scripts/trial-shares.py wrote from score per round
+                    # (test_screenshots/trials/agree_resupply.json); `fixed`, or a
+                    # missing file, draws at resupply_holdoff_share. Floor, step
+                    # and step rounds as ADR 211's start_skip_ keys.
+                    "resupply_holdoff_allocation": Leaf(types=(str,),
+                                                        choices=("fixed", "thompson"),
+                                                        default="fixed"),
+                    "resupply_holdoff_floor": Leaf(types=NUMBER, minimum=0, maximum=0.5,
+                                                   default=0.05),
+                    "resupply_holdoff_max_step": Leaf(types=NUMBER, minimum=0, maximum=1,
+                                                      default=0.10),
+                    "resupply_holdoff_step_rounds": Leaf(types=NUMBER, minimum=1, default=30),
                 }),
                 # Code Review 019 cycle 32 (HLDD 001 part 2): the emergency climb
                 # starts when a pull-out started reaction_s from now would bottom
@@ -696,6 +705,17 @@ SCHEMA = Section(
                     # breaks the objective hold-off. null: never.
                     "bypass_holdoff_below_m": Leaf(types=NUMBER, minimum=-5000, maximum=5000,
                                                    allow_none=True, default=None),
+                    # ADR 222: the share of rounds whose bypass also measures the
+                    # pull-out from the rock under the latest fix, plus rock_margin_m;
+                    # a fix older than rock_max_age_s leaves the fixed floor. 0: off.
+                    "rock_share": Leaf(types=NUMBER, minimum=0, maximum=1, default=0.0),
+                    "rock_margin_m": Leaf(types=NUMBER, minimum=0, maximum=2000, default=150.0),
+                    "rock_max_age_s": Leaf(types=NUMBER, minimum=0, maximum=30, default=3.0),
+                    # ADR 230: the same check on each new picture, read by glyph
+                    # (wingman/fast_pullout.py), in shadow, with its own reaction
+                    # allowance.
+                    "fast_shadow": Leaf(types=(bool,), default=True),
+                    "fast_reaction_s": Leaf(types=NUMBER, minimum=0, maximum=10, default=0.75),
                 }),
             }),
             # HLDD 013 Phase 1: TACTIC_ATTACK_SUPPORT's fallback roll — own
@@ -1400,11 +1420,16 @@ SCHEMA = Section(
             "size": STR,
             "isolate_pointer": Leaf(types=(bool,), default=True),   # ADR 156
             "release_stuck_modifiers": Leaf(types=(bool,), default=True),  # ADR 157
+            "repair_window_frame": Leaf(types=(bool,), default=True),  # ADR 220
             # ADR 099 V3: hold one pixel on top of the game so its frames are
             # copied, not swapped, and it keeps drawing while its window on the
             # desktop is not shown. Off until a covered-window flight confirms it.
             "block_page_flips": Leaf(types=(bool,), default=False),
             "restore_size": Leaf(types=(bool,), default=True),   # ADR 162
+            # ADR 226 (Future 020 item 5): serve grab_from_thread from one thread and one X
+            # connection instead of a new connection per grab. Off until a session
+            # confirms the pursuit's frames are as fresh.
+            "shared_grab": Leaf(types=(bool,), default=False),
         }),
 
         # ADR 098: focus guard for key injection
@@ -1449,6 +1474,9 @@ SCHEMA = Section(
             # Code Review 019 cycle 38: how far into a live battle tick the tree
             # waits for that tick's reading. 0 decides on the last tick's.
             "bt_wait_s": Leaf(types=NUMBER, minimum=0.0, maximum=1.5, default=0.0),
+            # ADR 225 (shadow): read every telemetry crop by glyph templates too and
+            # log HUDDIGITS: agreement with the OCR. Steers nothing.
+            "glyph_shadow": Leaf(types=(bool,), default=True),
             "eject_closed_loop": Section(children={
                 "enabled": BOOL,
                 "check_interval_s": SECONDS,
@@ -1488,10 +1516,24 @@ SCHEMA = Section(
             # ADR 215: the collision test treats an overhang's free gap (the height file's
             # floor and ceil) as air. False restores the top-only test.
             "overhangs": Leaf(types=(bool,), default=True),
+            # ADR 219: after this many weak matches in a row on the lobby's map, the minimap
+            # names the map (identify), and the rest of the battle is read on it when it names
+            # another. The game turns its map rotation over at :00 and :30, and a round that
+            # starts across the turnover flies the new map under the lobby's old name. 0 = off.
+            "reidentify_after_weak": Leaf(types=(int,), minimum=0, default=0),
             # ADR 174: ttc_y at or under warn_s is a map warning; in the `map` arm,
             # drawn per round with this share, it starts the emergency climb.
             "warn_s": Leaf(types=NUMBER, minimum=0.1, maximum=10, default=2.0),
             "trial_share": Leaf(types=NUMBER, minimum=0, maximum=1, default=0.5),
+            # ADR 223: `thompson` draws a live run's rounds at the share
+            # scripts/trial-shares.py wrote from score per round
+            # (test_screenshots/trials/map_warning.json); `fixed`, or a missing
+            # file, draws at trial_share. Floor, step and step rounds as ADR 221's.
+            "trial_allocation": Leaf(types=(str,), choices=("fixed", "thompson"),
+                                     default="fixed"),
+            "trial_floor": Leaf(types=NUMBER, minimum=0, maximum=0.5, default=0.05),
+            "trial_max_step": Leaf(types=NUMBER, minimum=0, maximum=1, default=0.10),
+            "trial_step_rounds": Leaf(types=NUMBER, minimum=1, default=30),
             # Design 020 way_out (shadow): how far each candidate manoeuvre is projected
             # on a warning tick (the offline check over 93 crashes used 5 s).
             "way_out_horizon_s": Leaf(types=NUMBER, minimum=1, maximum=10, default=5.0),
