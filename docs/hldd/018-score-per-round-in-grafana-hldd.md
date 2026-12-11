@@ -295,10 +295,15 @@ one `jsonb` column, so a new key needs no change to the table, the ingest or the
     but the tag stays with the prefix, so sessions from before the Makefile swapped `r` and `r1`
     keep their pilot. Score per round draws each in its own colour.
   - A round rebuilt from a log gets `source: log`, and the `account` of the run_id that
-    PerformanceTracker's `session data written to …run_<id>.json` line names, the one place a log
-    names it. A log cut off before that line has no `account`; Score per round draws its rounds as
-    "no account". On 2026-10-30 a `make r2` session that the shutdown watchdog ended wrote no
-    stats file but did write that line, and its 12 rounds were first drawn as "no account".
+    PerformanceTracker names twice: `session run_id <id>` when the session starts, and
+    `session data written to …run_<id>.json` at its end. A log with neither line has no `account`;
+    Score per round draws its rounds as "no account". On 2026-10-30 a `make r2` session that the
+    shutdown watchdog ended wrote no stats file but did write the end line, and its 12 rounds
+    were first drawn as "no account". On 2026-12-01 a `make r1` session ended when :3 went away,
+    before the end line, and its 24 rounds were drawn as "no account"; since then the start line
+    names the account from the first minute. A log from before the start line that names no run_id
+    takes its account from `LOG_ACCOUNTS` in `scripts/round-scores.py` when other evidence fixes
+    it (the 2026-12-01 session was an ADR 202 relaunch inside a `make r1` loop).
   - Any `tags` object in the stats file is copied through. One at the top of the file covers the
     whole session; one in a mission record covers a value that can change between rounds, and
     wins over the session's. Wingman writes `jet` into each mission record: read at the PLAY click
@@ -416,8 +421,8 @@ Wingman flies in Mobius Squadron, tag `[ISAF]` ([Job Aid 013](../job-aids/013-jo
      - a `not read` line is an unread round;
      - its `run_id` is the first line's time with a `_log` suffix, for example
        `20261019_044500_log`;
-     - its tags are `source: log`, plus the `account` that PerformanceTracker's run-file line
-       names, when the log reached it;
+     - its tags are `source: log`, plus the `account` that PerformanceTracker's start line or
+       run-file line names;
      - a session already in the table from its log is read again on every load, so its rows
        take up what a later reader finds in the log.
 4. It loads the rows in one transaction: `COPY` into a temporary table, then `INSERT … ON CONFLICT
@@ -458,7 +463,7 @@ It runs:
 | Service | Image | Notes |
 |---------|-------|-------|
 | `postgres` | `postgres:16.14`, the version VEDA already has as `postgres:16` | Named volume; init script from `grafana/postgres/`; `pg_isready` healthcheck; no published port |
-| `grafana` | The official Grafana OSS image, `grafana/grafana:12.2.0` (pinned 2026-10-29) | Published on `127.0.0.1:3000` only; provisioning and dashboards mounted read-only; anonymous Viewer access |
+| `grafana` | The official Grafana OSS image, `grafana/grafana:12.2.0` (pinned 2026-10-29) | Published on `127.0.0.1:3001` only (host side; 3000 belongs to foundry's Redmine on VEDA); provisioning and dashboards mounted read-only; anonymous Viewer access |
 
 - **Passwords.** The Postgres superuser, the Grafana read-only role and the Grafana admin take
   their passwords from `grafana/.env`. That file is untracked and made from the tracked
@@ -470,7 +475,7 @@ It runs:
     turned off.
 - **Changing the dashboard.** The JSON file in the repository is the dashboard. To change it,
   edit it in Grafana, export the JSON, and replace the file.
-- **Home page.** The score dashboard is Grafana's home dashboard, so `http://127.0.0.1:3000` opens
+- **Home page.** The score dashboard is Grafana's home dashboard, so `http://127.0.0.1:3001` opens
   on it.
 - **On demand.** `make grafana` starts the stack and `make grafana-down` stops it. There is no
   restart policy, so nothing extra runs on VEDA unless someone asks for it.
@@ -691,8 +696,8 @@ dashboard, under the score panels.
   the after-session ingest runs before the next start rotates it.
 - **Store.** `resource_samples` holds one row per sample, keyed by the session's start (its log's
   first line) and the sample's elapsed seconds, so a log read again while its session runs adds
-  only the new lines. `resource_sessions` holds one row per session: its run_id and account from
-  the run-file line, the summary's verdict, and what STANDBY's `malloc_trim` released. A session is
+  only the new lines. `resource_sessions` holds one row per session: its run_id from the run-file
+  line, its account from the start line or the run-file line, the summary's verdict, and what STANDBY's `malloc_trim` released. A session is
   complete once its log is rotated or names its run file, and its log is not read again. The first
   load read 87 logs in about 4 seconds.
 - **Panels.** Memory per sample (wingman RSS, game RSS, malloc live and retained), Threads and open
@@ -706,7 +711,7 @@ dashboard, under the score panels.
 
 | Target | Does |
 |--------|------|
-| `make grafana` | Checks both gates, starts the stack (`docker compose up -d --wait`), runs the ingest, and prints `http://127.0.0.1:3000` |
+| `make grafana` | Checks both gates, starts the stack (`docker compose up -d --wait`), runs the ingest, and prints `http://127.0.0.1:3001` |
 | `make grafana-ingest` | Checks both gates and runs the ingest; the stack must be up |
 | `make grafana-down` | Stops the stack, without checking either gate; the volume stays |
 
@@ -749,7 +754,8 @@ Everything in this table is tracked, except `grafana/.env`. The switch is turned
     mission `tags` are copied through, with the mission's value winning.
   - **Idempotence.** The same file read twice gives the same keys.
   - **The log fallback.** A log with `ROUND PERFORMANCE` lines and no stats file gives one row per
-    line, unread lines included, tagged `source: log` and with the account its run-file line names.
+    line, unread lines included, tagged `source: log` and with the account its start line or
+    run-file line names.
     A log within 5 s of a stats file, or of a session already in the table from a stats file, gives
     none, and so does a line with no battle → GAME_END_B
     transition before it since the last GAME_END_B exit.
@@ -770,7 +776,7 @@ Everything in this table is tracked, except `grafana/.env`. The switch is turned
   - Before the overlay switches it on, `make grafana` stops at the check, names the key, and
     starts no container.
   - With the switch on, `make grafana` brings both containers up healthy and prints the address.
-    The dashboard opens without a login at `http://127.0.0.1:3000` and does not answer on VEDA's
+    The dashboard opens without a login at `http://127.0.0.1:3001` and does not answer on VEDA's
     LAN address.
   - Record both containers' memory while a session runs.
 - **V3, the numbers.**

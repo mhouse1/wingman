@@ -16,7 +16,8 @@ import yaml
 from constants import CONFIG_PATH
 from wingman.crop_region import CropCoords
 from wingman.round_performance import (
-    KDA_CROP, MAX_READS, READ_INTERVAL_S, SCORE_CROP, PanelRead, RoundPerformance,
+    KDA_CROP, MAX_READS, READ_INTERVAL_S, SCORE_CROP, SPARE_FRAMES, SPARE_INTERVAL_S, PanelRead,
+    RoundPerformance,
     frame_tag, parse_kda, parse_score, read_panel, read_round, save_frame, unread_reason)
 
 _CORPUS = Path(__file__).parent / "fixtures" / "round_performance"
@@ -162,9 +163,16 @@ _A = RoundPerformance(163, 1, 2, 0)
 
 
 def test_two_frames_alike_are_the_round():
+    """ADR 208: the second frame is a spare, grabbed straight after the first."""
     (reading, reads), sleeps = _round([_A, _A])
     assert (reading, reads) == (_A, 2)
-    assert sleeps == [READ_INTERVAL_S]
+    assert sleeps == [SPARE_INTERVAL_S] * (SPARE_FRAMES - 1)
+
+
+def test_frames_without_the_panel_are_read_an_interval_apart():
+    (reading, reads), sleeps = _round([None, _A, _A])
+    assert (reading, reads) == (_A, 3)
+    assert sleeps == [READ_INTERVAL_S] + [SPARE_INTERVAL_S] * (SPARE_FRAMES - 1)
 
 
 def test_a_panel_still_drawing_is_read_again():
@@ -174,10 +182,58 @@ def test_a_panel_still_drawing_is_read_again():
     assert (reading, reads) == (_A, 4)
 
 
-def test_no_two_alike_is_no_reading():
-    (reading, reads), sleeps = _round([_A, None, _A, None, _A])
+def test_panel_frames_that_never_read_alike_are_no_reading():
+    """ADR 208: the clicking has gone on by the time the spares are read, so the
+    panel is gone; the reader stops at its spares."""
+    (reading, reads), _ = _round([_A, None, _A, None, _A])
+    assert (reading, reads) == (None, 1 + SPARE_FRAMES)
+
+
+def test_no_panel_on_any_frame_is_no_reading():
+    (reading, reads), sleeps = _round([None] * (MAX_READS + 2))
     assert (reading, reads) == (None, MAX_READS)
-    assert len(sleeps) == MAX_READS - 1
+    assert sleeps == [READ_INTERVAL_S] * (MAX_READS - 1)
+
+
+def _round_noting_release(readings):
+    """The order of grabs, reads and the release, as read_round makes them."""
+    panels = [_panel(r) for r in readings]
+    order = []
+    frames = iter(range(100))
+
+    def grab():
+        order.append("grab")
+        return next(frames)
+
+    def read(_frame):
+        order.append("read")
+        return panels.pop(0) if panels else None
+
+    read_round(read, grab, lambda _s: None, on_ready=lambda: order.append("ready"))
+    return order
+
+
+def test_the_screen_is_released_once_the_spares_are_in_hand():
+    """ADR 208: the clicking waits for one frame that shows the panel and its
+    spares, not for the spares to be read."""
+    assert _round_noting_release([_A, _A]) == (
+        ["grab", "read"] + ["grab"] * SPARE_FRAMES + ["ready", "read"])
+
+
+def test_a_round_with_no_panel_releases_the_screen_once_at_the_end():
+    order = _round_noting_release([None] * MAX_READS)
+    assert order == ["grab", "read"] * MAX_READS + ["ready"]
+
+
+def test_a_reader_that_raises_still_releases_the_screen():
+    released = []
+
+    def boom(_frame):
+        raise RuntimeError("OCR pool gone")
+
+    with pytest.raises(RuntimeError):
+        read_round(boom, lambda: 0, lambda _s: None, on_ready=lambda: released.append(1))
+    assert released == [1]
 
 
 def test_no_frame_stops_the_reading():

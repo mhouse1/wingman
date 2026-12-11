@@ -11,7 +11,7 @@ import yaml
 
 from wingman.config_local import local_path, merge, overlay_keys, read_overlay
 from wingman.config_schema import ConfigError
-from wingman.main import load_config
+from wingman.main import _terrain_service_config, load_config
 
 _SHIPPED = pathlib.Path("wingman/config.yaml")
 
@@ -78,3 +78,10 @@ def test_only_a_live_run_asks_for_the_overlay():
     src = pathlib.Path("wingman/main.py").read_text(encoding="utf-8")
     assert "_live_run = not (args.replay_config or args.capture_path_config)" in src
     assert "load_config(args.config, local_overlay=_live_run)" in src
+
+
+def test_terrain_mapping_is_enabled_only_on_veda():
+    shipped = {"enabled": True, "trial_share": 0.5}
+    assert _terrain_service_config(shipped, "impulse") == {
+        "enabled": False, "trial_share": 0.5}
+    assert _terrain_service_config(shipped, "veda") == shipped

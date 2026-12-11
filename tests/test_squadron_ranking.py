@@ -663,7 +663,8 @@ def test_the_escape_loop_and_the_deferred_exit_wait_for_the_errand():
     assert MAIN_SRC.index("if squadron.active():", loop) < MAIN_SRC.index(
         "ctrl.press_escape(", loop)
     assert "or _settling or squadron.active()):" in MAIN_SRC
-    assert "and not squadron.active())" in MAIN_SRC          # the guards' safe point
+    safe = MAIN_SRC.index("_safe = (analyzer.game_state == GameState.GAME_LOBBY")
+    assert "and not squadron.active()" in MAIN_SRC[safe:safe + 300]   # the guards' safe point
 
 
 # -- booking a navigation's answer -------------------------------------------------

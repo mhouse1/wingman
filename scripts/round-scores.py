@@ -78,10 +78,21 @@ _TO_END_RE = re.compile(r"Game state: \w+ → GAME_END_B")
 _FROM_END = "Game state: GAME_END_B →"
 _TO_MANUAL_RE = re.compile(r"Game state: \w+ → GAME_BATTLE_MANUAL")
 _RUN_ID_RE = re.compile(r"^\d{8}_\d{6}")
-# PerformanceTracker's line in cleanup, the one place a log names its run_id. A
+# PerformanceTracker's line in cleanup, which names the session's run_id. A
 # session the shutdown watchdog ends later still has it (2026-10-30 07:25, acct2).
 _RUN_FILE = "session data written to"
 _RUN_FILE_RE = re.compile(r"session data written to \S*run_(\d{8}_\d{6}\w*)\.json")
+# PerformanceTracker's line at the start (since 2026-12-01), which names the same
+# run_id, so a session that dies before cleanup still names its account. Only the
+# run-file line says the session finished.
+_RUN_ID_LINE = "PerformanceTracker: session run_id "
+_RUN_ID_LINE_RE = re.compile(r"PerformanceTracker: session run_id (\d{8}_\d{6}\w*)")
+
+
+def _named_run_id(line: str) -> "str | None":
+    """The run_id a log line names: the start line's or the run-file line's."""
+    named = _RUN_FILE_RE.search(line) or _RUN_ID_LINE_RE.search(line)
+    return named.group(1) if named else None
 # The jet read off the lobby for the next round (ADR 167). "not read" has no match.
 _JET_NAME = "JET NAME: "
 _JET_NAME_RE = re.compile(r"JET NAME: ([A-Z0-9][A-Z0-9 ./-]*)$")
@@ -191,6 +202,27 @@ MAIN_ACCOUNT = "main"
 # of r and r1. The numbers do not line up: acct1 is mobius0, the main prefix mobius1.
 ACCOUNT_NAMES = {"acct1": "mobius0", MAIN_ACCOUNT: "mobius1", "acct2": "mobius2",
                  "acct3": "mobius3"}
+
+# The pilot of a session whose log names no run_id: it ended before its run file,
+# and it started before PerformanceTracker named the run_id at the start
+# (2026-12-01). Keyed by the rebuilt log's run_id. The ingest reads such a log
+# again each time and upserts its tags, so only an entry here keeps the account.
+LOG_ACCOUNTS = {
+    # The ADR 202 relaunch of run_20261130_214657 (main prefix): that session logged
+    # "exiting 75 for make r to relaunch" at 00:37:57, and this one started at
+    # 00:38:05 in the same `make r1` loop. Its log ends where :3 went away.
+    "20261201_003805_log": "mobius1",
+}
+
+
+def with_log_account(items: list, run_id: str) -> list:
+    """`items` (rounds, readings or a session row) with LOG_ACCOUNTS' account for
+    `run_id` wherever the log named none."""
+    account = LOG_ACCOUNTS.get(run_id)
+    if account is None:
+        return items
+    return [i if "account" in i.tags else replace(i, tags={**i.tags, "account": account})
+            for i in items]
 
 
 def account_of(run_id: str) -> str:
@@ -320,8 +352,8 @@ def log_run_id(start: datetime) -> str:
 def rows_from_log(lines, run_id: str) -> "list[Round]":
     """One row per `ROUND PERFORMANCE` line of a log, read or not, at the line's
     time, tagged `source: log`, and with the `account` of the run_id that
-    PerformanceTracker's line names; a log cut off before that line names no
-    account (a run_id without a suffix is the main prefix). A line with no
+    PerformanceTracker's start or run-file line names; a log with neither names
+    no account (a run_id without a suffix is the main prefix). A line with no
     `Game state: … → GAME_END_B` line since the last GAME_END_B exit, or since the
     last line counted, is not a round: a second click-through of the same end
     screens logged it (Design 018, open question 4). Each `→ GAME_BATTLE_MANUAL`
@@ -336,12 +368,12 @@ def rows_from_log(lines, run_id: str) -> "list[Round]":
     for raw in lines:
         if ("GAME_END_B" not in raw and "ROUND PERFORMANCE" not in raw
                 and "GAME_BATTLE_MANUAL" not in raw and _RUN_FILE not in raw
-                and _JET_NAME not in raw):
+                and _RUN_ID_LINE not in raw and _JET_NAME not in raw):
             continue
         line = _ANSI_RE.sub("", raw)
-        named = _RUN_FILE_RE.search(line)
+        named = _named_run_id(line)
         if named:
-            account = account_of(named.group(1))
+            account = account_of(named)
             continue
         if _JET_NAME in line:
             read_jet = _JET_NAME_RE.search(line)
@@ -379,12 +411,12 @@ def rankings_from_log(lines, run_id: str) -> "list[Ranking]":
     readings = []
     account = None
     for raw in lines:
-        if _RANKING not in raw and _RUN_FILE not in raw:
+        if _RANKING not in raw and _RUN_FILE not in raw and _RUN_ID_LINE not in raw:
             continue
         line = _ANSI_RE.sub("", raw)
-        named = _RUN_FILE_RE.search(line)
+        named = _named_run_id(line)
         if named:
-            account = account_of(named.group(1))
+            account = account_of(named)
             continue
         m = _RANKING_RE.search(line)
         when = line_time(line)
@@ -439,16 +471,17 @@ def _sample_figures(rest: str) -> dict:
 def resources_from_log(lines, session_start: datetime, finished: bool = False
                        ) -> "tuple[list[ResourceSample], ResourceSession | None]":
     """A log's resource samples, one per `RESOURCE elapsed=…` line at the line's
-    time, and its session row: the run_id and account its run-file line names,
-    the session-end VERDICT, and how much STANDBY's malloc_trim gave back. No
-    session row for a log without a sample. `finished`: the log was rotated, so
-    the session is over even without a run-file line (a killed session)."""
+    time, and its session row: the run_id its run-file line names, the account
+    of the run_id its start or run-file line names, the session-end VERDICT, and
+    how much STANDBY's malloc_trim gave back. No session row for a log without a
+    sample. `finished`: the log was rotated, so the session is over even without a
+    run-file line (a killed session)."""
     samples: "list[ResourceSample]" = []
-    run_id = verdict = trim = None
+    run_id = started_as = verdict = trim = None
     in_summary = False
     for raw in lines:
         if ("RESOURCE" not in raw and _VERDICT not in raw and _RUN_FILE not in raw
-                and "malloc_trim" not in raw):
+                and _RUN_ID_LINE not in raw and "malloc_trim" not in raw):
             continue
         line = _ANSI_RE.sub("", raw).rstrip("\n")
         sample = _RESOURCE_RE.search(line)
@@ -469,12 +502,17 @@ def resources_from_log(lines, session_start: datetime, finished: bool = False
         if named:
             run_id = named.group(1)
             continue
+        started = _RUN_ID_LINE_RE.search(line)
+        if started:
+            started_as = started.group(1)
+            continue
         trimmed = _TRIM_RE.search(line)
         if trimmed:
             trim = int(trimmed.group(1))
     if not samples:
         return [], None
-    tags = {"account": account_of(run_id)} if run_id else {}
+    named = run_id or started_as
+    tags = {"account": account_of(named)} if named else {}
     return samples, ResourceSession(session_start, run_id, verdict, trim,
                                     finished or run_id is not None, tags)
 
@@ -729,11 +767,12 @@ def ingest(dry_run: bool = False, project: "str | None" = None,
 
     from_logs = 0
     for path, start in logs_to_rebuild(sorted(LOGS_DIR.glob("wingman_*.log")), known):
+        run_id = log_run_id(start)
         with open(path, encoding="utf-8", errors="replace") as fh:
-            log_rows = rows_from_log(fh, log_run_id(start))
+            log_rows = with_log_account(rows_from_log(fh, run_id), run_id)
         with open(path, encoding="utf-8", errors="replace") as fh:
             rankings.update(((r.run_id, r.read_at), r)
-                            for r in rankings_from_log(fh, log_run_id(start)))
+                            for r in with_log_account(rankings_from_log(fh, run_id), run_id))
         from_logs += bool(log_rows)
         rows.update((r.key, r) for r in log_rows)
 
@@ -746,7 +785,7 @@ def ingest(dry_run: bool = False, project: "str | None" = None,
             log_samples, log_session = resources_from_log(fh, start, finished)
         samples.update(((s.session_start, s.elapsed_s), s) for s in log_samples)
         if log_session is not None:
-            resource_sessions[start] = log_session
+            resource_sessions[start] = with_log_account([log_session], log_run_id(start))[0]
 
     timings: "dict[tuple[str, str], Timing]" = {}
     for data in read_runs(STATS_DIRS):

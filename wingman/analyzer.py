@@ -145,6 +145,24 @@ def battle_hud_evidence(health: "int | None", speed: "int | None",
 LOBBY_PLAY_RETRY_S = 10.0
 EVENT_REFRESH_RECHECK_S = 30.0
 
+# ADR 208: "Click to Continue" is looked for every CLICK_TO_INTERVAL_S, and
+# every CLICK_TO_FAST_INTERVAL_S once a battle's health readout has shown no
+# digits for CLICK_TO_FAST_AFTER_BLANK_S: the HUD goes when the round ends.
+CLICK_TO_INTERVAL_S = 5.0
+CLICK_TO_FAST_INTERVAL_S = 1.0
+CLICK_TO_FAST_AFTER_BLANK_S = 1.0
+
+# ADR 209: what the click-through reads on each frame after the last "Click to
+# Continue" page, in one parallel batch. Any of the lobby buttons means the
+# lobby is up.
+AFTER_ROUND_CROPS = ("PLAY", "READY", "UNREADY", "click_to", "FINAL_CONTINUE")
+LOBBY_BUTTONS = frozenset(("PLAY", "READY", "UNREADY"))
+# ADR 209 D5: a PLAY or READY button is lit, and takes a click, when the 90th
+# percentile of its crop's grey level reaches this. Measured 2026-12-06: lit
+# buttons 255 in every archived lobby and in the live frames; the greyed button
+# of a lobby still loading 188; the UNREADY state 172.
+LOBBY_BUTTON_LIT_P90 = 230
+
 # ADR 084: states where the FSM has lost the screen and a recovery action is
 # warranted. Deliberately EXCLUDES GAME_LOBBY / GAME_WAITING — unlike the popup
 # crops, these actions leave squads and close modals next to an "Exit" button,
@@ -153,7 +171,13 @@ STALL_ACTION_STATES = (GameState.GAME_UNKNOWN, GameState.GAME_STARTING_STALLED)
 
 # Scan order: most specific screen first. The batch stops at the first hit, so a
 # generic match must never pre-empt a precise one.
-STALL_RECOVERY_CROPS = ("STALL_PROFILE", "STALL_INVITE_PLAYERS", "STALL_PARTS_CRATE",
+# STALL_UPDATE_REQUIRED is first: nothing clears that dialog but a game update,
+# so its action ends the session (ADR 093 rev 2026-12-01). STALL_UPDATE_RELOAD,
+# the in-lobby reload prompt, is next: its action ends the session for a relaunch
+# (ADR 093 rev 2026-12-04).
+STALL_RECOVERY_CROPS = ("STALL_UPDATE_REQUIRED", "STALL_UPDATE_RELOAD",
+                        "STALL_PROFILE", "STALL_INVITE_PLAYERS",
+                        "STALL_SELECT_GAME_MODE", "STALL_PARTS_CRATE",
                         "STALL_CHOOSE_REWARDS", "STALL_RETRY", "STALL_EXIT_TO_DESKTOP",
                         "STALL_AIRCRAFT")
 
@@ -1478,6 +1502,7 @@ class GameStateAnalyzer:
         self._click_to_latest_frame = None
         self._click_to_frame_ts = 0.0
         self._click_to_frame_lock = threading.Lock()
+        self._greyed_log_ts = 0.0   # ADR 209 D5: last "greyed — not clicking yet" line
         self._click_to_thread_started = False
         self._click_to_stop = threading.Event()
         _stall_cfg = config.get("stall_recovery", {}) or {}
@@ -1517,6 +1542,10 @@ class GameStateAnalyzer:
         self._lobby_errand_active = None
         self._lobby_errand_pending = None
         self._lobby_errand_log_ts = 0.0
+        # SAF-001.5: set by main() to the controller's lobby manual. While it
+        # holds, the quick-scan reads the screen (CANCEL, UNREADY) so the FSM
+        # follows the operator, and clicks nothing.
+        self._lobby_manual = None
         self._play_seen_ts = 0.0           # the quick-scan's last PLAY read
         # ADR 102: consecutive PLAY reads while the FSM believes the match is
         # starting. Reset on leaving GAME_STARTING so a streak cannot span two
@@ -1529,6 +1558,9 @@ class GameStateAnalyzer:
         self._panel_silent_ts: "dict[str, float]" = {}
         self._lobby_quick_scan_thread_started = False
         self._lobby_quick_scan_stop = threading.Event()
+        # Cuts the quick-scan's one-second wait short: set by wake_lobby_scan()
+        # and by cleanup(), so the next cycle starts at once.
+        self._lobby_quick_scan_wake = threading.Event()
         self._lobby_quick_scan_thread: "threading.Thread | None" = None
         self._shutting_down = False
         self._last_lobby_play_click_ts = 0.0  # reset on GAME_LOBBY re-entry
@@ -1928,14 +1960,30 @@ class GameStateAnalyzer:
         """
         self._controller = controller
 
-    def note_lobby_click(self) -> None:
-        """The controller clicked PLAY/READY itself (the 'm' hotkey).
-
-        Stamps the cooldown the lobby quick-scan checks before its own click, so
-        it does not re-click the same button about a second later and undo this
-        one. CR-018-15: replaces the controller writing _last_lobby_play_click_ts.
+    def wake_lobby_scan(self) -> None:
+        """Start the lobby quick-scan's next cycle now instead of at its next
+        one-second tick. The operator's Enter that ends lobby manual calls it,
+        so PLAY/READY is read and clicked within one OCR batch (about 0.3 s)
+        rather than up to 1.3 s later.
         """
-        self._last_lobby_play_click_ts = time.time()
+        self._lobby_quick_scan_wake.set()
+
+    def offer_lobby_frame(self, frame, clear_retry: bool = False) -> None:
+        """ADR 209: hand the lobby scan a frame that shows the lobby and start
+        its next cycle now. The click-through calls it once a fresh frame shows
+        a lit PLAY or READY, so it is clicked on that frame instead of on the
+        main loop's next one, up to 1.5 s older. The click itself, and every
+        rule that can hold it back, stay in the lobby scan.
+
+        `clear_retry` lifts the 10 s retry hold after a PLAY/READY click: the
+        operator's 'n' asks for a click now, and a click held back because an
+        earlier one was lost is the case it is pressed for (2026-12-06 08:25)."""
+        with self._click_to_frame_lock:
+            self._click_to_latest_frame = frame
+            self._click_to_frame_ts = time.time()
+        if clear_retry:
+            self._last_lobby_play_click_ts = 0.0
+        self._lobby_quick_scan_wake.set()
 
     def claim_lobby_click(self) -> bool:
         """Take the next PLAY/READY click, unless one was made in the last 10 s.
@@ -3327,6 +3375,7 @@ class GameStateAnalyzer:
         self._shutting_down = True
         self._click_to_stop.set()
         self._lobby_quick_scan_stop.set()
+        self._lobby_quick_scan_wake.set()
         self._background_ocr_stop.set()
         if self._ocr_executor is not None:
             try:
@@ -3855,14 +3904,31 @@ class GameStateAnalyzer:
                 self._background_ocr_running = False
                 return
 
+    def _click_to_scan_due(self, now: float, last_scan_ts: float) -> bool:
+        """ADR 208: whether the click_to poller looks this wake-up. Every
+        CLICK_TO_INTERVAL_S; sooner in a battle state whose health readout has
+        shown no digits for CLICK_TO_FAST_AFTER_BLANK_S (the round has ended,
+        or the aircraft is down)."""
+        if now - last_scan_ts >= CLICK_TO_INTERVAL_S:
+            return True
+        blank_since = self._health_no_digits_since
+        return (self.game_state in BATTLE_STATES and blank_since > 0.0
+                and now - blank_since >= CLICK_TO_FAST_AFTER_BLANK_S)
+
     def _run_click_to_in_background(self):
         """Poll for 'Click to Continue' on a low-frequency independent schedule.
 
-        Runs every 5 seconds in its own daemon thread so it never delays the
-        high-priority respawn/incoming OCR cycle.
+        Runs in its own daemon thread so it never delays the high-priority
+        respawn/incoming OCR cycle: every CLICK_TO_INTERVAL_S, and every
+        CLICK_TO_FAST_INTERVAL_S while the battle HUD is blank (ADR 208,
+        `_click_to_scan_due`).
         """
-        interval = 5.0
-        while not self._click_to_stop.wait(timeout=interval):
+        last_scan_ts = 0.0
+        while not self._click_to_stop.wait(timeout=CLICK_TO_FAST_INTERVAL_S):
+            now = time.time()
+            if not self._click_to_scan_due(now, last_scan_ts):
+                continue
+            last_scan_ts = now
             state = self.game_state
             if state in (GameState.GAME_UNKNOWN, GameState.GAME_STARTING, GameState.GAME_WAITING):
                 continue
@@ -3953,6 +4019,14 @@ class GameStateAnalyzer:
 
     def lobby_errand_active(self) -> bool:
         return self._ask(self._lobby_errand_active, "lobby errand")
+
+    def set_lobby_manual(self, predicate) -> None:
+        """Install SAF-001.5's predicate: true while the operator holds the lobby.
+        A failing predicate counts as false, as the errand's does."""
+        self._lobby_manual = predicate
+
+    def lobby_manual_active(self) -> bool:
+        return self._ask(self._lobby_manual, "lobby manual")
 
     def play_seen_within(self, seconds: float) -> bool:
         """True when the lobby quick-scan read PLAY within the last `seconds`."""
@@ -4238,6 +4312,16 @@ class GameStateAnalyzer:
                 and "STALL_INVITE_PLAYERS" in self.crops
                 and "STALL_INVITE_PLAYERS" not in targets):
             targets.append("STALL_INVITE_PLAYERS")
+        # The SELECT GAME MODE screen, the same case: on 2026-12-04 15:57
+        # REVEAL_ALL's blind second click (it has to stay blind, ADR 196 D10)
+        # landed on the lobby's mode tile above PLAY and opened it. The FSM
+        # still says GAME_LOBBY, so the ADR 087 suppression held ESC back
+        # until the operator pressed it. ESC is the screen's own BACK.
+        if (self._lobby_blackout_since
+                and now - self._lobby_blackout_since >= self._stall_action_after_s
+                and "STALL_SELECT_GAME_MODE" in self.crops
+                and "STALL_SELECT_GAME_MODE" not in targets):
+            targets.append("STALL_SELECT_GAME_MODE")
         # Anomaly 005's reward crate also opens over a lobby the FSM calls
         # GAME_LOBBY: on 2026-11-19 05:14 a "+300 SILVER" crate sat there until
         # the 900 s liveness limit ended the session, ESC every 45 s doing
@@ -4421,7 +4505,13 @@ class GameStateAnalyzer:
         last_stall_scan_ts = 0.0
         lobby_stall_since = 0.0  # timestamp when stall (no crops detected) first started
 
-        while not self._lobby_quick_scan_stop.wait(timeout=1.0):
+        while not self._lobby_quick_scan_stop.is_set():
+            # One-second tick, cut short by wake_lobby_scan() (Enter ending
+            # lobby manual) or by cleanup() setting the stop.
+            self._lobby_quick_scan_wake.wait(timeout=1.0)
+            self._lobby_quick_scan_wake.clear()
+            if self._lobby_quick_scan_stop.is_set():
+                break
             cycle_start = time.time()
             state = self.game_state
             if state != GameState.GAME_LOBBY:
@@ -4453,6 +4543,13 @@ class GameStateAnalyzer:
                 lobby_stall_since = 0.0
                 self._lobby_blackout_since = 0.0
                 continue
+            # SAF-001.5: the operator has the lobby. Read CANCEL and UNREADY so
+            # the FSM follows a match they start; click, dismiss and count no
+            # stall. A menu of theirs is not a stall.
+            operator_holds = state not in BATTLE_STATES and self.lobby_manual_active()
+            if operator_holds:
+                lobby_stall_since = 0.0
+                self._lobby_blackout_since = 0.0
 
             executor = self.ocr_executor
             if executor is None:
@@ -4478,7 +4575,9 @@ class GameStateAnalyzer:
                 handled = False
                 play_clicked_this_cycle = False
 
-                if state == GameState.GAME_LOBBY:
+                if state == GameState.GAME_LOBBY and operator_holds:
+                    crops_to_scan = [c for c in ("CANCEL", "UNREADY") if c in lobby_crops]
+                elif state == GameState.GAME_LOBBY:
                     crops_to_scan = [] if event_refresh_holds_lobby else lobby_crops
                 elif state == GameState.GAME_WAITING:
                     crops_to_scan = [c for c in ("CANCEL",) if c in self.crops]
@@ -4693,6 +4792,26 @@ class GameStateAnalyzer:
                                     "leaving it via the red X\033[0m",
                                     (time.time() - self._squad_lobby_since) / 60.0)
                             handled = True
+                        elif not self.lobby_button_lit(frame, crop):
+                            # ADR 209 D5: a lobby still loading shows the button
+                            # greyed, and OCR reads it all the same; a click on it
+                            # is lost, and QUEUE_FALLBACK can take the lost click
+                            # for a match search (2026-12-06 08:25, 09:06). Read
+                            # again next cycle.
+                            if time.time() - self._greyed_log_ts >= 5.0:
+                                self._greyed_log_ts = time.time()
+                                logger.info("Lobby quick-scan: %s greyed — the lobby is "
+                                            "still loading, not clicking yet (ADR 209)", crop)
+                            handled = True
+                        elif self.lobby_manual_active():
+                            # SAF-001.5: operator_holds is read once, before the
+                            # OCR batch. Enter pressed during the batch must still
+                            # stop the click (2026-12-06 10:17:48.78: Enter, then
+                            # READY clicked at 10:17:49.03 from a cycle begun before).
+                            logger.info("Lobby quick-scan: %s visible but the operator "
+                                        "took the lobby during the read — not clicking "
+                                        "(SAF-001.5)", crop)
+                            handled = True
                         else:
                             self.capture_waiting_cancel_baseline(frame)
                             logger.info(
@@ -4708,7 +4827,9 @@ class GameStateAnalyzer:
                             play_clicked_this_cycle = True
                         break
 
-                    if not handled and lobby_futures:
+                    if operator_holds:
+                        pass   # SAF-001.5: reset above, before the reads
+                    elif not handled and lobby_futures:
                         if lobby_stall_since == 0.0:
                             lobby_stall_since = time.time()
                         if self._lobby_blackout_since == 0.0:
@@ -4741,6 +4862,7 @@ class GameStateAnalyzer:
                 current_state_for_popup_gate = self.game_state
                 do_popup_scan = (
                     bool(popup_crops)
+                    and not operator_holds          # SAF-001.5
                     and not play_clicked_this_cycle
                     and popup_cooldown_remaining <= 0.0
                     and time.time() - last_popup_scan_ts >= 5.0
@@ -4859,7 +4981,7 @@ class GameStateAnalyzer:
                         )
 
                 # --- Stall-recovery crops (ADR 084, gated on a real stall) ---
-                stall_targets = self._stall_recovery_targets(state)
+                stall_targets = [] if operator_holds else self._stall_recovery_targets(state)
                 if stall_targets and time.time() - last_stall_scan_ts >= self._stall_scan_interval_s:
                     with self._click_to_frame_lock:
                         stall_frame = self._click_to_latest_frame
@@ -5686,6 +5808,42 @@ class GameStateAnalyzer:
         except Exception as e:
             logger.warning("Analyzer: Play button scan failed: %s", e)
             return None
+
+    def read_after_round(self, frame) -> frozenset:
+        """ADR 209: the names of the `AFTER_ROUND_CROPS` a frame shows, read in
+        one parallel batch. No side effects: the lobby scan does its own reads
+        of the lobby buttons, with their bookkeeping, once the lobby is up."""
+        executor = self.ocr_executor
+        if executor is None or frame is None:
+            return frozenset()
+        try:
+            futures = {
+                crop: executor.submit(_process_text_region,
+                                      _crop_for_ocr(frame, self.crops[crop][:4]),
+                                      self.crops[crop].text or [])
+                for crop in AFTER_ROUND_CROPS if crop in self.crops
+            }
+            return frozenset(crop for crop, fut in futures.items() if fut.result(timeout=30)[0])
+        except Exception as e:
+            logger.warning("Analyzer: after-round read failed: %s", e)
+            return frozenset()
+
+    def lobby_button_lit(self, frame, crop: str) -> bool:
+        """ADR 209 D5: whether the PLAY or READY button in `frame` is lit. A
+        lobby still loading shows the button greyed, and OCR reads its text all
+        the same, but a click on it is lost (3 of the first 12 rounds on
+        2026-12-06). No OCR: the grey level of the crop."""
+        if frame is None or crop not in self.crops:
+            return False
+        try:
+            region = get_crop(frame, *self.crops[crop][:4])
+            if region is None or region.size == 0:
+                return False
+            grey = cv2.cvtColor(region, cv2.COLOR_BGR2GRAY) if region.ndim == 3 else region
+            return float(np.percentile(grey, 90)) >= LOBBY_BUTTON_LIT_P90
+        except Exception as e:
+            logger.debug("Analyzer: lobby button lit check failed: %s", e)
+            return False
 
     def scan_region_for_leave(self, frame) -> bool:
         """Synchronously scan the LEAVE crop — the squad-leave confirmation

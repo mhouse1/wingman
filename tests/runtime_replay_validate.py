@@ -60,6 +60,17 @@ EJECT_FLOWS = {
         "terminal": [f"pursue_and_engage — stopped externally (reason={reason})"
                      for reason in PURSUIT_STOP_REASONS] + TERMINAL_PATTERNS,
     },
+    # The shipped mission, mission_acs, hands the aircraft to the pursuit itself
+    # when it sees a target, before the missiles run out, so neither flow above
+    # starts (2026-12-06: no complete eject flow, with acs flying the replay).
+    "acs_handoff": {
+        "required": [
+            "Controller: mission_acs - pursuit mode has the aircraft, mission ending",
+            "Controller: pursue_and_engage — tracking engaged",
+        ],
+        "terminal": [f"pursue_and_engage — stopped externally (reason={reason})"
+                     for reason in PURSUIT_STOP_REASONS] + TERMINAL_PATTERNS,
+    },
 }
 
 MANUAL_TAKEOVER_PATTERN = "GAME_BATTLE → GAME_BATTLE_MANUAL"

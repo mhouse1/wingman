@@ -203,13 +203,17 @@ class TerrainService:
         self._steer_decide_s = float(sget("decide_s"))
         self._steer_max_fix_age_s = float(sget("max_fix_age_s"))
         self._steer_state: "tuple[str, float, float, float, float, float] | None" = None
+        # The map identified from the minimap when the lobby never named it (identify()).
+        self._ident: "str | None" = None
+        self._ident_votes: list = []
+        self._ident_tries = 0
 
     def has_map(self, map_name: "str | None") -> bool:
         return map_name is not None and map_name in self._maps
 
     def new_round(self) -> "str | None":
         """ADR 174: draw this round's arm, `map` or `control`; None while the trial is off."""
-        if self.trial_share <= 0.0:
+        if not self.enabled or self.trial_share <= 0.0:
             self.arm = None
             return None
         self.arm = "map" if self._rng.random() < self.trial_share else "control"
@@ -254,6 +258,23 @@ class TerrainService:
 
     def fix(self, map_name: str, crop: np.ndarray, north_bearing: float, now: float) -> "Fix | None":
         """Where the minimap's centre is on the map, or None when the match is weak or ambiguous."""
+        prepared = self._prepare(map_name, crop, north_bearing)
+        if prepared is None:
+            return None
+        tpl, msk, mpp, half, padded = prepared
+        last = self._last_fix
+        if last is not None and 0 < now - last.t <= self._max_fix_gap:
+            # Near the last fix first: the aircraft cannot have gone far, and a
+            # window is a fraction of the cost of the whole map.
+            found = self._search(padded, tpl, msk, mpp, half, (last.x, last.z), self._window_m)
+            if found is not None:
+                return Fix(now, *found)
+        found = self._search(padded, tpl, msk, mpp, half, None, None)
+        return None if found is None else Fix(now, *found)
+
+    def _prepare(self, map_name: str, crop: np.ndarray, north_bearing: float):
+        """The crop turned north-up and masked, its scale, and the map's texture at that scale:
+        (template, mask, metres a pixel, half-size, padded texture), or None."""
         data = self._data(map_name)
         if data is None or crop is None or crop.size == 0:
             return None
@@ -282,18 +303,61 @@ class TerrainService:
         if blur_px > 0:
             tpl = cv2.GaussianBlur(tpl, (0, 0), blur_px)
         padded = data.scaled(mpp, half, blur_px)
-        last = self._last_fix
-        if last is not None and 0 < now - last.t <= self._max_fix_gap:
-            # Near the last fix first: the aircraft cannot have gone far, and a
-            # window is a fraction of the cost of the whole map.
-            found = self._search(padded, tpl, msk, mpp, half, (last.x, last.z), self._window_m)
-            if found is not None:
-                return Fix(now, *found)
-        found = self._search(padded, tpl, msk, mpp, half, None, None)
-        return None if found is None else Fix(now, *found)
+        return tpl, msk, mpp, half, padded
 
-    def _search(self, padded, tpl, msk, mpp, half, near, radius_m):
-        """(x, z, score, second) of the best match, in the window around `near` or everywhere."""
+    def reset_identity(self) -> None:
+        """A new battle: the map identified from the minimap is forgotten."""
+        self._ident, self._ident_votes, self._ident_tries = None, [], 0
+
+    def identify(self, crop: np.ndarray, north_bearing: "float | None") -> "str | None":
+        """The map the minimap shows, when the lobby never named it; None until two tries agree.
+
+        A session started into a match already loading goes from GAME_UNKNOWN straight to battle
+        and never reads the map: on 2026-11-27 at 06:27 a whole Icebound Snow round logged no
+        TERRAIN line, the operator's manual flying in it included (Design 020). Each map's
+        texture is searched whole once (lighting variants share theirs); the best must fix at
+        min_score and min_gap and beat the next map by IDENT_MARGIN, and two tries in a row must
+        agree. At most IDENT_MAX_TRIES tries a battle, so a map without data costs a few searches,
+        not one every tick."""
+        if self._ident is not None:
+            return self._ident
+        if self._ident_tries >= IDENT_MAX_TRIES or crop is None or north_bearing is None:
+            return None
+        self._ident_tries += 1
+        # Naming the map needs no fine position: the search runs at IDENT_SCALE of the crop's
+        # resolution, about 1/IDENT_SCALE**4 of the work. Full size cost 1.3 s a try on VEDA.
+        small = cv2.resize(crop, None, fx=IDENT_SCALE, fy=IDENT_SCALE, interpolation=cv2.INTER_AREA)
+        scores, seen = [], set()
+        for name, entry in self._maps.items():
+            key = (entry.get("minimap"), entry.get("mpp_at_320px") or self._mpp_ref)
+            if key in seen:
+                continue
+            seen.add(key)
+            prepared = self._prepare(name, small, north_bearing)
+            if prepared is None:
+                continue
+            tpl, msk, mpp, half, padded = prepared
+            raw = self._search(padded, tpl, msk, mpp, half, None, None, gate=False)
+            if raw is not None:
+                scores.append((raw[2], raw[3], name))
+        scores.sort(reverse=True)
+        winner = None
+        if scores:
+            score, second, name = scores[0]
+            runner = scores[1][0] if len(scores) > 1 else -1.0
+            if (score >= self._min_score and score - second >= self._min_gap
+                    and score - runner >= IDENT_MARGIN):
+                winner = name
+        self._ident_votes = (self._ident_votes + [winner])[-2:]
+        if winner is not None and self._ident_votes == [winner, winner]:
+            self._ident = winner
+            logger.info("TERRAIN: identified %s from the minimap (score %.2f, next map %.2f; Design 020)",
+                        winner, scores[0][0], scores[1][0] if len(scores) > 1 else float("nan"))
+        return self._ident
+
+    def _search(self, padded, tpl, msk, mpp, half, near, radius_m, gate: bool = True):
+        """(x, z, score, second) of the best match, in the window around `near` or everywhere;
+        None when it fails min_score or min_gap, unless `gate` is off."""
         r0 = c0 = 0
         img = padded
         if near is not None:
@@ -313,7 +377,7 @@ class TerrainService:
         other = res.copy()
         other[max(0, py - excl):py + excl + 1, max(0, px - excl):px + excl + 1] = -1.0
         second = float(other.max()) if other.size else -1.0
-        if score < self._min_score or score - second < self._min_gap:
+        if gate and (score < self._min_score or score - second < self._min_gap):
             return None
         fx, fy = _subpixel(res, px, py)
         # padding is `half`, so the peak's index is the template centre's texture pixel
@@ -418,6 +482,49 @@ class TerrainService:
         flip = bool(hits and roll and better(other_roll, commanded))
         return SteerVerdict(pitch, roll, commanded, no_push, other_roll, hold, age, withhold, flip)
 
+    def level_clear(self, altitude: "float | None", now: float, horizon_s: float,
+                    max_fix_age_s: float = 2.0) -> "tuple[bool | None, str]":
+        """ADR 204: whether the path flown level from the last fix, carried forward to `now`,
+        stays clearance_margin_m above the ground for `horizon_s`, on the track and the
+        track_spread_deg either side. (True, why) clear; (False, why) it meets the ground;
+        (None, why) no evidence: no fix with a ground speed within `max_fix_age_s`, or no
+        altitude.
+
+        The ttc fields judge the path as flown, over horizon_s (3 s): a level-off decision
+        needs the level path over longer, since the climb it replaces is what would have
+        carried the aircraft over whatever lies ahead."""
+        if altitude is None:
+            return None, "no altitude"
+        state = self._steer_state
+        if state is None:
+            return None, "no fix with a ground speed"
+        map_name, t, x, z, vx, vz = state
+        age = now - t
+        if age < 0 or age > max_fix_age_s:
+            return None, f"fix {age:.1f}s old"
+        data = self._data(map_name)
+        if data is None:
+            return None, "no map data"
+        x, z = x + vx * age, z + vz * age
+        ground = data.ground(x, z)
+        over = float(altitude) - ground
+        height = float(altitude) - self._clearance
+        if height < ground:
+            return False, f"{over:.0f} m over the ground, under the {self._clearance:.0f} m margin"
+        speed = math.hypot(vx, vz)
+        track = math.atan2(vx, vz)
+        steps = int(round(horizon_s / 0.1))
+        for off in (-self._spread, 0.0, self._spread):
+            th = track + math.radians(off)
+            sx, sz = speed * math.sin(th), speed * math.cos(th)
+            for k in range(1, steps + 1):
+                s = k * 0.1
+                if data.ground(x + sx * s, z + sz * s) > height:
+                    return False, (f"level path within {self._clearance:.0f} m of the ground "
+                                   f"in {s:.1f}s ({off:+.0f} deg)")
+        return True, (f"level path clear for {horizon_s:.0f}s, {over:.0f} m over the ground "
+                      f"(fix {age:.1f}s old)")
+
     def action(self, reading: "TerrainReading | None") -> "str | None":
         """ADR 174 revised: what to fly this tick in the `map` arm — "climb", "left", "right", or None.
 
@@ -499,6 +606,13 @@ WAY_OUT_CANDIDATES = (
     ("left+climb", -10.0, 15.0, 0.0, 1.0),
     ("right+climb", 10.0, 15.0, 0.0, 1.0),
 )
+
+
+# identify(): the best map's score must beat the next map's by this, and it is tried at most this
+# many times a battle (each try searches every map's texture whole).
+IDENT_MARGIN = 0.10
+IDENT_MAX_TRIES = 6
+IDENT_SCALE = 1.0 / 3.0
 
 
 def fly_candidate(data: "_MapData", x: float, z: float, vx: float, vz: float, height: float,

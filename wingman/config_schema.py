@@ -96,7 +96,7 @@ _STR_LIST = Leaf(types=(list,), item_types=(str,))
 # ADR 173/186: what spends a special weapon; special_weapon.TRIGGERS is the same
 # tuple (tests/test_aimed_ability.py checks), kept here so the schema stays numpy-free.
 SPECIAL_WEAPON_TRIGGERS = ("incoming", "low_flares", "low_fuel", "gun_heat", "ready",
-                           "lead_aligned", "charged")
+                           "lead_aligned", "charged", "hold_to_empty", "hold_for")
 _NUM_LIST = Leaf(types=(list,), item_types=NUMBER)
 _HSV = Leaf(types=(list,), item_types=(int,), length=3)
 
@@ -133,6 +133,8 @@ _JET_PROFILE = Section(children={
         "fuel_at": _num(0, 100),
         # lead_aligned (ADR 186): the colour of the ability's lead diamond.
         "lead": Leaf(types=(str,), choices=("green", "yellow")),
+        # hold_for (ADR 207): how long `q` is held, in seconds.
+        "hold_s": _num(0.1, 30),
     }, required=frozenset({"ability", "trigger"})),
     # Operator, 2026-11-16: the jet's auxiliary feature on `w` (was the wing
     # sweep), pressed once a life when the missile count reads `missiles_at` or
@@ -360,6 +362,9 @@ SCHEMA = Section(
             "gun_heat_at": Leaf(types=NUMBER, minimum=0, maximum=1, default=0.8),
             # The refuel's afterburner fuel percentage when its row sets none.
             "refuel_fuel_at": Leaf(types=NUMBER, minimum=0, maximum=100, default=50),
+            # ADR 203: the longest a hold_to_empty ability holds `q` when the fuel
+            # never reads empty (an unread or misread fuel gauge).
+            "hold_max_s": Leaf(types=NUMBER, minimum=1, default=30.0),
             # ADR 190: what a lit glyph with no row in `abilities` does ("other"):
             # a non-aimed trigger, or "none" to leave unknown abilities unpressed.
             "unknown_trigger": Leaf(types=(str,), default="ready",
@@ -376,6 +381,8 @@ SCHEMA = Section(
                 # charged (ADR 199): the lit ring sectors at or above which it is
                 # pressed; 1 is any charge at all.
                 "charge_at": _int(1),
+                # hold_for (ADR 207): how long `q` is held, in seconds.
+                "hold_s": _num(0.1, 30),
             }, required=frozenset({"glyph", "trigger"}))),
             # ADR 186: an ability fired on its lead diamond.
             "aimed": Section(children={
@@ -525,6 +532,18 @@ SCHEMA = Section(
             # ADR 191 D7: the spawn guard spawns an acs life level instead of
             # pulsing nose-up (D4). Off: it raised terrain deaths.
             "spawn_watch_only": Leaf(types=(bool,), default=False),
+            # ADR 204: the share of rounds whose lives skip the start climb when the
+            # terrain service's level path is clear for start_level_horizon_s; the
+            # wait is how long past the watch a life flies level for a fix. 0: off.
+            "start_skip_share": Leaf(types=NUMBER, minimum=0, maximum=1, default=0.0),
+            "start_level_horizon_s": Leaf(types=NUMBER, minimum=1, maximum=30, default=8.0),
+            "start_terrain_wait_s": Leaf(types=NUMBER, minimum=0, maximum=10, default=2.0),
+            "start_fix_max_age_s": Leaf(types=NUMBER, minimum=0.1, maximum=10, default=2.0),
+            # ADR 204: a start climb a target cut short brings the nose into this
+            # band before the pursuit, for at most recover_nose_max_s. 0 s: off.
+            "recover_nose_min_deg": Leaf(types=NUMBER, minimum=-90, maximum=90, default=-15.0),
+            "recover_nose_max_deg": Leaf(types=NUMBER, minimum=-90, maximum=90, default=0.0),
+            "recover_nose_max_s": Leaf(types=NUMBER, minimum=0, maximum=30, default=0.0),
         }),
 
         # ADR 024 / 070 / 073 / 076 / 081 / 083
@@ -1303,6 +1322,10 @@ SCHEMA = Section(
             "enabled": BOOL,
             "output_path": STR,
             "interval_sec": SECONDS,
+            # Write live_hud.png to output_path every interval_sec (and open the
+            # feh window when tracking is on). False keeps the renderer, so the
+            # black box and the target-tracking archive still work.
+            "write_live_png": Leaf(types=(bool,), default=True),
             # Timestamped archive of the annotated frame while target
             # tracking runs during a secondary-missile encounter (ADR 136
             # heatdive loop) — live_hud.png itself is overwritten every
@@ -1487,6 +1510,85 @@ SCHEMA = Section(
             # measured turn rate. decide_s: a command whose path meets the ground within this
             # is one the guard would withhold or flip. max_fix_age_s: no verdict on an older
             # fix (the fix is carried forward along its track meanwhile).
+            # Design 017 phase 5b (shadow): GOLDENPATH: lines on resupply runs, from the
+            # <arena>-golden.json that scripts/airspace-golden.py writes beside each height map.
+            "golden_paths": Section(children={
+                "enabled": Leaf(types=(bool,), default=True),
+                # ADR 205 D2 and D3: the follower, drawn per round. share 0 is off. The
+                # distances and the tap are starting values, not tuned.
+                "follow": Section(children={
+                    "share": Leaf(types=NUMBER, minimum=0, maximum=1, default=0.0),
+                    "follow_start_m": Leaf(types=NUMBER, minimum=0, default=4000.0),
+                    "entry_m": Leaf(types=NUMBER, minimum=0, default=1500.0),
+                    "capture_m": Leaf(types=NUMBER, minimum=0, default=400.0),
+                    "lookahead_m": Leaf(types=NUMBER, minimum=0, default=600.0),
+                    "handback_m": Leaf(types=NUMBER, minimum=0, default=800.0),
+                    "ring_ahead_deg": Leaf(types=NUMBER, minimum=0, maximum=180, default=45.0),
+                    # once engaged, the ring is kept until it lies this far off the nose (deg)
+                    "keep_ring_deg": Leaf(types=NUMBER, minimum=0, maximum=180, default=120.0),
+                    # the pursuit loop applies a command at most this old (s)
+                    "max_fix_age_s": Leaf(types=NUMBER, minimum=0, default=3.0),
+                    # one roll tap per fix: kp x |error|, clamped (s)
+                    "kp": Leaf(types=NUMBER, minimum=0, default=0.6),
+                    "min_hold_s": Leaf(types=NUMBER, minimum=0, default=0.15),
+                    "max_hold_s": Leaf(types=NUMBER, minimum=0, default=0.8),
+                    # ADR 206 D1: engage only when the way via the path is at most this much
+                    # longer than straight to the path's re-arm point (m). inf is ADR 205's rule
+                    "max_detour_m": Leaf(types=NUMBER, minimum=0, default=500.0),
+                    # ADR 206 D1, held: let go once the aim is this far off the nose (deg);
+                    # over 180 turns it off (ADR 205's rule)
+                    "behind_deg": Leaf(types=NUMBER, minimum=0, maximum=360, default=90.0),
+                    # ADR 206 D5: the entry point counts as reached when the way flown between
+                    # two fixes passes within capture_m of it, not only a fix itself
+                    "capture_between_fixes": Leaf(types=(bool,), default=False),
+                    # ADR 206 D7: offer every golden path at the ring, not only the best one, and
+                    # take the one with the smallest detour
+                    "closest_path": Leaf(types=(bool,), default=False),
+                    # ADR 206 verdict (2026-12-04): false engages no golden path (D1 to D7);
+                    # the ring return (D8) flies alone
+                    "follow_paths": Leaf(types=(bool,), default=True),
+                    # ADR 206 D8: with no path engaged and no marker on screen, steer for the
+                    # ring site within ring_return_max_m (m), down toward its height only within
+                    # ring_return_descend_m (m) of it (Anomaly 017)
+                    "ring_return": Leaf(types=(bool,), default=False),
+                    "ring_return_max_m": Leaf(types=NUMBER, minimum=0, default=4000.0),
+                    "ring_return_descend_m": Leaf(types=NUMBER, minimum=0, default=1500.0),
+                    # ADR 206 D2: hand back this far along the path from its re-arm point (m);
+                    # 0 turns it off (ADR 205's rule)
+                    "rearm_handback_m": Leaf(types=NUMBER, minimum=0, default=300.0),
+                    # ADR 206 D3: the path's altitude, one nose pulse per flight-path sample
+                    "alt_tolerance_deg": Leaf(types=NUMBER, minimum=0, maximum=45, default=5.0),
+                    "alt_max_up_deg": Leaf(types=NUMBER, minimum=0, maximum=60, default=20.0),
+                    "alt_max_down_deg": Leaf(types=NUMBER, minimum=0, maximum=60, default=15.0),
+                    "alt_pulse_s": Leaf(types=NUMBER, minimum=0, maximum=2, default=0.5),
+                    "alt_min_gap_s": Leaf(types=NUMBER, minimum=0, default=3.0),
+                    # never down toward a path, or from a reading, under this (the HUD drops
+                    # the minus sign below 0 m)
+                    "alt_floor_m": Leaf(types=NUMBER, default=50.0),
+                    # ADR 206 D4: the follower also has the roll while the run seeks with
+                    # nothing on screen (no marker, no target, no marked objective)
+                    "roll_without_marker": Leaf(types=(bool,), default=False),
+                    # ADR 210: on the follow arm, an empty-rack search with no marker on screen
+                    # comes down to the nearest ring's height plus ring_descent_margin_m (m), once
+                    # it is ring_descent_start_above_m (m) over that, the ring within
+                    # ring_descent_max_ring_m (m). The descent is no faster than the altitude over
+                    # ring_descent_ttg_s (s), never steeper than ring_descent_max_down_deg, one
+                    # pulse of ring_descent_pulse_s (s) per flight-path sample at most every
+                    # ring_descent_min_gap_s (s), no pull under ring_descent_min_pull_kph, and
+                    # stops after ring_descent_max_s (s). The control arm logs it. Named guesses.
+                    "ring_descent": Leaf(types=(bool,), default=False),
+                    "ring_descent_margin_m": Leaf(types=NUMBER, minimum=0, default=300.0),
+                    "ring_descent_start_above_m": Leaf(types=NUMBER, minimum=0, default=200.0),
+                    "ring_descent_max_ring_m": Leaf(types=NUMBER, minimum=0, default=6000.0),
+                    "ring_descent_ttg_s": Leaf(types=NUMBER, minimum=31, default=45.0),
+                    "ring_descent_max_down_deg": Leaf(types=NUMBER, minimum=0, maximum=45,
+                                                      default=20.0),
+                    "ring_descent_pulse_s": Leaf(types=NUMBER, minimum=0, maximum=2, default=0.6),
+                    "ring_descent_min_gap_s": Leaf(types=NUMBER, minimum=0, default=2.5),
+                    "ring_descent_min_pull_kph": Leaf(types=NUMBER, minimum=0, default=450.0),
+                    "ring_descent_max_s": Leaf(types=NUMBER, minimum=0, default=90.0),
+                }),
+            }),
             "steer_guard": Section(children={
                 "enabled": Leaf(types=(bool,), default=True),
                 "pitch_deg_s": Leaf(types=NUMBER, minimum=1, maximum=45, default=10.0),
@@ -1502,10 +1604,20 @@ SCHEMA = Section(
         "soft_limit_mb": _int(1),
         "hard_limit_mb": _int(1),
     }),
+        # Operator cue: a sound when manual mode starts (2026-12-06). "" is off.
+        "sound": Section(children={
+            "manual_cue": Leaf(types=(str,), default=""),
+        }),
         # ADR 094 — finish-round-then-exit hotkey.
         "finish_round_then_exit": Section(children={
             "close_game": BOOL,
             "game_term_grace_s": SECONDS,
+        }),
+        # ADR 202 — end the session after N rounds; make r relaunches on exit 75.
+        "session_cycle": Section(children={
+            "enabled": Leaf(types=(bool,), default=False),
+            "rounds": Leaf(types=(int,), minimum=1, default=2),
+            "wait_s": Leaf(types=NUMBER, minimum=0, default=120.0),
         }),
         # ADR 092 — leak gate thresholds.
         "leak_gate": Section(children={

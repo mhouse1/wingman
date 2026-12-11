@@ -1,10 +1,9 @@
 """A replay path pins the configuration it models (`config_overrides:`).
 
-The shipped default mission became su30 on 2026-09-24, whose pursuit leaves
-GAME_BATTLE before missiles run out. PATH1 asserts the J20 missiles-empty eject,
-so `make rr-path1-gate` failed on every run from then on, identically before and
-after the code review 018 changes (measured 2026-09-27).
-"""
+Both PATH1 gates pin the Good-Luck entry (ADR 189). PATH1 also pinned
+default_mission j20 from 2026-09-27 to 2026-12-06; it now flies the shipped
+mission, mission_acs, the only one live rounds fly since ADR 171's trial went to
+acs_share 1.0."""
 
 import pathlib
 
@@ -16,11 +15,6 @@ from wingman.config_schema import validate_config
 from wingman.replay import load_replay_config_overrides, load_replay_paths
 
 PATH1 = pathlib.Path("tests/replay_paths/adr044_runtime_path1.yaml")
-
-
-def test_path1_flies_the_mission_its_checkpoints_model():
-    assert load_replay_config_overrides(PATH1) == {
-        "mission": {"default_mission": "j20", "starting_signal": "good_luck"}}
 
 
 def test_the_live_gate_pins_the_good_luck_entry_it_models():

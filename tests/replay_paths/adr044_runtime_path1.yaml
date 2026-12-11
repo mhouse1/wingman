@@ -2,12 +2,12 @@
 # Tuned for full wingman.main startup where OCR workers and initial state
 # classification can consume the first few seconds.
 
-# The configuration this path models. PATH1 pins the J20 flow, in which the
-# missiles-empty response ejects from GAME_BATTLE (P1_040 at 52 s). The shipped
-# default mission became su30 on 2026-09-24 (0f2e94e); its pursuit takes the
-# aircraft into GAME_BATTLE_EJECT before missiles run out, so the missiles_empty
-# checkpoint failed on every run from then on (measured 2026-09-27, identically on
-# eb709e5 and after the code review 018 changes).
+# The mission this path models is the shipped one, mission_acs. Its J-20 flow
+# (missiles empty, then eject) went with ADR 171's trial at acs_share 1.0
+# (2026-11-02): every round has flown acs since, and on P1_040 acs hands the
+# aircraft to pursuit, entering GAME_BATTLE_EJECT without missiles_empty. The
+# gate pinned default_mission j20 until 2026-12-06, when the trial flew the
+# replay as acs anyway and missiles_empty timed out.
 #
 # ADR 189: PATH1 models the Good-Luck entry (P1_020 is the spawn intro, where the
 # Good Luck reply shows and the HUD does not), and the validator requires its log
@@ -15,7 +15,6 @@
 # tests/test_starting_hud.py.
 config_overrides:
   mission:
-    default_mission: j20
     starting_signal: good_luck
 
 PATH1_RUNTIME:
@@ -35,10 +34,12 @@ PATH1_RUNTIME:
     expected_trigger: good_luck_detected
     max_settle_time_s: 30.0
 
+  # As in adr045_live_path1.yaml: mission_acs sees the target icon here and hands
+  # the aircraft to pursuit itself, entering GAME_BATTLE_EJECT.
   - screenshot_name: P1_040_BATTLE_HUD_MISSILES_0_HEALTH_ALIVE.png
     injection_time_s: 52.0
-    expected_state: GAME_BATTLE
-    expected_trigger: missiles_empty
+    expected_state: GAME_BATTLE_EJECT
+    expected_trigger: state_enter:game_battle_eject
     max_settle_time_s: 12.0
 
   # The post-eject respawn/restart flow was previously UNASSERTED here — the

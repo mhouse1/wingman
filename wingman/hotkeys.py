@@ -174,6 +174,7 @@ def register_hotkeys(ctrl, keyboard_module) -> None:
                 # Before the FSM moves: the main loop reads the hold on the
                 # transition to GAME_BATTLE, and would take the aircraft back.
                 ctrl.end_manual_round_hold(f"'{MISSION_J20_KEY}' handed the aircraft back")
+                ctrl.end_lobby_manual(f"'{MISSION_J20_KEY}' started a mission")   # SAF-001.5
                 ctrl._auto_respawn_restart = True
                 current_state = ctrl._analyzer.game_state if ctrl._analyzer is not None else None
                 if current_state == GameState.GAME_BATTLE_MANUAL:
@@ -222,6 +223,7 @@ def register_hotkeys(ctrl, keyboard_module) -> None:
                 if not ctrl.start_key_has_hud(MISSION_ACS_KEY):   # ADR 200
                     return
                 ctrl.end_manual_round_hold(f"'{MISSION_ACS_KEY}' started a mission")
+                ctrl.end_lobby_manual(f"'{MISSION_ACS_KEY}' started a mission")   # SAF-001.5
                 current_state = ctrl._analyzer.game_state if ctrl._analyzer is not None else None
                 logger.info("Controller: '%s' key pressed - starting ACS mission (state=%s)",
                             MISSION_ACS_KEY,

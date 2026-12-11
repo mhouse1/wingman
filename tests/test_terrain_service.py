@@ -139,6 +139,12 @@ def test_no_reading_without_data_for_the_map(tmp_path, caplog):
     assert sum("no data for M" in r.getMessage() for r in caplog.records) == 1     # said once
 
 
+def test_disabled_service_does_not_draw_a_map_trial_arm():
+    svc = TerrainService({"enabled": False, "trial_share": 0.5})
+    assert svc.new_round() is None
+    assert svc.rounds == 0
+
+
 # --- the TERRAIN: line from the BT tick --------------------------------------
 
 _BATTLE_FRAME = "test_screenshots/integration_test/P1_030_BATTLE_HUD_MISSILES_4.png"
@@ -180,6 +186,23 @@ def test_no_terrain_line_off_the_map_or_outside_battle(analyzer, caplog, tmp_pat
     assert _terrain_lines(analyzer, caplog, tmp_path, texture, GameState.GAME_BATTLE, "STONE FOREST") == []
     caplog.clear()
     assert _terrain_lines(analyzer, caplog, tmp_path, texture, GameState.GAME_LOBBY, "TEST MAP") == []
+
+
+def test_disabled_terrain_service_skips_unknown_map_identification(monkeypatch):
+    analyzer = MagicMock()
+    analyzer.match_map = None
+    analyzer.game_battle_alive = True
+    analyzer.crops = {"MINIMAP": (0.0, 0.0, 1.0, 1.0)}
+    analyzer.read_compass_heading.return_value = 0.0
+    service = TerrainService({"enabled": False})
+    service.identify = MagicMock(return_value=None)
+    handler = BehaviorTreeHandler(analyzer, MagicMock(), {})
+    handler.set_terrain_service(service)
+    monkeypatch.setattr("wingman.tick_handlers.get_crop", MagicMock(return_value=np.zeros((2, 2))))
+
+    assert handler._observe_terrain(object(), GameState.GAME_BATTLE, None, None) is None
+    service.identify.assert_not_called()
+    assert service.new_round() is None
 
 
 # --- ADR 174: the map warning flies in half the rounds ---------------------------
@@ -512,6 +535,23 @@ def test_a_map_zoomed_differently_fixes_at_its_own_scale(tmp_path, texture):
     assert fx is not None and abs(fx.x - 1500) < 100 and abs(fx.z + 2500) < 100
 
 
+def test_shipped_maps_carry_their_measured_minimap_scales():
+    """Design 017, 2026-11-26: Icebound and Stormbreak fixed on 1% of ticks at the shared 34 m/px
+    (no re-arm placed, so no ring sites); black-box crops fixed 57% and 67% at 24. A lighting
+    variant draws the same minimap as its base map, so it carries the same scale."""
+    import yaml
+    with open("wingman/config.yaml") as fh:
+        maps = yaml.safe_load(fh)["terrain_service"]["maps"]
+    want = {"CRUCIBLE": 21, "ICEBOUND": 24, "STORMBREAK": 24}
+    for name, entry in maps.items():
+        base = next((b for b in want if name == b or name.startswith(b + " ")), None)
+        scale = entry.get("mpp_at_320px")
+        if base is None:
+            assert scale is None, f"{name} has a scale nobody measured"
+        else:
+            assert scale == want[base], f"{name}: {scale}, measured {want[base]}"
+
+
 # --- Design 020 Phase 7 (ADR 176): the chase's steer guard, shadow ------------------------
 
 def _guard_service(tmp_path, texture, top, **steer):
@@ -574,3 +614,71 @@ def test_the_fix_is_carried_forward_along_its_track_between_map_ticks(tmp_path, 
     assert at_fix.commanded is not None and later.commanded is not None
     assert later.commanded < at_fix.commanded                                 # nearer the wall
     assert abs(later.fix_age_s - 1.5) < 0.01
+
+
+# --- a battle the lobby never named: the minimap says which map (2026-11-27) -------------
+
+def _other_texture(seed):
+    rng = np.random.default_rng(seed)
+    small = cv2.GaussianBlur(rng.random((400, 400)).astype(np.float32), (0, 0), 2.0)
+    small = (small - small.min()) / (small.max() - small.min()) * 255.0
+    return cv2.resize(small, (2048, 2048), interpolation=cv2.INTER_CUBIC).clip(0, 255).astype(np.uint8)
+
+
+def _two_maps(tmp_path, texture):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    a = _write_map(tmp_path / "a", texture)
+    other = _other_texture(11)
+    b = _write_map(tmp_path / "b", other)
+    return {"A": a, "A NIGHT": dict(a), "B": b}, other
+
+
+def test_identify_names_the_map_the_minimap_shows_once_two_tries_agree(tmp_path, texture):
+    """2026-11-27 06:27: a session started into a match already loading never read the map, and a
+    whole Icebound Snow round logged no TERRAIN line. A lighting variant sharing the texture
+    ("A NIGHT") is tried once with its map, so it cannot tie with it and veto the answer."""
+    maps, other = _two_maps(tmp_path, texture)
+    svc = TerrainService({"maps": maps})
+    crop = _crop(other, 1500.0, -2500.0, 30.0)
+    assert svc.identify(crop, 30.0) is None            # one try is not enough
+    assert svc.identify(crop, 30.0) == "B"
+    tries = svc._ident_tries
+    assert svc.identify(crop, 30.0) == "B" and svc._ident_tries == tries   # kept, not searched again
+    svc.reset_identity()
+    a_crop = _crop(texture, -2000.0, 1000.0, 0.0)
+    svc.identify(a_crop, 0.0)
+    assert svc.identify(a_crop, 0.0) == "A"
+
+
+def test_identify_names_nothing_for_an_unknown_minimap_and_stops_trying(tmp_path, texture):
+    from wingman import terrain_service as ts
+    maps, _ = _two_maps(tmp_path, texture)
+    svc = TerrainService({"maps": maps})
+    unknown = _crop(_other_texture(23), 0.0, 0.0, 0.0)
+    for _ in range(ts.IDENT_MAX_TRIES + 3):
+        assert svc.identify(unknown, 0.0) is None
+    assert svc._ident_tries == ts.IDENT_MAX_TRIES
+    assert svc.identify(None, 0.0) is None and svc.identify(unknown, None) is None
+
+
+def test_a_battle_tick_with_no_map_named_identifies_it_from_the_minimap(analyzer, caplog, tmp_path, texture,
+                                                                      monkeypatch):
+    from wingman import tick_handlers
+    with open(CONFIG_PATH, encoding="utf-8") as f:
+        bt_cfg = yaml.safe_load(f)["behavior_tree"]
+    ctrl = MagicMock()
+    ctrl.padlock_state.return_value = False
+    handler = BehaviorTreeHandler(analyzer, ctrl, bt_cfg)
+    maps, _ = _two_maps(tmp_path, texture)
+    handler.set_terrain_service(TerrainService({"maps": {"TEST MAP": maps["A"], "OTHER": maps["B"]}}))
+    analyzer.match_map = None                                   # the lobby never named it
+    crop = _crop(texture, -2000.0, 1000.0, 0.0)
+    monkeypatch.setattr(tick_handlers, "get_crop", lambda frame, *coords: crop)
+    monkeypatch.setattr(analyzer, "read_compass_heading", lambda frame: 0.0)
+    frame = cv2.imread(_BATTLE_FRAME)
+    with caplog.at_level(logging.DEBUG, logger="wingman.tick_handlers"):
+        handler.tick(frame, GameState.GAME_BATTLE, {"health": 100})
+        handler.tick(frame, GameState.GAME_BATTLE, {"health": 100})
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("TERRAIN:")]
+    assert lines and all("map=TEST MAP fix=" in line for line in lines)
