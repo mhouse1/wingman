@@ -1,3 +1,4 @@
+import contextlib
 import glob
 import logging
 import os
@@ -9,6 +10,8 @@ import time
 
 import numpy as np
 from mss import mss
+
+from .suppressed import log_suppressed
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +33,8 @@ class _MssBackend:
         # IS the offset. An explicit config value still wins.
         self._configured_offset = game_window_offset
         self._sct = mss(display=display) if display else mss()
+        self._grabber = None            # Future 020 item 5, `nested.shared_grab`
+        self.connections_opened = 0     # by grab_from_thread's own fallback
 
     @property
     def _game_offset(self):
@@ -60,12 +65,202 @@ class _MssBackend:
             return None
 
     def grab_from_thread(self):
-        """Create a fresh mss context per call (mss uses thread-local storage)."""
+        """A frame for a thread other than the constructing one.
+
+        With a shared grabber (Future 020 item 5) the grab is made on its thread,
+        over its one X connection. Without one, or when it cannot answer, a fresh
+        mss context is opened for this call (mss keeps its display per thread).
+        """
+        grabber = getattr(self, "_grabber", None)
+        if grabber is not None:
+            frame = grabber.grab()
+            if frame is not _SharedGrabber.UNAVAILABLE:
+                return frame
+        self.connections_opened = getattr(self, "connections_opened", 0) + 1
         try:
             with (mss(display=self._display) if self._display else mss()) as sct:
                 return np.array(sct.grab(self.get_monitor_rect()))[:, :, :3]
         except Exception:
             return None
+
+    def start_shared_grabber(self) -> None:
+        """Serve `grab_from_thread` from one thread with one X connection."""
+        if getattr(self, "_grabber", None) is None:
+            self._grabber = _SharedGrabber(self._display, self.get_monitor_rect)
+            self._grabber.start()
+
+    def cleanup(self):
+        grabber = getattr(self, "_grabber", None)
+        if grabber is not None:
+            grabber.stop()
+            self._grabber = None
+
+
+class _SharedGrabber:
+    """One thread, one mss context, grabs on request (Future 020 item 5).
+
+    `grab_from_thread` used to open and close an X connection on every call,
+    about six a second from the pursuit alone: the pattern ADR 091 removed from
+    key injection. mss already serialises every grab in the process behind one
+    lock, so serving them from one thread costs no parallelism. Each request
+    gets its own grab, made when it arrives, so a caller's frame is as fresh as
+    before. A request the grabber cannot answer within `timeout_s` (it died, or
+    is stuck) returns UNAVAILABLE and the caller falls back to its own grab.
+    """
+
+    UNAVAILABLE = object()
+
+    def __init__(self, display, monitor_rect, *, timeout_s: float = 1.0, mss_factory=None):
+        import queue
+        self._display = display
+        self._monitor_rect = monitor_rect
+        self._timeout_s = float(timeout_s)
+        self._mss_factory = mss_factory or (lambda: mss(display=display) if display else mss())
+        self._requests: "queue.Queue" = queue.Queue()
+        self._stop = threading.Event()
+        self._thread = None
+        self.connections_opened = 0
+        self._warned = False
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, name="shared-grabber", daemon=True)
+        self._thread.start()
+
+    def stop(self, join_s: float = 2.0) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=join_s)
+
+    def alive(self) -> bool:
+        return self._thread is not None and self._thread.is_alive() and not self._stop.is_set()
+
+    def grab(self):
+        if not self.alive():
+            return self.UNAVAILABLE
+        done = threading.Event()
+        slot = [self.UNAVAILABLE]
+        self._requests.put((done, slot))
+        if not done.wait(timeout=self._timeout_s):
+            if not self._warned:
+                self._warned = True
+                logger.warning("Capture: the shared grabber did not answer within %.1f s; "
+                               "grabbing on the caller's own connection", self._timeout_s)
+            return self.UNAVAILABLE
+        return slot[0]
+
+    def _run(self) -> None:
+        import queue
+        sct = None
+        try:
+            while not self._stop.is_set():
+                try:
+                    done, slot = self._requests.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                try:
+                    if sct is None:
+                        sct = self._mss_factory()
+                        self.connections_opened += 1
+                    slot[0] = np.array(sct.grab(self._monitor_rect()))[:, :, :3]
+                except Exception:
+                    slot[0] = None
+                    # A failed grab may be a lost connection: open a new one next time.
+                    if sct is not None:
+                        with contextlib.suppress(Exception):
+                            sct.close()
+                    sct = None
+                finally:
+                    done.set()
+        finally:
+            if sct is not None:
+                with contextlib.suppress(Exception):
+                    sct.close()
+            # Anyone still waiting gets UNAVAILABLE at once rather than at the timeout.
+            while True:
+                try:
+                    done, _slot = self._requests.get_nowait()
+                except queue.Empty:
+                    break
+                done.set()
+
+
+class GrabInfo:
+    """What one thread's last `grab_from_thread` returned (Future 020 item 5)."""
+
+    __slots__ = ("seq", "grabbed_at", "repeat", "gap_s")
+
+    def __init__(self, seq: int, grabbed_at: float, repeat: bool, gap_s: "float | None"):
+        self.seq = seq                  # process-wide count of thread grabs
+        self.grabbed_at = grabbed_at    # monotonic, when the grab returned
+        self.repeat = repeat            # same picture as the grab before it, by any thread
+        self.gap_s = gap_s              # seconds since that grab
+
+
+class GrabCensus:
+    """Counts thread grabs and the pictures that repeat (Future 020 item 5).
+
+    A repeat is a grab whose picture matches the previous thread grab's on a
+    strided probe (`PictureClock`'s test). One that comes more than
+    `stale_gap_s` after the grab before means the game presented no new frame in
+    that time; a repeat closer than that is two grabs inside one game frame. The
+    census logs one CAPTURE line every `log_every_s`, so "a quarter of pursuit
+    grabs repeat the previous picture" can be split into the two causes.
+    """
+
+    def __init__(self, *, step: int = 32, stale_gap_s: float = 0.05,
+                 log_every_s: float = 600.0, clock=time.monotonic):
+        self._step = max(1, int(step))
+        self._stale_gap_s = float(stale_gap_s)
+        self._log_every_s = float(log_every_s)
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._probe = None
+        self._last_at = None
+        self._local = threading.local()
+        self.seq = 0
+        self._window = {"grabs": 0, "failed": 0, "repeats": 0, "stale": 0}
+        self._window_started = clock()
+
+    def note(self, frame) -> GrabInfo:
+        now = self._clock()
+        probe = (np.ascontiguousarray(frame[::self._step, ::self._step])
+                 if isinstance(frame, np.ndarray) else None)
+        line = None
+        with self._lock:
+            self.seq += 1
+            gap = None if self._last_at is None else now - self._last_at
+            repeat = (probe is not None and self._probe is not None
+                      and probe.shape == self._probe.shape
+                      and np.array_equal(probe, self._probe))
+            w = self._window
+            w["grabs"] += 1
+            if probe is None:
+                w["failed"] += 1
+            else:
+                self._probe = probe
+                self._last_at = now
+            if repeat:
+                w["repeats"] += 1
+                if gap is not None and gap > self._stale_gap_s:
+                    w["stale"] += 1
+            info = GrabInfo(self.seq, now, bool(repeat), gap)
+            if now - self._window_started >= self._log_every_s:
+                line = dict(w)
+                span = now - self._window_started
+                self._window = {"grabs": 0, "failed": 0, "repeats": 0, "stale": 0}
+                self._window_started = now
+        self._local.info = info
+        if line is not None:
+            n = max(1, line["grabs"])
+            logger.info("CAPTURE: %.0f s: %d thread grabs, %d failed, %d (%.0f%%) repeat the "
+                        "grab before, %d of them more than %.0f ms after it (Future 020)",
+                        span, line["grabs"], line["failed"], line["repeats"],
+                        100.0 * line["repeats"] / n, line["stale"], 1000 * self._stale_gap_s)
+        return info
+
+    def last(self) -> "GrabInfo | None":
+        """This thread's last grab, or None before its first."""
+        return getattr(self._local, "info", None)
 
 
 class _PipeWireBackend:
@@ -577,10 +772,18 @@ class Capture:
     Windows / Linux X11: _MssBackend (mss + XGetImage).
     """
 
-    def __init__(self, region, monitor_index=1, game_window_offset=None, display=None):
+    # ADR 230: told of every grabbed picture, the main loop's and the threads';
+    # replaced, never changed in place, by add_frame_observer.
+    _frame_observers: tuple = ()
+
+    def __init__(self, region, monitor_index=1, game_window_offset=None, display=None,
+                 shared_grab: bool = False):
         self.region = region
         self.monitor_index = monitor_index
         self._last_frame_ts = None
+        # Future 020 item 5: every thread grab is counted, and each thread can ask
+        # what its last grab was (`last_grab`).
+        self.grab_census = GrabCensus()
         # ADR 099: an explicit display means the nested lane, where the game is
         # an ordinary X client on a server we own. That is an X11 grab whatever
         # the host session type says, so it selects the backend outright rather
@@ -594,6 +797,10 @@ class Capture:
         else:
             self._backend = _MssBackend(region, monitor_index,
                                         game_window_offset=game_window_offset)
+        if shared_grab and hasattr(self._backend, "start_shared_grabber"):
+            self._backend.start_shared_grabber()
+            logger.info("Capture: thread grabs share one X connection (nested.shared_grab, "
+                        "Future 020)")
 
     def get_monitor_rect(self):
         """Returns monitor rect dict for mss callers; None on Wayland/GStreamer backend."""
@@ -604,6 +811,8 @@ class Capture:
         frame = self._backend.get_frame()
         if frame is not None:
             self._last_frame_ts = time.monotonic()
+            if self._frame_observers:
+                self._tell_observers(frame, self._last_frame_ts, None)
         return frame
 
     def seconds_since_last_frame(self):
@@ -618,8 +827,32 @@ class Capture:
         return time.monotonic() - self._last_frame_ts
 
     def grab_from_thread(self):
-        """Thread-safe frame grab for daemon threads."""
-        return self._backend.grab_from_thread()
+        """Thread-safe frame grab for daemon threads. `last_grab()` then says,
+        on the same thread, which grab it was and whether its picture repeats the
+        grab before it."""
+        frame = self._backend.grab_from_thread()
+        info = self.grab_census.note(frame)
+        if frame is not None and self._frame_observers:
+            self._tell_observers(frame, info.grabbed_at, info.repeat)
+        return frame
+
+    def last_grab(self) -> "GrabInfo | None":
+        """The calling thread's last `grab_from_thread` (Future 020 item 5)."""
+        return self.grab_census.last()
+
+    def add_frame_observer(self, fn) -> None:
+        """ADR 230: call fn(frame, grabbed_at, repeat) on the grabbing thread after
+        every grab that returned a picture. `grabbed_at` is monotonic seconds.
+        `repeat` is the census's verdict for a thread grab and None for the main
+        loop's. An observer must return at once and must not change the frame."""
+        self._frame_observers = (*self._frame_observers, fn)
+
+    def _tell_observers(self, frame, grabbed_at, repeat) -> None:
+        for fn in self._frame_observers:
+            try:
+                fn(frame, grabbed_at, repeat)
+            except Exception as exc:  # noqa: BLE001 - an observer never fails a grab
+                log_suppressed(logger, "capture_frame_observer", exc)
 
     @property
     def game_screen_offset(self):

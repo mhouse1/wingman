@@ -22,6 +22,8 @@ from __future__ import annotations
 import random
 from collections import deque
 
+from .round_trial import RoundTrial
+
 # The readings a closing speed is worked out over, and what it needs: the range
 # is printed to 0.1 km past 1 km, so two readings alone say little.
 _WINDOW_S = 1.5
@@ -36,7 +38,7 @@ _ENCOUNTER_GAP_S = 2.0
 _ENCOUNTER_MIN_READINGS = 3
 
 
-class ClosingBrake:
+class ClosingBrake(RoundTrial):
     """The round's arm, the brake decision and the encounter tally.
 
     `brake` rounds (with probability `share`) brake; `control` rounds fly as
@@ -46,17 +48,12 @@ class ClosingBrake:
     def __init__(self, share: float, on_km: float, on_mps: float, off_mps: float,
                  max_hold_s: float, cooldown_s: float,
                  rng: "random.Random | None" = None) -> None:
-        if not 0.0 <= share <= 1.0:
-            raise ValueError(f"closing_brake share {share!r} is outside 0 to 1")
-        self.share = float(share)
+        super().__init__(share, "brake", "control", label="closing_brake share", rng=rng)
         self.on_km = float(on_km)
         self.on_mps = float(on_mps)
         self.off_mps = float(off_mps)
         self.max_hold_s = float(max_hold_s)
         self.cooldown_s = float(cooldown_s)
-        self._rng = rng if rng is not None else random.Random()
-        self.arm: "str | None" = None
-        self.rounds = 0
         self._readings: "deque[tuple[float, float]]" = deque()      # ts, km
         self._hold_since: "float | None" = None
         self._no_hold_before = 0.0
@@ -65,21 +62,12 @@ class ClosingBrake:
         self._enc: "list[float] | None" = None
         self.encounters: "dict[str, list[float]]" = {}                # arm -> seconds
 
-    @property
-    def enabled(self) -> bool:
-        return self.share > 0.0
-
     def new_round(self) -> "str | None":
         """Draw this round's arm, or None while the trial is off."""
         self._close_encounter()
         self._readings.clear()
         self._hold_since = None
-        if not self.enabled:
-            self.arm = None
-            return None
-        self.arm = "brake" if self._rng.random() < self.share else "control"
-        self.rounds += 1
-        return self.arm
+        return super().new_round()
 
     # -- readings ---------------------------------------------------------------
 

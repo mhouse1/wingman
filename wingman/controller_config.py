@@ -49,7 +49,7 @@ class ControllerConfig:
     j20_turn_guard_s: float = 10.0      # ADR 132
     # ADR 144: which mission battle entry launches. "j20" is the pre-existing
     # behaviour; "acs" selects ACS_MISSION, the scripted sequence (ADR 160: it was
-    # "su30", and the other missions were removed). The 'u' hotkey launches the
+    # "su30", and the other missions were removed). The start hotkey (Home, ADR 212) launches the
     # same one.
     default_mission: str = "j20"
 
@@ -60,6 +60,9 @@ class ControllerConfig:
     simulate_os_input: bool = False
     disable_hotkeys: bool = False
     capture_with_overlay: bool = True
+    # `sound.manual_cue`: played when manual mode starts. Live runs only, so
+    # main passes it and every other lane keeps the silent "".
+    manual_cue: str = ""
 
     # --- Subsystem blocks, passed through to the owning helpers ---
     telemetry: dict = field(default_factory=dict)

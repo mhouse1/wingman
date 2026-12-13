@@ -27,27 +27,24 @@ from __future__ import annotations
 
 import random
 
+from .round_trial import RoundTrial
 
-class TurnBrake:
+
+class TurnBrake(RoundTrial):
     """The round's arm, the brake decision and the trial's measure."""
 
     def __init__(self, share: float, on_err: float, off_err: float, max_km: float,
                  max_hold_s: float, cooldown_s: float, on_target_err: float = 0.1,
                  rng: "random.Random | None" = None) -> None:
-        if not 0.0 <= share <= 1.0:
-            raise ValueError(f"turn_brake share {share!r} is outside 0 to 1")
+        super().__init__(share, "brake", "control", label="turn_brake share", rng=rng)
         if off_err > on_err:
             raise ValueError("turn_brake off_err must not exceed on_err")
-        self.share = float(share)
         self.on_err = float(on_err)
         self.off_err = float(off_err)
         self.max_km = float(max_km)
         self.max_hold_s = float(max_hold_s)
         self.cooldown_s = float(cooldown_s)
         self.on_target_err = float(on_target_err)
-        self._rng = rng if rng is not None else random.Random()
-        self.arm: "str | None" = None
-        self.rounds = 0
         self._hold_since: "float | None" = None
         self._no_hold_before = 0.0
         self.why_off = ""
@@ -58,10 +55,6 @@ class TurnBrake:
         self._last_ts: "float | None" = None
 
     @property
-    def enabled(self) -> bool:
-        return self.share > 0.0
-
-    @property
     def holding(self) -> bool:
         return self._hold_since is not None
 
@@ -70,12 +63,7 @@ class TurnBrake:
         self._hold_since = None
         self._catch_since = None
         self._no_hold_before = 0.0
-        if not self.enabled:
-            self.arm = None
-            return None
-        self.arm = "brake" if self._rng.random() < self.share else "control"
-        self.rounds += 1
-        return self.arm
+        return super().new_round()
 
     def update(self, err: "float | None", err_y: "float | None", km: "float | None",
                now: float, picture_ts: "float | None" = None) -> bool:

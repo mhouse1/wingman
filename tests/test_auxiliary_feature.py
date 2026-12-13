@@ -73,9 +73,6 @@ class _Ctrl:
     def flare_roll(self, flares_done):
         return True
 
-    def pursuit_evade_on_alert(self, ts):
-        return (None, False)
-
 
 def _handler(profile=_KF21, state=GameState.GAME_BATTLE):
     from wingman.tick_handlers import AmmoEventsHandler

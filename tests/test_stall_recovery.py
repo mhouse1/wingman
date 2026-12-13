@@ -87,6 +87,10 @@ class TestStallGate:
         screen is identified by its title and the action is one ESC, the same
         ESC that already closed it once the ADR 093 ceiling passed.
 
+        STALL_SELECT_GAME_MODE (2026-12-04) meets it the same way: identified
+        by its title, closed with one ESC, its BACK. REVEAL_ALL's blind second
+        click opened it from the lobby's mode tile above PLAY.
+
         STALL_PARTS_CRATE (Anomaly 005, ADR 196 D7) meets it too: the screen
         is identified by its reward-card text, and the action is one click on
         the crate's '?' that opens a reward already owned and commits nothing.
@@ -100,7 +104,7 @@ class TestStallGate:
         targets = analyzer._stall_recovery_targets(GameState.GAME_LOBBY)
         assert set(targets) == {"STALL_PROFILE", "STALL_EXIT_TO_DESKTOP",
                                 "STALL_CHOOSE_REWARDS", "STALL_INVITE_PLAYERS",
-                                "STALL_PARTS_CRATE"}, \
+                                "STALL_SELECT_GAME_MODE", "STALL_PARTS_CRATE"}, \
             f"lobby blackout must open exactly these crops, got {targets}"
         for invasive in ("STALL_RETRY", "STALL_AIRCRAFT"):
             assert invasive not in targets, \
@@ -110,6 +114,14 @@ class TestStallGate:
         """Every button on that screen sends or cancels an invite."""
         src = Path("wingman/main.py").read_text(encoding="utf-8")
         branch = src[src.index('if crop == "STALL_INVITE_PLAYERS":'):]
+        branch = branch[:branch.index("return")]
+        assert "ctrl.press_escape(" in branch
+        assert "click_crop" not in branch
+
+    def test_select_game_mode_is_closed_with_escape_not_a_click(self):
+        """Its only button changes the queued mode; ESC is its BACK."""
+        src = Path("wingman/main.py").read_text(encoding="utf-8")
+        branch = src[src.index('if crop == "STALL_SELECT_GAME_MODE":'):]
         branch = branch[:branch.index("return")]
         assert "ctrl.press_escape(" in branch
         assert "click_crop" not in branch
@@ -877,6 +889,25 @@ class TestRewardCrateInALobbyBlackout:
     def test_the_label_reads_silver_crates(self):
         assert "SILVER" in load_config()["crops"]["STALL_PARTS_CRATE"]["text"]
 
+    def test_the_label_reads_maneuvering_token_crates(self):
+        """2026-12-04 18:00: a '+1 IDEAL MANEUVERING TOKEN' card stranded the lobby."""
+        text = load_config()["crops"]["STALL_PARTS_CRATE"]["text"]
+        assert "IDEAL" in text and "MANEUVER" in text
+
+    def test_the_label_reads_jet_upgrade_cards(self):
+        """2026-12-10 09:00: an "F-35 Lightning / READY TO UPGRADE! +75" card stranded
+        the lobby until the liveness limit. The jet's name comes first and the "+75" a
+        line lower, so the crop runs down to that line and reads UPGRADE."""
+        crop = load_config()["crops"]["STALL_PARTS_CRATE"]
+        assert "UPGRADE" in crop["text"]
+        assert crop["coords"][1][1] >= 0.37
+
+    def test_the_label_reads_any_plus_card(self):
+        """2026-12-04 18:35: '+225 TOKEN DOUBLERS', the third card type to strand the
+        lobby. Every card label starts with '+N', so '+' covers the next one."""
+        text = load_config()["crops"]["STALL_PARTS_CRATE"]["text"]
+        assert "+" in text and "TOKEN" in text
+
     def test_the_silver_label_sits_in_the_crate_label_crop(self):
         """The fixture is rows 380-420, x 160-520 of the 05:14:59 frame; the
         card's text must fall inside the crop's rows and columns."""
@@ -922,3 +953,32 @@ class TestJoinRefusedHoldsReady:
         src = Path("wingman/analyzer.py").read_text(encoding="utf-8")
         click = src.index("self.emit(GameEvent.LOBBY_PLAY_CLICK, crop, frame)")
         assert "self._join_refused_ts = 0.0" in src[click - 200:click]
+
+
+class TestInviteDialogShown:
+    """2026-12-10 07:11:45: ACCEPT did not close the dialog and the log said
+    'accepted'. The read that decides it must tell a failed read from a closed
+    dialog."""
+
+    def _read(self, analyzer, monkeypatch, result):
+        def _ocr(_img, tokens):
+            if isinstance(result, Exception):
+                raise result
+            return (result, 0.0, "ACCEPT" if result else None)
+
+        monkeypatch.setattr(analyzer_module, "_process_text_region", _ocr)
+        monkeypatch.setattr(type(analyzer), "ocr_executor",
+                            property(lambda self: _InlineExecutor()), raising=False)
+        return analyzer.invite_dialog_shown(np.zeros((1200, 1920, 3), np.uint8))
+
+    def test_dialog_up(self, analyzer, monkeypatch):
+        assert self._read(analyzer, monkeypatch, True) is True
+
+    def test_dialog_closed(self, analyzer, monkeypatch):
+        assert self._read(analyzer, monkeypatch, False) is False
+
+    def test_a_failed_read_is_not_a_closed_dialog(self, analyzer, monkeypatch):
+        assert self._read(analyzer, monkeypatch, RuntimeError("ocr died")) is None
+
+    def test_no_frame_is_not_a_closed_dialog(self, analyzer):
+        assert analyzer.invite_dialog_shown(None) is None

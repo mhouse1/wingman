@@ -1,6 +1,7 @@
 # Makefile for wingman project
 # Usage:
-#   make test        -> run all tests
+#   make test        -> run all tests (the gate before a push or a release)
+#   make test-fast   -> run the tests that load no EasyOCR model (the edit loop)
 #   make test1       -> run region 33 continue-text OCR test
 #   make test2       -> run region 9 INCO-text OCR test
 #   make docker-test -> run make test in the Docker image (own Xvfb display, no host X needed)
@@ -41,10 +42,11 @@
 #   make newpaths    -> capture screenshots for PATH1 or PATH2 using live Wingman play
 #   make leak-check  -> ADR 092 leak gate over logs/ (0 pass, 1 fail, 2 insufficient)
 #   make invite      -> toggle whether Wingman accepts or rejects party invites
+#   make hud         -> toggle the live HUD picture (live_hud.png and its feh window)
 #   make p1          -> capture screenshots for PATH1 using live Wingman play
 #   make p2          -> capture screenshots for PATH2 using live Wingman play
 
-.PHONY: hooks upgrade-linux fsm session-report sr grafana-check grafana grafana-ingest grafana-down leak-check leak-check-gate test test1 test2 docker-build docker-test docker-shell require-veda tp tp-full runtime-perf-csv-release runtime-perf-csv-preview runtime-perf-release runtime-perf-preview clean wrelease s d c t f n p squash q nb g updater r invite cliplaunch-game wait-game setup-capture capture-frame find-game move-game-window undecorate-game-window debug-crops y newpaths p1 p2 p3 rr-path1 rr-validate-path1 rr-path1-gate rr-live-path1 rr-live-validate-path1 rr-live-path1-gate calibrate recalibrate calibrate-crop add-crops screenshot ti preflight tree v frame
+.PHONY: hooks upgrade-linux test-fast fsm hud-digits hud-digits-eval fast-pullout-lead size-ratchet session-report sr airspace-build trial-shares airspace grafana-check grafana grafana-ingest grafana-down leak-check leak-check-gate test test1 test2 docker-build docker-test docker-shell require-veda tp tp-full runtime-perf-csv-release runtime-perf-csv-preview runtime-perf-release runtime-perf-preview clean wrelease s d c t f n p squash q nb g updater r invite hud clip launch-game wait-game setup-capture capture-frame find-game move-game-window undecorate-game-window debug-crops y newpaths p1 p2 p3 rr-path1 rr-validate-path1 rr-path1-gate rr-live-path1 rr-live-validate-path1 rr-live-path1-gate calibrate recalibrate calibrate-crop add-crops screenshot ti preflight tree v frame
 
 PYTHON ?= python
 HAS_UV := $(shell if command -v uv >/dev/null 2>&1; then echo 1; else echo 0; fi)
@@ -177,9 +179,20 @@ TEST_EXCLUDED_FILES := \
 # the session-end key release in tests/conftest.py injects through XTest, which
 # raises a portal dialog on the GNOME 50 session display.
 # WINGMAN_GATE_DISPLAY=real runs the suite on the session display instead.
+#
+# --durations lists the slowest tests at the end of every run (CR-021-06; it
+# replaces the Level 5 timing test, which could not fail).
 test:
 	. scripts/gate-display.sh; \
-	$(PYTEST_RUN) tests/ $(addprefix --ignore=,$(TEST_EXCLUDED_FILES)) --html=tests/test-output/report.html --self-contained-html
+	$(PYTEST_RUN) tests/ $(addprefix --ignore=,$(TEST_EXCLUDED_FILES)) --durations=15 --html=tests/test-output/report.html --self-contained-html
+
+# CR-021-01: the edit-and-run loop, for the minutes between edits. It deselects
+# the `slow` tests (real EasyOCR), and tests/conftest.py gives every other test
+# an EasyOCR with no model, so none loads one by accident. make test still runs
+# everything and stays the gate before a push or a release.
+test-fast:
+	. scripts/gate-display.sh; \
+	$(PYTEST_RUN) tests/ $(addprefix --ignore=,$(TEST_EXCLUDED_FILES)) -m "not slow" -q --durations=10
 
 # Run region 33 OCR check for "lick to C" on continue screenshots
 test1:
@@ -285,6 +298,30 @@ tree:
 fsm:
 	@$(PYTHON_RUN) scripts/render-fsm.py --write-doc
 
+# ADR 225: the HUD digit templates (wingman/hud_digit_glyphs.py), rebuilt from the
+# labelled telemetry corpus and the oldest HUD_DIGIT_FRAMES archived full frames
+# under test_screenshots/corpus, labelled by the production EasyOCR. Then
+# hud-digits-eval reads the newest HUD_DIGIT_EVAL frames both ways. Both need the
+# untracked test_screenshots/ and run niced: EasyOCR is CPU-bound.
+HUD_DIGIT_FRAMES ?= 250
+HUD_DIGIT_EVAL ?= 150
+hud-digits:
+	nice -n 19 $(PYTHON_RUN) scripts/hud-digit-templates.py build --dir corpus --ocr-frames $(HUD_DIGIT_FRAMES)
+
+hud-digits-eval:
+	nice -n 19 $(PYTHON_RUN) scripts/hud-digit-templates.py evaluate --dir corpus --frames $(HUD_DIGIT_EVAL)
+
+# ADR 230: the fast pull-out check's alarms against the live trigger's, before the
+# crashes (scripts/fast-pullout-lead.py). Every log written with the check on
+# (logs/*.log and wingman.log), or one: make fast-pullout-lead LOG=logs/<session>.log
+fast-pullout-lead:
+	$(PYTHON_RUN) scripts/fast-pullout-lead.py $(if $(LOG),$(LOG),)
+
+# ADR 229: lower tests/size_ratchet.json to today's sizes after code shrinks.
+# It never raises a ceiling or adds an entry; tests/test_size_ratchet.py fails on growth.
+size-ratchet:
+	@$(PYTHON_RUN) scripts/size-ratchet.py --lower
+
 # The gate set both preview targets must run. Shared so the two cannot drift:
 # tp-full is documented as "tp + the ADR037 real-OCR lane" (CLAUDE.md), and it
 # had silently fallen behind — reqs-gate was missing, and leak-check-gate was
@@ -342,6 +379,31 @@ session-report:
 
 sr: session-report
 
+# Design 017: the free-airspace record and its 3D scenes. `make airspace-build` rebuilds every
+# arena's record from logs/*.log, its golden-path candidates (accept one with
+# scripts/airspace-golden.py --accept ARENA:ID), then its .glb scene (test_screenshots/terrain/).
+# `make airspace` serves the jet flying through the scene at http://127.0.0.1:8765/,
+# following wingman.log; `LOG=logs/wingman_<stamp>.log` replays a session (SPEED=8, START=HH:MM).
+# Both only read logs and terrain data, so they are safe beside a running session.
+# ADR 211 and ADR 221: the adaptive trials' next shares (the start climb on crashes, ADR 172's
+# resupply holdoff on score), from every session's stats file (scripts/trial-shares.py; writes
+# nothing for a trial whose allocation is fixed).
+# airspace-build runs it first because the ADR 202 loop runs airspace-build,
+# detached, after every session, so a loop already running picks it up. A
+# failure is printed and ignored, and the airspace rebuild still runs.
+trial-shares:
+	@$(PYTHON_RUN) scripts/trial-shares.py || echo "trial-shares: failed, ignored (ADR 211, ADR 221)"
+
+airspace-build: trial-shares
+	@$(PYTHON_RUN) scripts/airspace-record.py --with-live
+	@$(PYTHON_RUN) scripts/airspace-golden.py --show 0
+	@for r in test_screenshots/terrain/content-*/*/*-airspace.npz; do \
+	  $(PYTHON_RUN) test_screenshots/terrain/tools/export_scene.py $$r --html | grep -E "^wrote .*glb"; \
+	done
+
+airspace:
+	@$(PYTHON_RUN) scripts/airspace-view.py $(if $(LOG),--replay $(LOG) --speed $(or $(SPEED),8) $(if $(START),--start $(START)))
+
 # Design 018: the score dashboard, Grafana and Postgres in Docker, fed from the
 # session stats files (scripts/round-scores.py). Both gates must pass before an
 # image is pulled, a container started or a row written: the host is veda, and
@@ -357,7 +419,7 @@ grafana-check:
 grafana: require-veda grafana-check
 	$(GRAFANA_COMPOSE) up -d --wait
 	@$(PYTHON_RUN) scripts/round-scores.py ingest
-	@echo "Score dashboard: http://127.0.0.1:3000"
+	@echo "Score dashboard: http://127.0.0.1:3001"
 
 grafana-ingest: require-veda grafana-check
 	@$(PYTHON_RUN) scripts/round-scores.py ingest
@@ -537,15 +599,43 @@ endif
 # dashboard (scripts/round-scores.py after-session). Silent unless the host is
 # veda, score_dashboard.enabled is on and the stack is up; a failed ingest is
 # printed and ignored, and the recipe keeps wingman's exit status. r1 to r3 run
-# this recipe too.
+# this recipe too. On exit 75 wingman has already run it, before the ADR 202
+# wait, so a stop or crash during the wait cannot lose the session's rounds.
+#
+# Design 017: after every session the free-airspace records and their 3D scenes are
+# rebuilt (`make airspace-build`), detached at low priority so the relaunch does not wait;
+# the output goes to test_screenshots/terrain/airspace-after-session.txt.
+#
+# ADR 202: wingman exits 75 when session_cycle ended the session after its
+# rounds and has closed the game and waited. The loop then runs the game launch
+# steps again, for the same prefix, and starts wingman again. Any other exit
+# ends the loop: 'z' of the operator's own, Ctrl-C, SIGTERM, a crash.
+# CYCLE_MAKE, not $(MAKE): a recipe line naming $(MAKE) runs even under make -n,
+# and this recipe is one line, so `make -n r3` started wingman (2026-11-23).
+CYCLE_MAKE := $(MAKE)
 r: $(GAME_LAUNCH_DEPS)
-	$(WINGMAN_ACCOUNT_ENV) $(WINGMAN_ENV) $(WINGMAN_NESTED_ENV) $(WINGMAN_PREFIX_ENV) $(WINGMAN_NICE) $(PYTHON_RUN) -m wingman.main --log-file wingman.log $(RECORD_FLAG); \
-	status=$$?; \
-	$(PYTHON_RUN) scripts/round-scores.py after-session; \
+	status=75; first=1; \
+	while [ $$status -eq 75 ]; do \
+	  if [ $$first -eq 0 ]; then \
+	    echo "Session cycle (ADR 202): relaunching MetalStorm and wingman"; \
+	    $(if $(GAME_LAUNCH_DEPS),$(CYCLE_MAKE) --no-print-directory $(GAME_LAUNCH_DEPS) WINE_PREFIX="$(WINE_PREFIX)",true) \
+	      || { status=$$?; echo "Session cycle (ADR 202): relaunch failed ($$status)"; break; }; \
+	  fi; \
+	  first=0; \
+	  $(WINGMAN_ACCOUNT_ENV) $(WINGMAN_ENV) $(WINGMAN_NESTED_ENV) $(WINGMAN_PREFIX_ENV) $(WINGMAN_NICE) $(PYTHON_RUN) -m wingman.main --log-file wingman.log $(RECORD_FLAG); \
+	  status=$$?; \
+	  if [ $$status -ne 75 ]; then $(PYTHON_RUN) scripts/round-scores.py after-session; fi; \
+	  if [ -d test_screenshots/terrain ]; then ( nice -n 15 $(CYCLE_MAKE) --no-print-directory airspace-build \
+	    > test_screenshots/terrain/airspace-after-session.txt 2>&1 & ); fi; \
+	done; \
 	exit $$status
 
 invite:
 	$(PYTHON_RUN) scripts/toggle-invite.py $(if $(CONFIG),--config "$(CONFIG)",)
+
+# hud.write_live_png in config.local.yaml; the next wingman launch reads it.
+hud:
+	$(PYTHON_RUN) scripts/toggle-hud.py $(if $(CONFIG),--config "$(CONFIG)",)
 
 # The game's display has its own clipboard (ADR 099), so desktop Ctrl-C never
 # reaches it. This puts TEXT there for Ctrl-V in the game (Job Aid 013).

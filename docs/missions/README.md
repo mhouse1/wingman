@@ -61,8 +61,8 @@ Bullets run in order. Put numbers and conditions in the bullet ("after reaching
 
 Claude applies these and records them in the ADR.
 
-1. **Launch.** No hotkey of its own (ADR 145). The mission is added to the `mission.default_mission` choices; `u`, battle entry and the restart fallback all launch whichever mission that key names, or the one the jet's profile names (ADR 171). A mission for one jet gets a profile (section 6, row J1). A dedicated hotkey is added only when the spec asks for one. Claude then picks an unused key and flags it for you to check against the game's bindings: `test_keybindings` checks only against keys wingman itself injects, and hotkeys are grabbed with `suppress=False`, so the game also receives them.
-2. **Hotkey while a mission runs.** `u` skips: it logs and does nothing while a mission holds the lock. A dedicated hotkey preempts: it cancels the running mission and takes over (ADR 111), as `o` does for `mission_acs`.
+1. **Launch.** No hotkey of its own (ADR 145). The mission is added to the `mission.default_mission` choices; `Home` (the start key, `u` until ADR 212), battle entry and the restart fallback all launch whichever mission that key names, or the one the jet's profile names (ADR 171). A mission for one jet gets a profile (section 6, row J1). A dedicated hotkey is added only when the spec asks for one. Claude then picks an unused key and flags it for you to check against the game's bindings: `test_keybindings` checks only against keys wingman itself injects, and hotkeys are grabbed with `suppress=False`, so the game also receives them.
+2. **Hotkey while a mission runs.** `Home` skips: it logs and does nothing while a mission holds the lock. A dedicated hotkey preempts: it cancels the running mission and takes over (ADR 111), as `o` does for `mission_acs`.
 3. **Shipped default.** The shipped `mission.default_mission` value is not changed unless the spec says so. Selecting the new mission is a one-line config edit for you.
 4. **End.** The mission runs until cancelled, unless the last bullet is a hand-off.
 5. **Waits.** Every wait is bounded. On timeout, log a warning and continue with the next bullet, unless continuing would dive an armed aircraft (rule 13 in section 5), in which case hold until cancelled.
@@ -141,7 +141,7 @@ Under ADR 147, `mission_acs` flies with a 3000 m floor and no sustain band.
 | Death | `RespawnHandler` on respawn detection | Yes, on health alive |
 | Missiles empty | `pursue_and_engage` or `eject_and_dive` call `cancel_mission()` | Yes, after the respawn that follows. For `mission_j20`, at the rearm instead, with no respawn (ADR 171) |
 | No enemy for the disengage window | `disengage_roll_right` cancels, rolls, waits up to 5 s for teardown | Yes, immediately after the roll |
-| Manual takeover (`i j k l`, arrows, Enter) | `_handle_maneuver_key_press`, `release_for_manual_takeover` | No; `u` resumes the configured mission |
+| Manual takeover (`i j k l`, arrows, Enter) | `_handle_maneuver_key_press`, `release_for_manual_takeover` | No; `Home` resumes the configured mission |
 | End key | `cancel_mission_hotkey` | No; auto restart is switched off |
 | Click to continue, lobby entry | `main.py` | No; the match is over |
 | Program exit | `_mission_exit_requested()` | No |
@@ -204,7 +204,7 @@ A mission is assembled from these. Do not add new flight code when one fits;
 
 Rules every mission follows. Each one exists because of a measured failure.
 
-1. **Lock.** Automatic launches (battle entry, respawn, `u`) use `_mission_lock.acquire(blocking=False)` and return when held. A dedicated hotkey that must take over cancels the running mission first and then uses `acquire(timeout=...)`. Release only in `finally`, guarded by `if self._mission_lock.locked()`.
+1. **Lock.** Automatic launches (battle entry, respawn, `Home`) use `_mission_lock.acquire(blocking=False)` and return when held. A dedicated hotkey that must take over cancels the running mission first and then uses `acquire(timeout=...)`. Release only in `finally`, guarded by `if self._mission_lock.locked()`.
 2. **Reset order.** After acquiring the lock, arm the turn guard, then clear `_mission_complete` and `_mission_cancel`, then start the runner.
 3. **Wait loop.** The calling thread polls `_mission_complete.wait(0.05)`, calls `cancel_mission()` on `_mission_exit_requested()`, joins the runner for 2 s and sleeps 0.2 s. Copy the skeleton from `mission_j20`.
 4. **Cancel-aware waits.** Inside the mission, wait with `_mission_cancel.wait(timeout)`, never `time.sleep`. Any new daemon thread must stop on a `threading.Event` (the stoppable-thread rule in `CLAUDE.md`).
@@ -256,7 +256,7 @@ Only when the spec asks for a dedicated hotkey (default 1), also:
 
 `wingman/main.py` needs no change for a new hotkey. The nested lane requires
 `ctrl+alt` for every operator-display hotkey already. Touch `INJECTABLE_KEYS`
-only if wingman itself presses the key (as it does `u` in the GAME_STARTING loop).
+only if wingman itself presses the key (as it does the Good Luck emote `u` in the legacy GAME_STARTING loop).
 
 ## 7. Definition of done
 
@@ -275,7 +275,7 @@ before a live trial. A live trial is still needed before the ADR leaves `Draft`.
 ## 8. Notes and caveats
 
 * **ADR 075 lists a shorter priority order** (no BoundaryTurn or Regroup). It is Accepted, so it is not edited; `_PRIORITY_ORDER` is current.
-* **`u` launches the configured mission and does not preempt** (ADR 145). Its handler is still named `start_j20_mission` and its key `MISSION_J20_KEY`, but it calls `_start_default_mission()`. Pressing it while a mission holds the lock is a no-op apart from a log line. `o` starts `mission_acs` directly and preempts (ADR 144, ADR 111, ADR 160).
+* **`Home` launches the configured mission and does not preempt** (ADR 145; the key was `u` until ADR 212). Its handler is still named `start_j20_mission` and its key `MISSION_J20_KEY`, but it calls `_start_default_mission()`. Pressing it while a mission holds the lock is a no-op apart from a log line. `o` starts `mission_acs` directly and preempts (ADR 144, ADR 111, ADR 160).
 * **The altitude floor has one per-mission exception** (ADR 147): `mission_acs` flies with `acs_mission.alt_floor_m` (3000) and no sustain band. It is keyed on the last launched mission being `"acs"` (`_own_altitude_floor_in_play_m`), not on a mission-level setting. ADR 141 stays Accepted and unchanged.
 * **`j20_mission.*` is mostly shared config despite its name.** Only `target_painting_mode` is J20's (read by the search-and-destroy weapon loop). The rest tunes the shared Engage tactic through `EngageNavigator`, so a new mission that edits it changes J20 too.
 * **`jet_profile.has_padlock` is read but nothing branches on it** (Design 011), and `jet_profile.active` is not the jet detected (ADR 171): a profile's `match` and `mission` pick the mission, and the other two are still read once at startup.

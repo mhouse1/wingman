@@ -96,7 +96,8 @@ _STR_LIST = Leaf(types=(list,), item_types=(str,))
 # ADR 173/186: what spends a special weapon; special_weapon.TRIGGERS is the same
 # tuple (tests/test_aimed_ability.py checks), kept here so the schema stays numpy-free.
 SPECIAL_WEAPON_TRIGGERS = ("incoming", "low_flares", "low_fuel", "gun_heat", "ready",
-                           "lead_aligned", "charged")
+                           "lead_aligned", "charged", "hold_to_empty", "hold_for",
+                           "hold_while_incoming", "hold_while_steering")
 _NUM_LIST = Leaf(types=(list,), item_types=NUMBER)
 _HSV = Leaf(types=(list,), item_types=(int,), length=3)
 
@@ -133,6 +134,8 @@ _JET_PROFILE = Section(children={
         "fuel_at": _num(0, 100),
         # lead_aligned (ADR 186): the colour of the ability's lead diamond.
         "lead": Leaf(types=(str,), choices=("green", "yellow")),
+        # hold_for (ADR 207): how long `q` is held, in seconds.
+        "hold_s": _num(0.1, 30),
     }, required=frozenset({"ability", "trigger"})),
     # Operator, 2026-11-16: the jet's auxiliary feature on `w` (was the wing
     # sweep), pressed once a life when the missile count reads `missiles_at` or
@@ -360,6 +363,12 @@ SCHEMA = Section(
             "gun_heat_at": Leaf(types=NUMBER, minimum=0, maximum=1, default=0.8),
             # The refuel's afterburner fuel percentage when its row sets none.
             "refuel_fuel_at": Leaf(types=NUMBER, minimum=0, maximum=100, default=50),
+            # ADR 203: the longest a hold_to_empty ability holds `q` when the fuel
+            # never reads empty (an unread or misread fuel gauge).
+            "hold_max_s": Leaf(types=NUMBER, minimum=1, default=30.0),
+            # ADR 234: a hold_while_incoming ability lets go of `q` after this many
+            # incoming detection passes in a row have not seen the warning.
+            "incoming_clear_passes": Leaf(types=(int,), minimum=1, default=2),
             # ADR 190: what a lit glyph with no row in `abilities` does ("other"):
             # a non-aimed trigger, or "none" to leave unknown abilities unpressed.
             "unknown_trigger": Leaf(types=(str,), default="ready",
@@ -376,6 +385,8 @@ SCHEMA = Section(
                 # charged (ADR 199): the lit ring sectors at or above which it is
                 # pressed; 1 is any charge at all.
                 "charge_at": _int(1),
+                # hold_for (ADR 207): how long `q` is held, in seconds.
+                "hold_s": _num(0.1, 30),
             }, required=frozenset({"glyph", "trigger"}))),
             # ADR 186: an ability fired on its lead diamond.
             "aimed": Section(children={
@@ -426,7 +437,7 @@ SCHEMA = Section(
             "capture_stale_inject_s": SECONDS,
             "j20_turn_guard_s": SECONDS,   # ADR 132
             # ADR 144: which mission battle entry launches; ADR 145 makes the
-            # 'u' hotkey launch it too; ADR 160 leaves acs (was su30) and j20
+            # start hotkey (Home, ADR 212) launch it too; ADR 160 leaves acs (was su30) and j20
             "default_mission": Leaf(types=(str,), choices=_MISSIONS),
             "padlock_spread_missiles": _int(0),
             # ADR 137 D5, pre_crash_buffer_s/pre_crash_freshness_s/
@@ -525,6 +536,29 @@ SCHEMA = Section(
             # ADR 191 D7: the spawn guard spawns an acs life level instead of
             # pulsing nose-up (D4). Off: it raised terrain deaths.
             "spawn_watch_only": Leaf(types=(bool,), default=False),
+            # ADR 204: the share of rounds whose lives skip the start climb when the
+            # terrain service's level path is clear for start_level_horizon_s; the
+            # wait is how long past the watch a life flies level for a fix. 0: off.
+            "start_skip_share": Leaf(types=NUMBER, minimum=0, maximum=1, default=0.0),
+            # ADR 211: `thompson` draws a live run's rounds at the share that
+            # scripts/trial-shares.py wrote after the last session
+            # (test_screenshots/trials/start_climb.json); `fixed`, or a missing
+            # file, draws at start_skip_share. The share stays inside
+            # start_skip_floor .. 1 - start_skip_floor and moves at most
+            # start_skip_max_step for every start_skip_step_rounds new rounds.
+            "start_skip_allocation": Leaf(types=(str,), choices=("fixed", "thompson"),
+                                          default="fixed"),
+            "start_skip_floor": Leaf(types=NUMBER, minimum=0, maximum=0.5, default=0.05),
+            "start_skip_max_step": Leaf(types=NUMBER, minimum=0, maximum=1, default=0.10),
+            "start_skip_step_rounds": Leaf(types=NUMBER, minimum=1, default=30),
+            "start_level_horizon_s": Leaf(types=NUMBER, minimum=1, maximum=30, default=8.0),
+            "start_terrain_wait_s": Leaf(types=NUMBER, minimum=0, maximum=10, default=2.0),
+            "start_fix_max_age_s": Leaf(types=NUMBER, minimum=0.1, maximum=10, default=2.0),
+            # ADR 204: a start climb a target cut short brings the nose into this
+            # band before the pursuit, for at most recover_nose_max_s. 0 s: off.
+            "recover_nose_min_deg": Leaf(types=NUMBER, minimum=-90, maximum=90, default=-15.0),
+            "recover_nose_max_deg": Leaf(types=NUMBER, minimum=-90, maximum=90, default=0.0),
+            "recover_nose_max_s": Leaf(types=NUMBER, minimum=0, maximum=30, default=0.0),
         }),
 
         # ADR 024 / 070 / 073 / 076 / 081 / 083
@@ -545,10 +579,6 @@ SCHEMA = Section(
                 "max_manoeuvre_s": SECONDS,
                 "max_hold_s": SECONDS,
                 "pitch_down": BOOL,
-                # ADR 163 / ADR 165: the share of rounds whose engagements inside a
-                # pursuit the evade may fly, drawn per round. 0 is no evade inside a
-                # pursuit.
-                "pursuit_share": Leaf(types=NUMBER, minimum=0, maximum=1, default=0.0),
                 # FR-011 / ADR 164: roll-right through each flare burst, held this
                 # long after its last flare, and at most flare_roll_max_s.
                 "flare_roll_after_s": Leaf(types=NUMBER, minimum=0, default=2.0),
@@ -653,6 +683,19 @@ SCHEMA = Section(
                     # break off a resupply approach; 0 is cycle 25 as it was.
                     "resupply_holdoff_share": Leaf(types=NUMBER, minimum=0, maximum=1,
                                                    default=0.0),
+                    # ADR 221: `thompson` draws a live run's rounds at the share
+                    # scripts/trial-shares.py wrote from score per round
+                    # (test_screenshots/trials/agree_resupply.json); `fixed`, or a
+                    # missing file, draws at resupply_holdoff_share. Floor, step
+                    # and step rounds as ADR 211's start_skip_ keys.
+                    "resupply_holdoff_allocation": Leaf(types=(str,),
+                                                        choices=("fixed", "thompson"),
+                                                        default="fixed"),
+                    "resupply_holdoff_floor": Leaf(types=NUMBER, minimum=0, maximum=0.5,
+                                                   default=0.05),
+                    "resupply_holdoff_max_step": Leaf(types=NUMBER, minimum=0, maximum=1,
+                                                      default=0.10),
+                    "resupply_holdoff_step_rounds": Leaf(types=NUMBER, minimum=1, default=30),
                 }),
                 # Code Review 019 cycle 32 (HLDD 001 part 2): the emergency climb
                 # starts when a pull-out started reaction_s from now would bottom
@@ -666,6 +709,27 @@ SCHEMA = Section(
                     # breaks the objective hold-off. null: never.
                     "bypass_holdoff_below_m": Leaf(types=NUMBER, minimum=-5000, maximum=5000,
                                                    allow_none=True, default=None),
+                    # ADR 222: the share of rounds whose bypass also measures the
+                    # pull-out from the rock under the latest fix, plus rock_margin_m;
+                    # a fix older than rock_max_age_s leaves the fixed floor. 0: off.
+                    "rock_share": Leaf(types=NUMBER, minimum=0, maximum=1, default=0.0),
+                    # ADR 231: `thompson` draws a live run's rounds at the share
+                    # scripts/trial-shares.py wrote from score per round
+                    # (test_screenshots/trials/pullout_floor.json); `fixed`, or a
+                    # missing file, draws at rock_share. Floor, step and step rounds
+                    # as ADR 221's; rock_floor is the share's floor, not a height.
+                    "rock_allocation": Leaf(types=(str,), choices=("fixed", "thompson"),
+                                            default="fixed"),
+                    "rock_floor": Leaf(types=NUMBER, minimum=0, maximum=0.5, default=0.05),
+                    "rock_max_step": Leaf(types=NUMBER, minimum=0, maximum=1, default=0.10),
+                    "rock_step_rounds": Leaf(types=NUMBER, minimum=1, default=30),
+                    "rock_margin_m": Leaf(types=NUMBER, minimum=0, maximum=2000, default=150.0),
+                    "rock_max_age_s": Leaf(types=NUMBER, minimum=0, maximum=30, default=3.0),
+                    # ADR 230: the same check on each new picture, read by glyph
+                    # (wingman/fast_pullout.py), in shadow, with its own reaction
+                    # allowance.
+                    "fast_shadow": Leaf(types=(bool,), default=True),
+                    "fast_reaction_s": Leaf(types=NUMBER, minimum=0, maximum=10, default=0.75),
                 }),
             }),
             # HLDD 013 Phase 1: TACTIC_ATTACK_SUPPORT's fallback roll — own
@@ -1168,6 +1232,14 @@ SCHEMA = Section(
                 "burner_below_kph": Leaf(types=NUMBER, minimum=0, maximum=3000, default=600.0),
                 # The measure: the aim point counts as on target within this.
                 "on_target_err": Leaf(types=NUMBER, minimum=0, maximum=1, default=0.1),
+                # ADR 236 (Design 022 Phase 5): `thompson` draws at the share
+                # scripts/trial-shares.py writes from score per round; share is the
+                # fallback. Kept inside floor .. 1 - floor, moved at most max_step
+                # per step_rounds rounds.
+                "allocation": Leaf(types=(str,), choices=("fixed", "thompson"), default="fixed"),
+                "floor": Leaf(types=NUMBER, minimum=0, maximum=0.5, default=0.05),
+                "max_step": Leaf(types=NUMBER, minimum=0, maximum=1, default=0.10),
+                "step_rounds": Leaf(types=NUMBER, minimum=1, default=30),
             }),
             # Design 021 Phase 5 (shadow): where the tracked target is going,
             # logged and drawn on the HUD. Nothing flies on it.
@@ -1303,6 +1375,10 @@ SCHEMA = Section(
             "enabled": BOOL,
             "output_path": STR,
             "interval_sec": SECONDS,
+            # Write live_hud.png to output_path every interval_sec (and open the
+            # feh window when tracking is on). False keeps the renderer, so the
+            # black box and the target-tracking archive still work.
+            "write_live_png": Leaf(types=(bool,), default=True),
             # Timestamped archive of the annotated frame while target
             # tracking runs during a secondary-missile encounter (ADR 136
             # heatdive loop) — live_hud.png itself is overwritten every
@@ -1366,11 +1442,16 @@ SCHEMA = Section(
             "size": STR,
             "isolate_pointer": Leaf(types=(bool,), default=True),   # ADR 156
             "release_stuck_modifiers": Leaf(types=(bool,), default=True),  # ADR 157
+            "repair_window_frame": Leaf(types=(bool,), default=True),  # ADR 220
             # ADR 099 V3: hold one pixel on top of the game so its frames are
             # copied, not swapped, and it keeps drawing while its window on the
             # desktop is not shown. Off until a covered-window flight confirms it.
             "block_page_flips": Leaf(types=(bool,), default=False),
             "restore_size": Leaf(types=(bool,), default=True),   # ADR 162
+            # ADR 226 (Future 020 item 5): serve grab_from_thread from one thread and one X
+            # connection instead of a new connection per grab. Off until a session
+            # confirms the pursuit's frames are as fresh.
+            "shared_grab": Leaf(types=(bool,), default=False),
         }),
 
         # ADR 098: focus guard for key injection
@@ -1415,6 +1496,9 @@ SCHEMA = Section(
             # Code Review 019 cycle 38: how far into a live battle tick the tree
             # waits for that tick's reading. 0 decides on the last tick's.
             "bt_wait_s": Leaf(types=NUMBER, minimum=0.0, maximum=1.5, default=0.0),
+            # ADR 225 (shadow): read every telemetry crop by glyph templates too and
+            # log HUDDIGITS: agreement with the OCR. Steers nothing.
+            "glyph_shadow": Leaf(types=(bool,), default=True),
             "eject_closed_loop": Section(children={
                 "enabled": BOOL,
                 "check_interval_s": SECONDS,
@@ -1451,10 +1535,34 @@ SCHEMA = Section(
             # ttc_m: the path must clear the ground by this much (Design 020, 39 live
             # crashes: 0 m warned 67% at 4.6% of ordinary ticks, 150 m 85% at 6.6%).
             "clearance_margin_m": Leaf(types=NUMBER, minimum=0, default=150.0),
+            # ADR 215: the collision test treats an overhang's free gap (the height file's
+            # floor and ceil) as air. False restores the top-only test.
+            "overhangs": Leaf(types=(bool,), default=True),
+            # ADR 219: after this many weak matches in a row on the lobby's map, the minimap
+            # names the map (identify), and the rest of the battle is read on it when it names
+            # another. The game turns its map rotation over at :00 and :30, and a round that
+            # starts across the turnover flies the new map under the lobby's old name. 0 = off.
+            "reidentify_after_weak": Leaf(types=(int,), minimum=0, default=0),
             # ADR 174: ttc_y at or under warn_s is a map warning; in the `map` arm,
             # drawn per round with this share, it starts the emergency climb.
             "warn_s": Leaf(types=NUMBER, minimum=0.1, maximum=10, default=2.0),
             "trial_share": Leaf(types=NUMBER, minimum=0, maximum=1, default=0.5),
+            # ADR 223: `thompson` draws a live run's rounds at the share
+            # scripts/trial-shares.py wrote from score per round
+            # (test_screenshots/trials/map_warning.json); `fixed`, or a missing
+            # file, draws at trial_share. Floor, step and step rounds as ADR 221's.
+            "trial_allocation": Leaf(types=(str,), choices=("fixed", "thompson"),
+                                     default="fixed"),
+            "trial_floor": Leaf(types=NUMBER, minimum=0, maximum=0.5, default=0.05),
+            "trial_max_step": Leaf(types=NUMBER, minimum=0, maximum=1, default=0.10),
+            "trial_step_rounds": Leaf(types=NUMBER, minimum=1, default=30),
+            # ADR 232: in `share` of rounds (tag `overhang`), a climb asked for while the latest
+            # reading with a fix, no older than max_age_s, puts the aircraft in an overhang's gap
+            # flies the way out instead. 0: off.
+            "overhang_way_out": Section(children={
+                "share": Leaf(types=NUMBER, minimum=0, maximum=1, default=0.0),
+                "max_age_s": Leaf(types=NUMBER, minimum=0.1, maximum=10, default=2.0),
+            }),
             # Design 020 way_out (shadow): how far each candidate manoeuvre is projected
             # on a warning tick (the offline check over 93 crashes used 5 s).
             "way_out_horizon_s": Leaf(types=NUMBER, minimum=1, maximum=10, default=5.0),
@@ -1487,12 +1595,106 @@ SCHEMA = Section(
             # measured turn rate. decide_s: a command whose path meets the ground within this
             # is one the guard would withhold or flip. max_fix_age_s: no verdict on an older
             # fix (the fix is carried forward along its track meanwhile).
+            # Design 017 phase 5b (shadow): GOLDENPATH: lines on resupply runs, from the
+            # <arena>-golden.json that scripts/airspace-golden.py writes beside each height map.
+            "golden_paths": Section(children={
+                "enabled": Leaf(types=(bool,), default=True),
+                # ADR 205 D2 and D3: the follower, drawn per round. share 0 is off. The
+                # distances and the tap are starting values, not tuned.
+                "follow": Section(children={
+                    "share": Leaf(types=NUMBER, minimum=0, maximum=1, default=0.0),
+                    "follow_start_m": Leaf(types=NUMBER, minimum=0, default=4000.0),
+                    "entry_m": Leaf(types=NUMBER, minimum=0, default=1500.0),
+                    "capture_m": Leaf(types=NUMBER, minimum=0, default=400.0),
+                    "lookahead_m": Leaf(types=NUMBER, minimum=0, default=600.0),
+                    "handback_m": Leaf(types=NUMBER, minimum=0, default=800.0),
+                    "ring_ahead_deg": Leaf(types=NUMBER, minimum=0, maximum=180, default=45.0),
+                    # once engaged, the ring is kept until it lies this far off the nose (deg)
+                    "keep_ring_deg": Leaf(types=NUMBER, minimum=0, maximum=180, default=120.0),
+                    # the pursuit loop applies a command at most this old (s)
+                    "max_fix_age_s": Leaf(types=NUMBER, minimum=0, default=3.0),
+                    # one roll tap per fix: kp x |error|, clamped (s)
+                    "kp": Leaf(types=NUMBER, minimum=0, default=0.6),
+                    "min_hold_s": Leaf(types=NUMBER, minimum=0, default=0.15),
+                    "max_hold_s": Leaf(types=NUMBER, minimum=0, default=0.8),
+                    # ADR 206 D1: engage only when the way via the path is at most this much
+                    # longer than straight to the path's re-arm point (m). inf is ADR 205's rule
+                    "max_detour_m": Leaf(types=NUMBER, minimum=0, default=500.0),
+                    # ADR 206 D1, held: let go once the aim is this far off the nose (deg);
+                    # over 180 turns it off (ADR 205's rule)
+                    "behind_deg": Leaf(types=NUMBER, minimum=0, maximum=360, default=90.0),
+                    # ADR 206 D5: the entry point counts as reached when the way flown between
+                    # two fixes passes within capture_m of it, not only a fix itself
+                    "capture_between_fixes": Leaf(types=(bool,), default=False),
+                    # ADR 206 D7: offer every golden path at the ring, not only the best one, and
+                    # take the one with the smallest detour
+                    "closest_path": Leaf(types=(bool,), default=False),
+                    # ADR 206 verdict (2026-12-04): false engages no golden path (D1 to D7);
+                    # the ring return (D8) flies alone
+                    "follow_paths": Leaf(types=(bool,), default=True),
+                    # ADR 206 D8: with no path engaged and no marker on screen, steer for the
+                    # ring site within ring_return_max_m (m), down toward its height only within
+                    # ring_return_descend_m (m) of it (Anomaly 017)
+                    "ring_return": Leaf(types=(bool,), default=False),
+                    "ring_return_max_m": Leaf(types=NUMBER, minimum=0, default=4000.0),
+                    "ring_return_descend_m": Leaf(types=NUMBER, minimum=0, default=1500.0),
+                    # ADR 206 D2: hand back this far along the path from its re-arm point (m);
+                    # 0 turns it off (ADR 205's rule)
+                    "rearm_handback_m": Leaf(types=NUMBER, minimum=0, default=300.0),
+                    # ADR 206 D3: the path's altitude, one nose pulse per flight-path sample
+                    "alt_tolerance_deg": Leaf(types=NUMBER, minimum=0, maximum=45, default=5.0),
+                    "alt_max_up_deg": Leaf(types=NUMBER, minimum=0, maximum=60, default=20.0),
+                    "alt_max_down_deg": Leaf(types=NUMBER, minimum=0, maximum=60, default=15.0),
+                    "alt_pulse_s": Leaf(types=NUMBER, minimum=0, maximum=2, default=0.5),
+                    "alt_min_gap_s": Leaf(types=NUMBER, minimum=0, default=3.0),
+                    # never down toward a path, or from a reading, under this (the HUD drops
+                    # the minus sign below 0 m)
+                    "alt_floor_m": Leaf(types=NUMBER, default=50.0),
+                    # ADR 206 D4: the follower also has the roll while the run seeks with
+                    # nothing on screen (no marker, no target, no marked objective)
+                    "roll_without_marker": Leaf(types=(bool,), default=False),
+                    # ADR 210: on the follow arm, an empty-rack search with no marker on screen
+                    # comes down to a ring's height plus ring_descent_margin_m (m), once it is
+                    # ring_descent_start_above_m (m) over that. The ring is the lowest within
+                    # ring_descent_max_ring_m (m), whatever the heading (revised 2026-12-07). The
+                    # descent is no faster than the altitude over ring_descent_ttg_s (s), never
+                    # steeper than ring_descent_max_down_deg, one
+                    # pulse of ring_descent_pulse_s (s) per flight-path sample at most every
+                    # ring_descent_min_gap_s (s), no pull under ring_descent_min_pull_kph, and
+                    # stops after ring_descent_max_s (s). The control arm logs it. Named guesses.
+                    "ring_descent": Leaf(types=(bool,), default=False),
+                    "ring_descent_margin_m": Leaf(types=NUMBER, minimum=0, default=300.0),
+                    "ring_descent_start_above_m": Leaf(types=NUMBER, minimum=0, default=200.0),
+                    "ring_descent_max_ring_m": Leaf(types=NUMBER, minimum=0, default=6000.0),
+                    "ring_descent_ttg_s": Leaf(types=NUMBER, minimum=31, default=45.0),
+                    "ring_descent_max_down_deg": Leaf(types=NUMBER, minimum=0, maximum=45,
+                                                      default=20.0),
+                    "ring_descent_pulse_s": Leaf(types=NUMBER, minimum=0, maximum=2, default=0.6),
+                    "ring_descent_min_gap_s": Leaf(types=NUMBER, minimum=0, default=2.5),
+                    "ring_descent_min_pull_kph": Leaf(types=NUMBER, minimum=0, default=450.0),
+                    "ring_descent_max_s": Leaf(types=NUMBER, minimum=0, default=90.0),
+                }),
+            }),
             "steer_guard": Section(children={
                 "enabled": Leaf(types=(bool,), default=True),
                 "pitch_deg_s": Leaf(types=NUMBER, minimum=1, maximum=45, default=10.0),
                 "turn_deg_s": Leaf(types=NUMBER, minimum=1, maximum=45, default=12.0),
                 "decide_s": Leaf(types=NUMBER, minimum=0.5, maximum=10, default=3.0),
                 "max_fix_age_s": Leaf(types=NUMBER, minimum=0.2, maximum=10, default=2.0),
+            }),
+            # ADR 214: on a terrain warning, fly the way out that stays in known-good air (the
+            # free-airspace record and the golden paths' corridors), drawn per round. share 0 is
+            # off. warn_s: ttc_y or ttc_m at or under it triggers (before 88% of December's
+            # crashes at 3 s, on 14% of ticks with a fix). min_known_s: a way out needs this much
+            # known-good air over the way-out horizon. hold_s: how long a manoeuvre keeps the
+            # airframe from the chase and from an objective in view. golden_halfwidth_m: a golden
+            # path's corridor either side.
+            "known_air": Section(children={
+                "share": Leaf(types=NUMBER, minimum=0, maximum=1, default=0.0),
+                "warn_s": Leaf(types=NUMBER, minimum=0.1, maximum=10, default=3.0),
+                "min_known_s": Leaf(types=NUMBER, minimum=0, maximum=10, default=1.0),
+                "hold_s": Leaf(types=NUMBER, minimum=0, maximum=10, default=4.0),
+                "golden_halfwidth_m": Leaf(types=NUMBER, minimum=0, maximum=1000, default=150.0),
             }),
         }),
 
@@ -1502,10 +1704,35 @@ SCHEMA = Section(
         "soft_limit_mb": _int(1),
         "hard_limit_mb": _int(1),
     }),
+        # Operator cue: a sound when manual mode starts (2026-12-06). "" is off.
+        "sound": Section(children={
+            "manual_cue": Leaf(types=(str,), default=""),
+        }),
         # ADR 094 — finish-round-then-exit hotkey.
         "finish_round_then_exit": Section(children={
             "close_game": BOOL,
             "game_term_grace_s": SECONDS,
+        }),
+        # ADR 202 — end the session after N rounds; make r relaunches on exit 75.
+        # ADR 238 (Design 022 Phase 7): the score popup read as events, shadow.
+        "score_popup": Section(children={
+            "enabled": Leaf(types=(bool,), default=False),
+            "min_interval_s": Leaf(types=NUMBER, minimum=0.1, default=1.0),
+            "confirm_reads": Leaf(types=(int,), minimum=1, default=2),
+            "gap_s": Leaf(types=NUMBER, minimum=0.1, default=2.5),
+            "max_step": Leaf(types=(int,), minimum=1, default=1000),
+            "audit_dir": Leaf(types=(str,), default=""),
+        }),
+        # ADR 237 (Design 022 Phase 7): the operator's keys through each takeover.
+        "demonstration": Section(children={
+            "enabled": Leaf(types=(bool,), default=False),
+            "dir": Leaf(types=(str,), default="test_screenshots/demonstrations"),
+            "poll_s": Leaf(types=NUMBER, minimum=0.005, default=0.02),
+        }),
+        "session_cycle": Section(children={
+            "enabled": Leaf(types=(bool,), default=False),
+            "rounds": Leaf(types=(int,), minimum=1, default=2),
+            "wait_s": Leaf(types=NUMBER, minimum=0, default=120.0),
         }),
         # ADR 092 — leak gate thresholds.
         "leak_gate": Section(children={

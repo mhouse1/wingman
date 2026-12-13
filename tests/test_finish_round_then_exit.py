@@ -151,9 +151,25 @@ def test_the_deferred_exit_is_broader_than_the_guards_safe_point():
     assert ("if ctrl.finish_round_requested() and not (_in_round or _ending_round"
             in MAIN_SRC)
     assert "_in_round = analyzer.game_state in BATTLE_STATES" in MAIN_SRC
-    # The guards keep the narrow, lobby-only condition.
-    assert "if liveness.should_stop() and _safe:" in MAIN_SRC
+    # The memory guard keeps the narrow, lobby-only condition; the liveness guard has
+    # its own (test_the_liveness_guard_ends_a_stall_outside_the_lobby below).
+    assert "if resource_sampler.should_stop(_safe):" in MAIN_SRC
     assert "_safe = (analyzer.game_state == GameState.GAME_LOBBY" in MAIN_SRC
+
+
+def test_the_liveness_guard_ends_a_stall_outside_the_lobby():
+    """ADR 093 rev 2026-12-01. A stall is no state change for the hard limit, so a stall
+    outside the lobby can never reach the lobby-only safe point: at 11:28:37 the hard limit
+    logged "ending the session" with the lobby under a server maintenance banner read as
+    GAME_UNKNOWN, and the session ran on. Its safe point is any state but a battle, with no
+    mission running, the squadron board down and the operator not holding the lobby."""
+    assert "if liveness.should_stop() and _liveness_safe:" in MAIN_SRC
+    start = MAIN_SRC.index("_liveness_safe = ")
+    rule = MAIN_SRC[start:MAIN_SRC.index("if liveness.should_stop()", start)]
+    for part in ("_safe or", "analyzer.game_state not in BATTLE_STATES",
+                 "not ctrl.is_mission_running()", "not squadron.active()",
+                 "not ctrl.lobby_manual_active()"):
+        assert part in rule, part
 
 
 def test_the_exit_still_never_fires_mid_round():
@@ -465,9 +481,13 @@ def test_guard_and_stall_exits_still_leave_the_session_up():
     # The teardown gates must be the operator flags, never exit_requested.
     # Comments are stripped: the block explains in prose why exit_requested is
     # the wrong signal, and matching that would be checking the wrong thing.
-    teardown = MAIN_SRC[MAIN_SRC.index("standby_armed = (ctrl.operator_stop_requested()"):]
+    # Up to the end of main(). ADR 202's wait is handed exit_requested so a
+    # signal can cut it short; it runs after the 'z' close, so it gates nothing.
+    teardown = MAIN_SRC[MAIN_SRC.index("standby_armed = (ctrl.operator_stop_requested()"):
+                        MAIN_SRC.index("\ndef _cycle_wait(")]
     code = "\n".join(ln for ln in teardown.splitlines()
-                     if not ln.strip().startswith("#"))
+                     if not ln.strip().startswith("#")
+                     and "_cycle_wait(cycle, exit_requested" not in ln)
     assert "exit_requested" not in code
 
 

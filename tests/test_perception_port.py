@@ -85,11 +85,13 @@ def analyzer():
         a.cleanup()
 
 
-def test_note_lobby_click_stamps_the_quick_scan_cooldown(analyzer):
-    """The 'm' hotkey's click must hold off the quick-scan's own re-click."""
-    analyzer._last_lobby_play_click_ts = 0.0
-    analyzer.note_lobby_click()
-    assert analyzer._last_lobby_play_click_ts > 0.0
+def test_an_offered_frame_with_clear_retry_lifts_the_click_hold(analyzer):
+    """The operator's 'n' asks for a click now (2026-12-06 08:25)."""
+    analyzer._last_lobby_play_click_ts = 1e12
+    analyzer.offer_lobby_frame(object())
+    assert analyzer._last_lobby_play_click_ts == 1e12
+    analyzer.offer_lobby_frame(object(), clear_retry=True)
+    assert analyzer._last_lobby_play_click_ts == 0.0
 
 
 def test_note_battle_event_stamps_the_battle_clock(analyzer):

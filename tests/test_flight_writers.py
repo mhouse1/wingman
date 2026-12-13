@@ -31,6 +31,9 @@ _EXEMPT = {
     "click_crop": "a mouse click, not flight input",
     "_start_game_starting_loop": "the lobby 'u' loop and its OCR scans; it exits when "
                                  "the FSM leaves GAME_STARTING and holds no flight key",
+    "_on_auto_mission_hotkey": "the 'n' key's screen read (_scan_for_lobby_button): "
+                               "OCR for at most LOBBY_KEY_SCAN_S, ends on the exit "
+                               "event, presses no key and clicks nothing itself",
 }
 
 

@@ -118,6 +118,18 @@ def test_state_exit_releases(monkeypatch):
     assert _releases(kb)
 
 
+def test_guard_presses_nothing_in_manual(monkeypatch):
+    """SAF-001: a respawn in manual is the operator's life. The guard started
+    anyway and pressed nose-up once before its state check stopped it
+    (2026-12-06 07:31:27 and 07:32:00, 0.3 s each)."""
+    kb = _FakeKeyboard()
+    ctrl = _make_ctrl(monkeypatch, kb, _FakeStateAnalyzer(GameState.GAME_BATTLE_MANUAL))
+    ctrl.start_spawn_guard()
+    assert not ctrl.is_spawn_guarding()
+    time.sleep(0.1)
+    assert not _presses(kb), "nose-up pressed in manual"
+
+
 def test_max_hold_backstop(monkeypatch):
     kb = _FakeKeyboard()
     cfg = {"enabled": True, "exit_above_alt": 1000,

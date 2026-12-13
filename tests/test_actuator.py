@@ -22,6 +22,7 @@ from wingman.keybindings import (
 )
 
 _RAW_KEY_CALLS = {"press", "release", "press_and_release", "send", "write"}
+_WINGMAN = pathlib.Path(__file__).resolve().parent.parent / "wingman"
 
 
 def _allow(_what):
@@ -39,7 +40,11 @@ def test_no_module_but_the_actuator_calls_the_keyboard_backend():
     anywhere else — called directly or picked by a conditional — is a press
     path that skips whatever the Actuator applies."""
     offenders = []
-    for path in sorted(pathlib.Path("wingman").glob("*.py")):
+    # Anchored to this file: a relative "wingman" from any other directory
+    # globbed nothing, and the guard passed (CR-021-03).
+    paths = sorted(_WINGMAN.glob("*.py"))
+    assert paths, f"no modules under {_WINGMAN}: the guard would scan nothing"
+    for path in paths:
         if path.name == "actuator.py":
             continue
         for node in ast.walk(ast.parse(path.read_text())):
@@ -53,7 +58,7 @@ def test_no_module_but_the_actuator_calls_the_keyboard_backend():
 def test_every_press_names_its_owner():
     """The owner is what Phase 2's leases and the takeover log are keyed on. A
     press without one would be the anonymous writer this review is about."""
-    tree = ast.parse(pathlib.Path("wingman/controller.py").read_text())
+    tree = ast.parse((_WINGMAN / "controller.py").read_text())
     missing = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
@@ -197,6 +202,7 @@ def test_takeover_names_what_wingman_was_holding(fresh_actuator, caplog):
         setattr(c, name, threading.Event())
     c._ab_evade = HoldTactic("afterburner evade", stop=c._ab_evade_stop)
     c._flare_roll = HoldTactic("flare roll")
+    c._special_hold = HoldTactic("special hold")
     c._eject_stop_reason = None
     c.cancel_mission = lambda: None
     c.release_tracking_holds = lambda why=None: None
@@ -353,7 +359,7 @@ def test_an_emergency_lifts_the_cruise_burn_at_once(leased_ctrl):
 
 
 def test_the_climb_reevaluates_the_throttle_where_the_emergency_starts():
-    src = pathlib.Path("wingman/controller.py").read_text(encoding="utf-8")
+    src = (_WINGMAN / "controller.py").read_text(encoding="utf-8")
     hold = src[src.index("    def _run_climb_hold"):]
     hold = hold[:hold.index("\n    def ", 10)]
     # The start and the steep-dive rule in the poll loop (ADR 159 folded the mid-hold
@@ -374,3 +380,166 @@ def test_the_policy_table_is_what_may_hold_key_answers():
                               ("climb", False), ("missile_evade", False),
                               ("eject", False), ("stall_prevention", False)):
         assert c._may_hold_key(AFTERBURNER_KEY, requester) is (not yields), requester
+
+
+# --- ADR 224: the press veto and atomic decisions -----------------------------
+
+def _vetoing(kb, why="manual takeover (SAF-001)", allow=("space",)):
+    act = Actuator(lambda: kb, _allow)
+    act.set_press_veto(lambda key, _owner: None if key in allow else why)
+    return act
+
+
+def test_a_vetoed_press_presses_nothing_and_says_so(caplog):
+    kb = mock.MagicMock()
+    act = _vetoing(kb)
+    with caplog.at_level(logging.WARNING, logger="wingman.actuator"):
+        assert act.press(NOSE_UP_KEY, "spawn_guard", focus_gate=False) is False
+    kb.press.assert_not_called()
+    assert act.held() == {}
+    assert "refused spawn_guard pressing 'i' — manual takeover (SAF-001)" in caplog.text
+
+
+def test_a_vetoed_tap_presses_nothing():
+    kb = mock.MagicMock()
+    _vetoing(kb).tap("f", "fire_active_weapon")
+    kb.press_and_release.assert_not_called()
+
+
+def test_the_veto_lets_flares_through():
+    kb = mock.MagicMock()
+    assert _vetoing(kb).press("space", "deploy_flares", focus_gate=True) is True
+    kb.press.assert_called_once_with("space")
+
+
+def test_a_release_is_never_vetoed():
+    """A vetoed release is a latched key."""
+    kb = mock.MagicMock()
+    _vetoing(kb).release(NOSE_UP_KEY, "climb")
+    kb.release.assert_called_once_with(NOSE_UP_KEY)
+
+
+def test_a_broken_veto_fails_open():
+    """The veto guards flight keys; a rule that raises must not stop the flares."""
+    kb = mock.MagicMock()
+    act = Actuator(lambda: kb, _allow)
+
+    def _boom(_key, _owner):
+        raise RuntimeError("no analyzer")
+    act.set_press_veto(_boom)
+    assert act.press("space", "deploy_flares", focus_gate=False) is True
+
+
+def test_refusals_are_counted_and_the_log_is_rate_limited(caplog):
+    kb = mock.MagicMock()
+    now = [100.0]
+    act = Actuator(lambda: kb, _allow, clock=lambda: now[0])
+    act.set_press_veto(lambda _k, _o: "manual takeover (SAF-001)")
+    with caplog.at_level(logging.WARNING, logger="wingman.actuator"):
+        for _ in range(5):
+            act.press(NOSE_UP_KEY, "tracking_pitch", focus_gate=False)
+        now[0] += 11.0
+        act.press(NOSE_UP_KEY, "tracking_pitch", focus_gate=False)
+    lines = [r.getMessage() for r in caplog.records if "refused" in r.getMessage()]
+    assert len(lines) == 2
+    assert "(4 more refused since the last line)" in lines[1]
+    assert act.refusals() == {(NOSE_UP_KEY, "tracking_pitch"): 1}
+
+
+class _LockCheckingKeyboard:
+    """A backend that records whether the Actuator's lock was held at each call."""
+
+    def __init__(self):
+        self.act = None
+        self.calls = []
+
+    def press(self, key):
+        self.calls.append(("press", key, self.act._lock.locked()))
+
+    def release(self, key):
+        self.calls.append(("release", key, self.act._lock.locked()))
+
+
+@pytest.mark.parametrize("leased", [(), (AFTERBURNER_KEY,)])
+def test_the_backend_is_called_inside_the_lease_decision(leased):
+    """ADR 224: a release that decided "no other holder" cannot lift a key another
+    owner pressed in between, because the decision and the X call are one step."""
+    kb = _LockCheckingKeyboard()
+    act = Actuator(lambda: kb, _allow, leased_keys=leased)
+    kb.act = act
+    act.press(AFTERBURNER_KEY, "cruise", focus_gate=False)
+    act.release(AFTERBURNER_KEY, "cruise")
+    act.press(AFTERBURNER_KEY, "cruise", focus_gate=False)
+    act.set_hold_policy(lambda _k, _o: False)
+    act.reevaluate(AFTERBURNER_KEY)
+    act.release_all((AFTERBURNER_KEY,), "test", "latched")
+    assert kb.calls and all(locked for _, _, locked in kb.calls), kb.calls
+
+
+def test_a_concurrent_press_survives_another_owners_release():
+    """The race this closes: cruise presses while climb's release is deciding.
+    With the decision and the X call atomic, whichever runs second wins cleanly:
+    the key ends down with cruise's lease, or cruise's press comes after the lift."""
+    kb = mock.MagicMock()
+    state = {"down": False}
+    kb.press.side_effect = lambda _k: state.__setitem__("down", True)
+    kb.release.side_effect = lambda _k: state.__setitem__("down", False)
+    act = Actuator(lambda: kb, _allow, leased_keys=(AFTERBURNER_KEY,))
+    for _ in range(200):
+        act.press(AFTERBURNER_KEY, "climb", focus_gate=False)
+        t = threading.Thread(target=act.press, args=(AFTERBURNER_KEY, "cruise"),
+                             kwargs={"focus_gate": False})
+        t.start()
+        act.release(AFTERBURNER_KEY, "climb")
+        t.join()
+        held = AFTERBURNER_KEY in act.held()
+        assert state["down"] is held, "the lease table and the X key agree"
+        act.release(AFTERBURNER_KEY, "cruise")
+
+
+# --- ADR 224: the controller's rule -----------------------------------------
+
+def _veto_ctrl(state):
+    import types
+    c = Controller.__new__(Controller)
+    c._simulate_os_input = False
+    c._analyzer = types.SimpleNamespace(game_state=state)
+    return c
+
+
+def test_the_controllers_veto_refuses_every_key_but_flares_in_a_takeover():
+    from wingman.analyzer import GameState
+    from wingman.keybindings import DEPLOY_FLARES_KEY
+    c = _veto_ctrl(GameState.GAME_BATTLE_MANUAL)
+    for key in (NOSE_UP_KEY, NOSE_DOWN_KEY, ROLL_LEFT_KEY, ROLL_RIGHT_KEY,
+                AFTERBURNER_KEY, "f", "a", "q"):
+        assert c._press_veto(key, "anyone") == "manual takeover (SAF-001)", key
+    assert c._press_veto(DEPLOY_FLARES_KEY, "deploy_flares") is None
+    for state in (GameState.GAME_BATTLE, GameState.GAME_BATTLE_EJECT, GameState.GAME_LOBBY):
+        assert _veto_ctrl(state)._press_veto(NOSE_UP_KEY, "climb") is None, state
+
+
+def test_a_climb_key_writer_without_its_own_check_is_refused_in_a_takeover(fresh_actuator):
+    """2026-12-06 07:31:27: the spawn guard started on a death inside a takeover
+    and pressed nose-up before its own state check ended it. `_climb_key` has no
+    takeover refusal of its own; the Actuator's veto is the one it cannot miss."""
+    from wingman.analyzer import GameState
+    c = _veto_ctrl(GameState.GAME_BATTLE_MANUAL)
+    controller._actuator.set_press_veto(c._press_veto)
+    c._climb_key(NOSE_UP_KEY, press=True, action="spawn_guard")
+    fresh_actuator.press.assert_not_called()
+    c._analyzer.game_state = GameState.GAME_BATTLE
+    c._climb_key(NOSE_UP_KEY, press=True, action="spawn_guard")
+    fresh_actuator.press.assert_called_once_with(NOSE_UP_KEY)
+
+
+def test_constructing_a_controller_installs_the_veto(monkeypatch):
+    import types
+    from wingman.analyzer import GameState
+    from wingman.controller_config import ControllerConfig
+    monkeypatch.setattr(controller, "keyboard_module", None)
+    ctrl = Controller((0, 0, 1920, 1200),
+                      analyzer=types.SimpleNamespace(game_state=GameState.GAME_BATTLE),
+                      exit_event=threading.Event(),
+                      config=ControllerConfig(simulate_os_input=True, telemetry={}))
+    assert controller._actuator._veto == ctrl._press_veto

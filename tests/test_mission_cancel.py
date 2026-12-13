@@ -393,6 +393,30 @@ def test_good_luck_bypass_can_be_disabled(monkeypatch):
     time.sleep(0.2)
 
 
+def test_a_cancel_ends_the_good_luck_wait(monkeypatch):
+    """The wait blocks on the mission cancel, not a bare sleep (Code Review 008
+    M-2; CLAUDE.md, stoppable daemon threads), and a cancel ends it with no launch.
+    The loop clears a stale cancel when it starts, so the wait still runs in full
+    without one (test_good_luck_bypass_can_be_disabled)."""
+    analyzer = _StartingAnalyzerStub()
+    ctrl = _make_starting_ctrl(monkeypatch, analyzer)
+    ctrl._good_luck_wait_s = 30.0
+    ctrl._starting_max_wait_s = 60.0
+    monkeypatch.setattr(ctrl, "mission_j20", lambda **_: None)
+    stopped = threading.Event()
+    monkeypatch.setattr(analyzer, "disarm_starting_health_scan", stopped.set)
+
+    analyzer.good_luck = True
+    ctrl._capture = _FrameStub()
+    ctrl.start_game_starting_loop()
+    time.sleep(1.0)                       # inside the wait: past the scan's 0.5 s settle
+    ctrl._exit_event.set()                # a program exit, so no stalled push either
+    ctrl.cancel_mission()
+
+    assert stopped.wait(timeout=1.0), "the Good-Luck wait outlived the cancel"
+    assert "good_luck_detected" not in analyzer.trigger_calls
+
+
 def test_good_luck_wait_config_defaults(monkeypatch):
     analyzer = _StartingAnalyzerStub()
     ctrl = _make_starting_ctrl(monkeypatch, analyzer)

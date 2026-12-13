@@ -510,6 +510,43 @@ def test_every_map_climb_held_off_for_an_objective_is_logged(monkeypatch, caplog
     assert len(held) == 3 and "resupply marker" in held[0]
 
 
+def test_a_known_air_escape_climb_starts_with_the_target_in_view(monkeypatch, caplog):
+    """ADR 214 D4 (operator, 2026-12-08: "chases too"). Live, 2026-12-08 22:32:16 to 22:32:24 on
+    Crucible: the escape asked for six climbs with the target in view, each was held off for it
+    (ADR 174), the chase steered the nose down at its target and the aircraft flew level into
+    rising ground. 35 of the first session's 47 escape climbs were held off that way."""
+    ctrl = _crash_ctrl(monkeypatch, _Analyzer(altitude=900.0, angle=-20.0))
+    ctrl.set_terrain_service(_MapSaysClimb())
+    ctrl._pursuing.set()
+    ctrl._note_pursuit_objective("target")
+    ctrl.hold_terrain_escape(time.time() + 4.0)
+    with caplog.at_level(logging.INFO, logger="wingman.controller"):
+        ctrl.climb_mode(emergency=True)
+        try:
+            assert _wait(ctrl.pursuit_recovery_active)
+        finally:
+            _stop(ctrl)
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "map climb held off" not in text
+    assert "climb starts with the target in view — the known-air escape holds" in text
+
+
+def test_the_escape_hold_alone_does_not_start_a_recovery_with_the_target_in_view(
+        monkeypatch, caplog):
+    """ADR 214: only the escape's own climb (the map's climb request) starts with an objective in
+    view. Another emergency during the hold is still held off for it."""
+    ctrl = _crash_ctrl(monkeypatch, _Analyzer(altitude=900.0, angle=-20.0))
+    ctrl.set_terrain_service(_MapSaysClimb(now=False))
+    ctrl._pursuing.set()
+    ctrl._note_pursuit_objective("target")
+    ctrl.hold_terrain_escape(time.time() + 4.0)
+    with caplog.at_level(logging.INFO, logger="wingman.controller"):
+        ctrl.climb_mode(emergency=True)
+    assert not ctrl.is_climbing()
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "crash recovery held off" in text and "ADR 214" not in text
+
+
 def test_the_shipped_config_enables_crash_recovery():
     import pathlib
 
@@ -754,6 +791,101 @@ def test_a_real_recovery_hold_makes_the_real_chase_yield(monkeypatch):
     finally:
         _stop(ctrl)
         _end_chase(ctrl)
+
+
+# --- a climb already running when the chase starts -------------------------------
+#
+# 2026-12-02 03:18:45 (Countdown, F-5): the map warning started the emergency climb at
+# 45.735, the ADR 204 nose step timed out into the chase at 45.92, and the chase's
+# start stopped the climb at 45.974 ("pursuit took the airframe — climb stopped").
+# The next climb began at 47.33, 65 m over the ground at -33 deg, and the jet hit the
+# mesa. 58 emergency climbs were stopped that way in 41 logs.
+
+class _StateFollowsTheChase(_Analyzer):
+    """GAME_BATTLE until the chase runs, GAME_BATTLE_EJECT from then on: the mission's
+    hand-off moves both together (eject_started, then the chase)."""
+    ctrl = None
+
+    @property
+    def game_state(self):
+        ctrl = self.ctrl
+        return (GameState.GAME_BATTLE_EJECT if ctrl is not None and ctrl._pursuing.is_set()
+                else GameState.GAME_BATTLE)
+
+    @game_state.setter
+    def game_state(self, value):
+        pass
+
+
+class _NoTarget(_Tracker):
+    def update(self, frame):
+        obs = super().update(frame)
+        obs["visible"] = False
+        return obs
+
+
+def _climb_then_chase(monkeypatch, *, emergency, **extra):
+    analyzer = _StateFollowsTheChase(altitude=900.0, angle=-25.0)
+    ctrl = _crash_ctrl(monkeypatch, analyzer, **extra)
+    analyzer.ctrl = ctrl
+    ctrl.set_target_tracker(_NoTarget())
+    ctrl.climb_mode(target_alt=5000, max_s=5.0, emergency=emergency)
+    assert _wait(ctrl.is_climbing), "the climb never started"
+    time.sleep(0.3)   # the hold is flying in GAME_BATTLE
+    assert ctrl.is_climbing()
+    ctrl.pursue_and_engage(defer_switch_until_empty=True)
+    assert _wait(ctrl.is_pursuing)
+    return ctrl
+
+
+def test_a_hard_emergency_climb_running_when_the_chase_starts_flies_on_as_its_recovery(
+        monkeypatch, caplog):
+    with caplog.at_level(logging.INFO, logger="wingman.controller"):
+        ctrl = _climb_then_chase(monkeypatch, emergency=True)
+        try:
+            assert _wait(ctrl.pursuit_recovery_active, timeout=2.0), \
+                "the chase's start ended the emergency climb"
+            mark = len(_keys(ctrl))
+            time.sleep(0.8)
+            assert ctrl.is_climbing(), "the emergency climb stopped after the chase started"
+            rolls = [k for k in _keys(ctrl)[mark:]
+                     if k[0] == "key_press" and k[1] in (ROLL_LEFT_KEY, ROLL_RIGHT_KEY)]
+            assert rolls == [], "the chase steered under the recovery"
+            assert ctrl._roll_held is None and ctrl._pitch_held is None
+        finally:
+            _stop(ctrl)
+            _end_chase(ctrl)
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "the hard-emergency climb keeps the airframe" in text
+    assert "pursuit took the airframe — climb stopped" not in text
+
+
+def test_a_routine_climb_running_when_the_chase_starts_still_ends(monkeypatch):
+    """HLDD 015 (2026-09-26): a routine climb flown on under the chase dropped its keys."""
+    ctrl = _climb_then_chase(monkeypatch, emergency=False)
+    try:
+        assert _wait(lambda: not ctrl.is_climbing(), timeout=2.5), \
+            "a routine climb kept flying under the chase"
+        assert not ctrl.pursuit_recovery_active()
+    finally:
+        _stop(ctrl)
+        _end_chase(ctrl)
+
+
+def test_with_crash_recovery_off_the_chase_still_ends_an_emergency_climb(monkeypatch, caplog):
+    """crash_recovery off refuses an emergency climb inside a chase; it ends one that
+    was running when the chase starts the same way."""
+    with caplog.at_level(logging.INFO, logger="wingman.controller"):
+        ctrl = _climb_then_chase(monkeypatch, emergency=True, crash_recovery=False)
+        try:
+            assert _wait(lambda: not ctrl.is_climbing(), timeout=2.5), \
+                "the emergency climb flew a chase with crash_recovery off"
+            assert not ctrl.pursuit_recovery_active()
+        finally:
+            _stop(ctrl)
+            _end_chase(ctrl)
+    assert "the hard-emergency climb keeps the airframe" not in "\n".join(
+        r.getMessage() for r in caplog.records)
 
 
 # --- the instrumentation added with it ------------------------------------------

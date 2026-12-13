@@ -142,7 +142,10 @@ def register_hotkeys(ctrl, keyboard_module) -> None:
             def start_j20_mission(_e):
                 # Our own game_starting-loop presses echo back through
                 # XRecord — recognize them by the programmatic bracket +
-                # release grace, NOT by FSM state.
+                # release grace, NOT by FSM state. Since ADR 212 the key is
+                # Home, which wingman never presses, so this cannot match
+                # today; it stays for a rebinding to a key wingman presses
+                # (CR-020-09).
                 with ctrl._programmatic_key_lock:
                     if (ctrl._programmatic_key_counts.get(MISSION_J20_KEY, 0) > 0
                             or time.time() < ctrl._prog_release_grace_until.get(
@@ -155,7 +158,7 @@ def register_hotkeys(ctrl, keyboard_module) -> None:
                 if now - ctrl._last_j20_key_ts < 0.5:  # debounce: ignore key-repeat
                     return
                 ctrl._last_j20_key_ts = now
-                # 'u' skips rather than preempts a running mission, and the
+                # The start key skips rather than preempts a running mission, and the
                 # skip must have no side effects: relabelling _last_mission
                 # before the launch is refused would retag the mission that
                 # is actually flying (acs's padlock block turns off, the
@@ -174,6 +177,7 @@ def register_hotkeys(ctrl, keyboard_module) -> None:
                 # Before the FSM moves: the main loop reads the hold on the
                 # transition to GAME_BATTLE, and would take the aircraft back.
                 ctrl.end_manual_round_hold(f"'{MISSION_J20_KEY}' handed the aircraft back")
+                ctrl.end_lobby_manual(f"'{MISSION_J20_KEY}' started a mission")   # SAF-001.5
                 ctrl._auto_respawn_restart = True
                 current_state = ctrl._analyzer.game_state if ctrl._analyzer is not None else None
                 if current_state == GameState.GAME_BATTLE_MANUAL:
@@ -188,7 +192,7 @@ def register_hotkeys(ctrl, keyboard_module) -> None:
                     # NOTE: there is deliberately no GAME_STARTING special
                     # case anymore. Echoes of wingman's own presses are
                     # filtered by the programmatic bracket above; a genuine
-                    # 'u' here is the player asking for the mission NOW
+                    # start-key press here is the player asking for the mission NOW
                     # (e.g. after taking over during the Good-Luck wait) and
                     # must work — the old state-based echo check ate those.
                     logger.info("Controller: '%s' key pressed - starting the configured mission "
@@ -200,7 +204,7 @@ def register_hotkeys(ctrl, keyboard_module) -> None:
                     if ctrl._analyzer is not None and current_state != GameState.GAME_BATTLE:
                         if not ctrl._analyzer.trigger_event("manual_force_battle"):
                             logger.warning("Controller: unable to force GAME_BATTLE via FSM trigger")
-                # ADR 145: 'u' starts whichever mission mission.default_mission
+                # ADR 145: the start key starts whichever mission mission.default_mission
                 # names — the same one battle entry launches — rather than J20
                 # by name. The config picks the mission, so a new mission needs
                 # no hotkey of its own. With the default set to j20 this is
@@ -222,6 +226,7 @@ def register_hotkeys(ctrl, keyboard_module) -> None:
                 if not ctrl.start_key_has_hud(MISSION_ACS_KEY):   # ADR 200
                     return
                 ctrl.end_manual_round_hold(f"'{MISSION_ACS_KEY}' started a mission")
+                ctrl.end_lobby_manual(f"'{MISSION_ACS_KEY}' started a mission")   # SAF-001.5
                 current_state = ctrl._analyzer.game_state if ctrl._analyzer is not None else None
                 logger.info("Controller: '%s' key pressed - starting ACS mission (state=%s)",
                             MISSION_ACS_KEY,

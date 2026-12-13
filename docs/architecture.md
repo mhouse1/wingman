@@ -1,703 +1,332 @@
 # Wingman — Architecture
 
-| Status | Date | Wingman Version |
-|---|---|---|
-| Active | 2026-10-03 | 1.9.0 |
+| Status | Date       | Wingman Version |
+|--------|------------|-----------------|
+| Active | 2026-12-09 | 1.10.0          |
 
-## Overview
+This document explains how wingman is built: what runs and in what order, what
+it reads from the screen, how it decides what to fly, and who may press which
+key. It describes the code in this tree, including the parts that are still in
+shadow or in a trial, and says which is which.
 
-Wingman is a game automation assistant for MetalStorm. It captures a live screen region, runs EasyOCR-based perception to detect game events, and issues keyboard and mouse inputs to execute flight missions without human input.
+- For why a piece is the way it is, follow the ADR or design link beside it.
+  [docs/adr/](adr/) holds every decision, and
+  [Decisions that shape the architecture](#decisions-that-shape-the-architecture)
+  lists the ones to read first.
+- For where the project is heading, see the phase table in the
+  [README](../README.md) and the [roadmap](PROJECT_AI_ROADMAP.md). The target
+  architecture is Future 003, in `docs/FUTURE/`.
+- Defects found and not yet fixed are listed in the code reviews in
+  `docs/code-review/`; the latest is Code Review 020. The `CR-0NN-NN` item IDs
+  cited below refer to those reviews.
 
-Combat runs on two paths: the original padlock path, built for the J-20, the
-jet that can fire its missiles through the padlock, and
-[ACS](#acs--autonomy-core-system-design-011-partly-built), the
-airframe-independent path that the per-jet missions are expected to merge into.
+`docs/FUTURE/` and `docs/code-review/` are kept out of git, so Future 003, the
+code reviews and their `CR-` IDs can be opened only in a local checkout.
 
-The design goal is a **non-blocking main loop**: perception is always asynchronous, the main thread never waits on OCR, and hotkeys remain responsive regardless of what the OCR pipeline is doing.
+The first two sections give the whole picture. The rest are reference
+sections: each stands alone, so go straight to the one you need.
 
-**This document describes the system as it stands, including which pieces are
-still incomplete by design** — an uncalibrated Evade leaf, an ADR still open
-on whether a change helped, a metric still too small to trust — rather than
-presenting only the finished parts. For where the project is headed rather
-than where it is, see the phase table and vision in
-[`README.md`](../README.md) and the full plan in
-[`docs/PROJECT_AI_ROADMAP.md`](PROJECT_AI_ROADMAP.md). Concrete architectural
-work visible from this document that is still open, not yet planned in
-detail:
+## Contents
 
-- **Evade leaf** (Behavior Tree) has no health threshold configured and no
-  Controller tactic wired to it — selection-only until calibrated.
-- **Cruise Afterburner** (ADR 134) has proven the mechanism runs cleanly but
-  not yet whether the extra speed helps or hurts survival, and not yet
-  whether its override of eject's descent control (accepted as a known
-  trade-off) costs anything in practice.
-- **Boundary-turn tuning** (ADR 101-127) — the crossings-per-mission series in
-  ADR 106 has stayed flat across nine days of changes as of this document's
-  last major revision; the geometry, not the firing rate, is still suspected.
-- **ACS consolidation** (Design 011) — ACS_MISSION (`mission_acs`, ADR 160) is
-  the one ACS mission. Lock confirmation, the
-  `BoresightEngage` leaf chosen by the jet profile, and objective selection are
-  not built. See [ACS](#acs--autonomy-core-system-design-011-partly-built).
-- **ACS pursuit terrain risk** (Design 015, ADR 148) — the dive guard is off
-  inside a pursuit (`pursuit_mode.dive_safety: false`), but since 2026-10-02
-  the ground-crash recovery flies through it (`pursuit_mode.crash_recovery`):
-  respawns per match fell from 5.2 to 1.7-2.8 over small samples. What it
-  cannot see is terrain ahead of the nose: canyon walls and mesas, which the
-  time to ground (counted from 0 m) does not predict. The sky-occlusion check
-  that could see them stays in shadow, because it reads a night sky as terrain.
-  Design 001 Phase 2 replaces it with motion-based looming; an offline spike
-  shows the signal but not yet a usable false-alarm rate. Recoveries also end
-  slow (half of the hand-backs below 300 kph), which costs aircraft to
-  missiles. The icon push floor (`icon_steering.push_floor_m`, 1500 m) is an
-  estimate that has not been measured yet.
-- **Resupply in pursuit** (ADR 152, Draft) — actuated and in live trial. With
-  no marker or pin detected and no pursuit time cap, an empty aircraft
-  searches until a respawn. The resupply point sits near terrain.
-- **Takeover-key listener watchdog** (SAF-001) — on 2026-10-02 the `:3`
-  listener was judged deaf, restarted, and stayed silent for the rest of a
-  50-minute session (ADR 148, "Found, not changed"). Not fixed.
-- **ACS pursuit and the arena edge** (Design 015, open question 3) — no
-  behavior-tree tactic acts inside `GAME_BATTLE_EJECT` except Climb's
-  emergency, and pursuits have no time cap. A long search is therefore not
-  guarded against the arena boundary.
-- **GPU-accelerated profile** — designed, not scheduled
-  ([`docs/hldd/008-gpu-accelerated-realtime-wingman-hldd.md`](hldd/008-gpu-accelerated-realtime-wingman-hldd.md)); the CPU-only path (below) remains the default indefinitely regardless.
-- **Multi-instance squad coordination** (README Phase 3) — the behavior
-  tree's per-instance role configuration is the enabling piece; the
-  coordination layer itself has not been started.
+1. [The system in one page](#the-system-in-one-page)
+2. [Terms](#terms)
+3. [One tick of the main loop](#one-tick-of-the-main-loop)
+4. [Sensing](#sensing)
+5. [The game state machine](#the-game-state-machine)
+6. [Deciding what to fly](#deciding-what-to-fly)
+7. [Acting on the game](#acting-on-the-game)
+8. [A round, from lobby to lobby](#a-round-from-lobby-to-lobby)
+9. [Threads](#threads)
+10. [Display Topology](#display-topology)
+11. [Configuration](#configuration)
+12. [Records and measurement](#records-and-measurement)
+13. [Testing without the game](#testing-without-the-game)
+14. [Module map](#module-map)
+15. [Open work](#open-work)
+16. [Decisions that shape the architecture](#decisions-that-shape-the-architecture)
 
 ---
 
-## Component Map
+## The system in one page
+
+Wingman plays MetalStorm unattended. It reads the game's picture, decides what
+the aircraft should do, and presses keys. It has three layers, in the order the
+data flows:
 
 ```mermaid
 flowchart LR
-    C["capture.py Capture"] --> A["analyzer.py GameStateAnalyzer"]
-    A --> H["tick_handlers.py handler objects"]
-    H --> BT["behavior_tree.py tactic selector"]
-    BT --> Ctrl["controller.py Controller"]
-    H --> Ctrl
-    A --> T["telemetry.py signals"]
-    T --> Ctrl
-    C --> TR["tracker.py and icon_steering.py"]
-    TR --> Ctrl
+  subgraph sense [Sense]
+    cap[Capture]
+    ana[Game state analyzer]
+    vis[Vision readers]
+  end
+  subgraph decide [Decide]
+    fsm[Game state machine]
+    loop[Main loop and tick handlers]
+    tree[Behavior tree]
+    mis[Missions and the pursuit]
+  end
+  subgraph act [Act]
+    ctrl[Controller]
+    actu[Actuator]
+  end
+  cap --> ana
+  cap --> vis
+  ana --> fsm
+  ana --> loop
+  fsm --> loop
+  loop --> tree
+  tree --> ctrl
+  loop --> ctrl
+  vis --> mis
+  mis --> ctrl
+  ops[Operator hotkeys and takeover] --> ctrl
+  ctrl --> actu
+  actu --> game[MetalStorm on the nested display]
+  game --> cap
 ```
 
-| Module | Responsibility |
+- **Sense.** `Capture` grabs the game's picture. `GameStateAnalyzer` reads text
+  and icons from it on background threads (EasyOCR and template matching) and
+  keeps the newest result of each read in a cache. Vision readers, such as the
+  target tracker, find what the pursuit steers by.
+- **Decide.** The game state machine says which screen the game is on. The main
+  loop ticks every 1.5 s: it acts on state changes, runs the reflexes, and ticks
+  the behavior tree, which picks one tactic. Missions and the pursuit are
+  threads with their own, faster loops.
+- **Act.** The `Controller` turns decisions into key presses and clicks. Every
+  press goes through one `Actuator`, which records who holds each key.
+
+**Two clocks.** The main loop's 1.5 s tick (`loop_interval_sec`) sets the pace
+of decisions about the game: state changes, the choice of tactic, the end of a
+round. Flying needs to be faster, so the loops that steer run on their own
+threads. The pursuit steers every 0.1 s and fires every 0.3 s. Held manoeuvres
+time themselves. A flare burst fires the moment an incoming warning is read,
+because the main loop's sleep wakes for it.
+
+**Rules the design keeps.**
+
+| Rule | Why | Where |
+|---|---|---|
+| The main loop never waits on OCR. | A blocked loop would stop the hotkeys, the flares and the takeover with it. | Background readers write caches, and `analyze_frame` returns at once. [ADR 004], [ADR 022] |
+| Tree leaves read one frozen snapshot per tick. | Every leaf sees the same world, and a test can build one. | `AnalyzerSnapshot`, [ADR 024] |
+| One module presses keys, and every press names its owner. | Two writers of one key used to release each other's holds. | `actuator.py`, CR-018-09, [ADR 151] |
+| The operator can take over at any moment, and no key outlives wingman. | The operator's hands win. X keeps a held key down after the process dies. | [SAF-001], [SAF-007] |
+| Only one wingman runs. | Two instances would fight each other and the operator. | A lock claimed at startup, [SAF-014] |
+| The game runs on its own X display. | Keys and captures cannot reach the operator's desktop. | [ADR 099], [Display Topology](#display-topology) |
+| A new behavior runs in shadow first, then as a per-round trial. | Round outcomes are noisy, and only randomized arms show an effect. | `round_trial.py`, [Design 022] |
+
+---
+
+## Terms
+
+| Term | Meaning |
 |---|---|
-| `capture.py` | Screen capture. `mss` on Windows; PipeWire screencast via the desktop portal on Linux Wayland, with xwininfo game-window auto-detect and offset correction. No logic. |
-| `crop_region.py` | `CropCoords` (fractions of the frame, 0.0–1.0) and helpers. No internal imports. |
-| `analyzer.py` | Perception: parallel EasyOCR, incoming template matching (ADR 046), FSM ownership, dual-sensor respawn detection (ADR 064), health confirmation filter (ADR 063), startup classification (ADR 042), result caches. No input. |
-| `telemetry.py` | Altitude/speed OCR signals with plausibility filtering and flight-path angle (ADR 038/067, metric units). The altitude gate is an absolute rate ceiling (ADR 097) with digit-drop rejection (ADR 150); a gap caused only by rejected reads keeps its anchor, so the descent rate survives one misread (ADR 148). |
-| `controller.py` | Actuation: keyboard/mouse via XTest (Linux) or `keyboard` (Windows), missions, eject descent control (ADR 069), missile evade hold (ADR 070), cruise afterburner (ADR 134), hotkeys, key-release guarantees (SAF-007). No perception. |
-| `controller_config.py` | Typed frozen-dataclass constructor parameters for `Controller` — `from_config` is the single place mapping a `config.yaml` block to a controller setting. |
-| `config_schema.py` | Declarative schema and startup validation for `config.yaml`: rejects an unknown key, a wrong type, an out-of-range value or a missing required key before the process starts. |
-| `keybindings.py` | Canonical in-game key bindings, re-exported by `controller.py`; must mirror MetalStorm's actual Wine-registry bindings. |
-| `input_linux.py` | Linux X11 input: XTest key/click injection and XRecord hotkey observation. Split out of `controller.py` after production incidents (stuck keys, false takeovers, XTest latency). |
-| `focus_guard.py` | Suppresses injection when the game (identified by Wine session, not window title) doesn't have focus (ADR 098). |
-| `game_shutdown.py` | Game-process termination and nested-display teardown on an operator-initiated stop or the game exiting on its own (ADR 099/105, FR-010). |
-| `liveness_guard.py` | Detects a stalled session — no FSM transition and no OCR activity — and force-ends it at a safe point. |
-| `resource_monitor.py` | Periodic RSS/swap/thread/fd/OCR-timing self-sampling for long-session leak diagnosis (the `RESOURCE` log lines). |
-| `tick_handlers.py` | Per-concern tick-loop handler objects and the `BehaviorTreeHandler` (ADR 060, ADR 024). |
-| `behavior_tree.py` | py-trees tactic selector: condition leaves over a frozen `AnalyzerSnapshot`, actuator wiring (ADR 024/070/073/107). |
-| `engage_nav.py` | Minimap ring binning and engage-geometry navigation (Design 003 / ADR 028). |
-| `mission_stats.py` | Per-mission/session outcome tracking and per-engagement survival metric (ADR 055, ADR 070 V5). |
-| `performance.py` | Per-crop OCR timing, reaction latency, regression gate vs release baseline (ADR 031/034/043). |
-| `replay.py` | Replay injection, assertion engine, live path capture engine (ADR 037/041/044/045). |
-| `tracker.py` | ACS `TargetTracker`: finds enemy nameplates as glyph clusters in a red HSV mask, keeps a lock near the previous one, and reports the steering error to the aircraft marker below the label (Design 005). Senses on every battle tick. Its output steers only inside a pursuit. Serialised by an internal lock, because the main tick, the pursuit loop and the eject heatdive loop all call it. |
-| `icon_steering.py` | ACS icon-directed search (Design 015): finds the red arrowheads on the fixed ring around the screen centre and turns their angles into fading turn and pitch scores (`IconPoints`). The scores give the pursuit's steering intent while nothing is locked. It presses no keys itself. |
-| `hud.py` | Live HUD snapshot: annotated frame with state, health, ammo, tracker status and the `PURSUING` marker. |
-| `session_recording.py` | Opt-in paired session video and behavior-tree trace sharing one session id (Design 012). |
-| `capture_budget.py` | Shared disk budget for every capture writer: a free-space floor and per-directory file and size limits, oldest files deleted first. |
-| `close_button.py` | Finds the game's shared white close-cross sprite and clicks it when `GAME_UNKNOWN` has been stuck too long (ADR 146). Rate-limited. |
-| `eject_stuck_detector.py` | Diagnostic only, gated on session recording: ends a session stuck in `GAME_BATTLE_EJECT` with no descent or pursuit running (Anomaly 003). |
-| `portal.py` | Linux screencast portal session + restore token. |
-| `host_mode.py` | Reports whether wingman is running under R&D vs TRIAL foundry host mode (affects how co-tenant load is read). |
-| `main.py` | Orchestration: main loop, handler dispatch, unattended mode, startup stall watchdog (exits wingman only — never the host). |
-
-Debug/calibration-only utility scripts (`capture_frame_debug.py`, `find_game_window.py`, `debug_crops.py`, `heap_census.py`, `move_game_window.py`) are omitted here — each is a one-shot CLI tool invoked by a Makefile target, not part of the runtime architecture.
+| Tick | One pass of the main loop, every 1.5 s. |
+| Crop | A named rectangle of the screen that one reader looks at, in fractions of the frame (`crops:` in `config.yaml`, [ADR 023]). |
+| Snapshot | `AnalyzerSnapshot`: a frozen copy of what perception knows, taken once a tick. Tree leaves read nothing else. |
+| Game state | Which screen the game is on: lobby, matchmaking, battle or the end screens. The states of the FSM. |
+| Tactic, leaf | One choice in the behavior tree, such as Climb or MissileEvade. |
+| Reflex | A rule outside the tree that runs every tick or on an event, such as the flares or the cruise afterburner. |
+| Mission | The script that flies a life: `mission_acs` or `mission_j20`. |
+| ACS | Autonomy Core System: fighting by pointing the nose at what is on screen, so it works on any jet ([Design 011]). |
+| Pursuit | ACS's chase loop, `Controller.pursue_and_engage` ([Design 015]). Most of a round is flown in it. |
+| Padlock, boresight | Two ways to aim. Padlock is the game's camera lock, which the J-20 can fire through. Boresight is firing where the nose points. |
+| Rack | One weapon's ammunition. With every rack empty, the pursuit flies to resupply. |
+| Resupply, rearm | Flying through the yellow resupply ring to refill the racks. |
+| Owner, lease | The name a writer gives the Actuator with each press. A leased key stays down while any owner still holds it. |
+| Takeover | The operator flying by hand. Wingman drops only flares until the aircraft is handed back. |
+| Shadow | Computed and logged, with no effect on flight. |
+| Trial, arm, share | A per-round experiment. Each round draws an arm, and the share is the chance that a round gets the new behavior. |
+| HUD | The game's instruments: health, speed, altitude and ammunition. |
+| Nested display | The private X display (`:3`) the game runs on. |
 
 ---
 
-## Module Detail
+## One tick of the main loop
 
-### `Capture`
+`main()` in `wingman/main.py` sets everything up, claims the single-instance
+lock ([SAF-014]) and then loops. Per-concern logic lives in handler objects in
+`tick_handlers.py` ([ADR 060]), which the loop calls in a fixed order. Each
+tick:
 
-Platform-split backend behind one interface. `get_frame()` returns a BGR `numpy` array of the configured region, or `None` if the grab fails — callers must check for `None`.
-
-- **Windows:** a single `mss` context created at startup. Must be called from the constructing thread (`mss` uses thread-local storage); daemon threads needing a frame create short-lived contexts.
-- **Linux (GNOME Wayland):** a PipeWire screencast pipeline negotiated through the desktop portal (`portal.py`, with a restore token so the share dialog appears once ever — ADR 050). The stream covers the desktop; the game window is located via a fast `xwininfo` lookup and its offset applied to the region, re-detected automatically. Capture lanes can pin to the raw config region instead (`--capture-pin-region`, ADR 045 presenter lane only).
+1. **Bookkeeping.** Leave if an exit was requested. Sample memory and threads
+   (the `RESOURCE` log lines), poll the game's own statistics, and note
+   liveness progress.
+2. **End the session if it should end.** Each of these leaves the loop through
+   the normal exit path: a pending `z` with no round in progress ([ADR 094]);
+   the game process gone ([ADR 105]); an update dialog or reload prompt
+   ([ADR 093]); the liveness guard ([ADR 093]) or the memory guard ([ADR 090])
+   at a safe point; and, in recorded sessions only, GAME_BATTLE_EJECT stuck
+   with nothing flying the aircraft ([Anomaly 003]).
+3. **Capture** one frame. A failed grab skips the tick.
+4. **Read perception.** `analyzer.analyze_frame(frame)` returns the newest
+   cached results without waiting.
+5. **Act on each state change, in order.** The `TransitionQueue` hands over
+   every FSM transition since the last tick (CR-018-14). For each one the
+   loop logs it and counts it toward the session cycle ([ADR 202]). It also:
+   - stops a running eject at the end of a round;
+   - closes the round's count of objectives flown through;
+   - cancels the mission on lobby entry, and when the battle HUD is lost
+     ([ADR 195]);
+   - starts or stops the lobby's ESC loop;
+   - calls every handler's `on_state_change`.
+6. **Startup stall.** If no battle has been reached within
+   `startup_stall_exit_after_s` (600 s), log an ERROR and exit wingman. The
+   machine is left running.
+7. **Missile count.** The ammunition handler debounces the missile reading
+   toward a confirmed empty rack.
+8. **Lobby errands.** Read the squadron leaderboard when it is due
+   ([ADR 166]), and read the jet's name again during the wait for a match
+   ([ADR 168]).
+9. **Stall guards.**
+   - In GAME_WAITING: check for CANCEL every 3 s, click PLAY again when it is
+     missing, and give up after 180 s.
+   - In GAME_END_B: force the lobby after 30 s.
+   - In GAME_STARTING_STALLED: reclassify the screen through GAME_UNKNOWN.
+10. **Reflexes.** Drop flares on a new incoming warning, restart the mission
+    when health returns after a death, and handle the ammunition events.
+11. **Behavior tree.** Wait briefly for this tick's altitude and speed
+    (Code Review 019 cycle 38), freeze a snapshot, select a tactic and
+    actuate it (see [Behavior Tree](#behavior-tree)).
+12. **Evidence and recovery.**
+    - Archive a screen stuck in GAME_UNKNOWN ([ADR 074]).
+    - Click the white close cross of an unknown popup ([ADR 146]).
+    - Archive health drop-outs ([ADR 080]).
+    - Render the HUD snapshot.
+13. **Respawn.** While the respawn screen shows, wait 1 s and start the next
+    tick. Overlay OCR detects the screen, and health evidence covers its
+    misses ([ADR 064]).
+14. **End of round.** A new CLICK TO CONTINUE cancels the mission and starts
+    the click-through thread (see
+    [A round, from lobby to lobby](#a-round-from-lobby-to-lobby)).
+15. **Sleep** for the rest of the 1.5 s. The sleep wakes at once on a fresh
+    incoming warning or a health-alive event, so flares and restarts do not
+    wait for the next tick.
 
 ---
 
-### `GameStateAnalyzer`
+## Sensing
 
-The perception engine and FSM owner. Runs two persistent background threads: a **lobby quick-scan thread** (active in `GAME_LOBBY` / `GAME_WAITING`) and a **background OCR thread** (active in `GAME_BATTLE` / `GAME_BATTLE_MANUAL`). The main loop reads from result caches synchronously without blocking.
+### Capture
 
-**Game state machine** — owned by `GameStateAnalyzer` via the `transitions` library. Trigger methods (`play_clicked`, `cancel_detected`, …) are injected onto the instance by `Machine.__init__`. All callers use `_trigger()` for thread-safe dispatch under `_state_lock`.
+`Capture` (`capture.py`) returns the game's picture as a BGR `numpy` array, or
+`None` when a grab fails. The backend depends on the lane:
 
-See [FSM section](#game-state-machine) below for states and transitions.
-
-**Named crop regions** — OCR targets are defined in `config.yaml` as named entries with percentage coordinates of the capture frame. At runtime they are resolved to pixel `CropCoords` and stored in `analyzer.crops`. The set of crops scanned on each frame is gated by the current FSM state (see `_STATE_CROPS` in `analyzer.py`).
-
-**Result caches** — background OCR workers write to thread-safe caches; the main loop reads them without blocking:
-
-| Cache / Event | Signal | Used for |
+| Lane | Backend | Chosen when |
 |---|---|---|
-| `_last_result` | Full `analyze_frame` dict | All per-frame state reads |
-| `alive_event` | `threading.Event` — set on health dead→alive | Immediate mission restart |
-| `incoming_event` | `threading.Event` — set when new incoming OCR result written | Wake main loop for flare deploy |
-| `_easyocr_*` per crop | Per-crop OCR text result | Queried by `analyze_frame` |
+| Nested display (shipped) | `mss` reading the nested display's root window (`_MssBackend`, display `:3`) | `nested.enabled: true` |
+| On-screen, GNOME Wayland | A PipeWire screencast through the desktop portal (`portal.py`, [ADR 050]). The game window is found with `xwininfo`. | `make r NESTED=0` on Wayland |
+| Windows, or an X11 session | `mss` on the configured monitor | the other cases |
 
-**OCR pipeline** — per crop, when cache is expired:
+Call `get_frame()` only from the thread that built the `Capture`, because
+`mss` keeps thread-local state. Other threads use `grab_from_thread()`.
 
-```mermaid
-flowchart TD
-    F["Full Frame (BGR numpy)"]
-    F --> E["Extract named crop region\n(percentage coords → pixel slice)"]
-    E --> P["Preprocessing variants\n(gray, binary, upscale, invert)"]
-    P --> OCR["EasyOCR → Levenshtein match → cache write"]
-```
+Every thread grab is counted ([ADR 226]). `Capture.last_grab()` tells the
+calling thread its last grab's sequence number and time, and whether its picture
+repeats the grab before it. A `CAPTURE:` line every 10 minutes splits the
+repeats into stale pictures and grabs inside one game frame. With
+`nested.shared_grab: true` (off by default), thread grabs go through one
+`shared-grabber` thread on one X connection, instead of a fresh connection
+per call.
 
-Multiple crops are submitted to the `ThreadPoolExecutor` (13 workers) and run in parallel. Only crops relevant to the current FSM state are submitted. See [ADR 023](adr/023-percentage-coordinate-crop-regions.md).
+`Capture.add_frame_observer` registers a callable that sees every picture the
+`Capture` grabs, the main loop's and the threads' ([ADR 230]). It runs on the
+grabbing thread, so it must return at once.
 
-**Thread-local readers** — each pool thread owns its own `EasyOCR` reader, initialized once on first use behind a serialization lock (prevents model-download races on first run). Always runs on CPU (`use_gpu: false` in config). See [ADR 020](adr/020-cpu-only-ocr-optimizations.md).
+### Perception: `GameStateAnalyzer`
 
-**Health ceiling filter** — `_apply_health_ceiling_filter` maintains a rolling window of recent health readings and rejects any value more than `HEALTH_SPIKE_FACTOR` (1.5×) above the established ceiling. Window size is 10 readings. On `GAME_BATTLE` entry or a False→True alive transition (respawn), the window and ceiling are cleared so the first post-respawn reading sets a fresh baseline. See [ADR 030](adr/030-health-ceiling-from-repeated-readings.md).
+`analyzer.py` owns the game state machine and most of the screen reading. Its
+readers run on their own threads and write caches, and the main loop reads the
+caches.
 
-**Lock safety** — `_background_ocr_lock` is acquired with a 5-second timeout on the main-loop path. If a background thread stalls holding the lock, the main loop skips the frame rather than blocking. See [ADR 022](adr/022-concurrency-safety-patterns.md).
+| Reader | When it runs | What it reads |
+|---|---|---|
+| Background OCR, on a 13-worker pool | GAME_BATTLE, GAME_BATTLE_EJECT, GAME_BATTLE_MANUAL and GAME_END_B | the respawn screen, the incoming warning, health, flares, missiles, fuel; altitude and speed (telemetry) |
+| Click-to | once the screen has been classified | CLICK TO CONTINUE: the end of a round |
+| Lobby quick-scan, every 1 s | lobby buttons in GAME_LOBBY and GAME_WAITING. Popups also in GAME_UNKNOWN and GAME_STARTING_STALLED ([ADR 074]). PLAY again in GAME_STARTING ([ADR 102]). In battle it reads PLAY without clicking, to notice a battle that has become the lobby ([ADR 195]). | PLAY, READY, CANCEL, invitations, error and event popups, stall screens |
+| HUD probe | GAME_STARTING, every 0.4 s, called by the game-starting loop | health, speed and altitude: the match has begun ([ADR 189]) |
+| Per-frame checks | in `analyze_frame`, in battle | the special weapon's icon ([ADR 173]), the gun's heat bar |
+| Startup classifier | GAME_UNKNOWN | lobby, battle and end-screen markers ([ADR 042]) |
+
+**How a read works.** The named crop is cut from the frame and preprocessed
+into several variants (grey, binary, upscaled, inverted). EasyOCR reads them,
+and the text is matched to the expected words by Levenshtein distance
+([ADR 008], [ADR 021]). The incoming warning is an icon, so it is found by
+template matching instead, which is faster and surer ([ADR 046]). Outside the
+analyzer, the close cross, the gun's lead ring, the rocket's lead diamond and
+the terrain service's map fix use template matching too.
+
+**Filters before a value is used.**
+
+- Health counts only once repeated reads agree ([ADR 063]), and a spike far
+  above the recent ceiling is rejected ([ADR 030]).
+- Altitude and speed pass a plausibility filter: a ceiling on the rate of
+  change, and a check for a dropped digit ([ADR 097], [ADR 150]). The HUD is
+  metric ([ADR 067]).
+- The incoming warning is debounced (500 ms).
+
+**Rules.**
+
+- Each pool thread owns its own EasyOCR reader. `_ocr_init_lock` serialises the
+  first load of the model. OCR runs on the CPU (`respawn_detection.use_gpu:
+  false`, which every reader follows; [ADR 020]).
+- On main-loop paths the analyzer's locks are taken with a timeout, and a
+  timeout skips the frame ([ADR 022]).
+- `_STATE_CROPS` only chooses which crops the debug overlay draws. It does not
+  limit what is read.
+- The controller and the hotkeys may use only the analyzer members listed in
+  `perception.py`, the Perception port (CR-018-15).
+  `tests/test_perception_port.py` fails on anything else.
+
+### Readers outside the analyzer
+
+| What it reads | Module | Feeds | Status |
+|---|---|---|---|
+| Enemy nameplates: the target and the steering error | `tracker.py` ([Design 005]) | the pursuit | live |
+| Off-screen enemy arrows | `icon_steering.py` ([Design 015]) | the pursuit's search | live |
+| The resupply marker and its pin | `resupply.py` | the pursuit ([ADR 152]) | live |
+| The crown's marker and pin | `priority_target.py` | the pursuit | live |
+| Enemy-held control points A, B and C | `air_superiority.py` | the pursuit | live |
+| The gun's lead ring | `lead_ring.py` ([Design 021]) | the pursuit's aim and gun ([ADR 182]) | live |
+| The lead diamond of a hold-to-fire weapon | `rocket_lead.py` | the pursuit ([ADR 180]) | live |
+| The lead diamond of an aimed ability | `aimed_ability.py` | the pursuit ([ADR 186]) | live |
+| The target's range, off its nameplate | `target_range.py` | the gun's range gate ([ADR 177]) | live |
+| The selected weapon's name | `weapon_name.py` | the weapon's class ([ADR 180]) | live |
+| The special weapon's glyph | `special_weapon.py` | ability presses ([ADR 173], [ADR 190]) | live |
+| Minimap rings, friendlies and the arena edge | `engage_nav.py`, the analyzer | Engage, Regroup, BoundaryTurn | live |
+| Altitude, speed and flight-path angle | `telemetry.py` | everything that flies | live |
+| Altitude and speed by glyph templates, about 1 ms a read | `hud_digits.py` ([ADR 225]) | the `HUDDIGITS:` agreement lines | shadow |
+| The map position and the terrain ahead | `terrain_service.py` ([Design 020]) | the climb, TerrainTurn, the escape | trial |
+| The lowest point of a pull-out | `pullout.py` | the climb emergency | live |
+| The same, on every new picture, read by glyph | `fast_pullout.py` ([ADR 230]) | the `FASTPULLOUT:` lines | shadow |
+| Terrain read from the picture | `terrain_loom.py`, `terrain_shapes.py`, `clear_path.py` | the warning agreement | shadow on their own |
+| The compass heading | `compass.py` | the `hdg=` log field | logged |
+| Where the target is going | `target_projection.py` | nothing | shadow |
+| The gun's hits | `gun_damage.py` | nothing | shadow |
+| Depth from one picture | `depth_view.py` | nothing | off |
+| Position from the full map | `full_map.py` | nothing | dormant: pressing `m` in flight is unsafe |
+| The jet's name in the lobby | `jet_name.py` | the choice of mission ([ADR 171]) | live |
+| Score, kills, deaths and assists; the kill card; the game's figures | `round_performance.py`, `kill_card.py`, `game_stats.py` | the records | live |
 
 ---
 
-### `Controller`
+## The game state machine
 
-The actuation layer. Holds the mission lock, fires keys/clicks, manages the game-starting loop, and registers all keyboard hotkeys. `cleanup()` calls `keyboard_module.unhook_all()` on shutdown.
-
-**Key state:**
-
-| Field | Purpose |
+| State | Meaning |
 |---|---|
-| `_mission_lock` | Mutex: only one mission runs at a time |
-| `_mission_cancel` | Event: set to cooperatively stop a running mission |
-| `_auto_respawn_restart` | Bool: cleared by `End` key or maneuver key press; restored when a mission starts |
-| `_eject_stop` | Event: set by `End` key or respawn detection to abort `eject_and_dive` early |
-| `_game_battle_since` | Timestamp of last `GAME_BATTLE` entry; 2s maneuver-key grace period suppresses false manual-takeover triggers at mission start |
-| `_last_mission` | String (`"j20"` / `"acs"`): used by `restart_last_mission()` |
-| `_target_painting_mode` | Bool: when True, J20 mission includes target-lock painting phase |
-
-**Mission selection** — the jet picks the mission (ADR 171). At launch
-`mission_for_jet` compares the jet on record (`set_jet_source`, the record the
-round is tagged from) with `jet_profile.profiles`; a jet with no profile flies
-`mission.default_mission`. A respawn restarts `_last_mission` instead.
-
-**Mission execution** (`mission_j20`) — the scripted maneuver script described
-here in earlier versions of this document is retired. The behavior tree now
-owns every in-battle decision (sustained climb, engage geometry, missile
-evade, eject); the mission thread's only remaining job is holding
-mission-running state and running the search-and-destroy loops, which keep
-firing through climbs and evades:
-
-```
-acquire _mission_lock
-arm_turn_guard(); clear mission_complete / mission_cancel flags
-spawn _mission_runner (daemon thread):
-    start_search_and_destroy_loop()   # padlock + weapon-fire loops
-    loop: wait on _mission_cancel (0.5s poll) until cancelled or exit-requested
-    stop_search_and_destroy_loop()
-    finally: set mission_complete; release _mission_lock (if locked())
-caller: wait on mission_complete (0.05s poll); exit-requested → cancel_mission()
-join mission thread (2s timeout), then a short settle sleep
-```
-
-No scripted maneuver, afterburner schedule, or fixed mission window remains
-in this method — see Cruise Afterburner (ADR 134) below for where afterburner
-scheduling actually lives now, and Behavior Tree for climb/engage/evade/eject.
-
-**ACS_MISSION** (`mission_acs`, ADR 144/147, renamed from `mission_su30` by
-[ADR 160](adr/160-acs-mission-and-j20-are-the-only-missions.md), which also
-removed the loiter, survey, F-111 and JAS39 missions). A once-per-life script:
-climb to `climb_alt_m`, boresight fire loop, set the nose angle, hand over to
-pursuit. `yield_to_target`: a lock or ring icon during the climb starts the
-pursuit early. Spec: `docs/missions/acs.md`.
-
-- **Boresight fire loop.** `start_boresight_engage_loop()` is the weapon-fire
-  loop without the padlock loop. It is a separate pair from
-  `start_search_and_destroy_loop()` and shares no state with it. While acs is
-  the mission in play, `is_padlock_blocked()` is true and no padlock logic runs.
-- **Shared steps.** The climb wait, nose-angle step and pursuit hand-off are
-  the `_scripted_*` helpers. The pursuit cancels the mission, so the script ends
-  at the hand-off.
-- **Weapon switch.** The spawn weapon stays selected until it reads empty.
-  `SWITCH_WEAPON` is a toggle. It is pressed by the missiles-empty response, or
-  by the pursuit (`defer_switch_until_empty`) after
-  `pursuit_mode.empty_confirm_reads` consecutive zero reads, and after that by
-  the pursuit every time the selected rack goes from a count to zero (operator,
-  2026-10-05): a resupply refills the rack that is not selected without the HUD
-  showing it. A rack that shows no count after it is selected presses nothing,
-  so two empty racks do not toggle.
-- **Altitude floor (ADR 147).** While acs is in play, the tree's hard floor is
-  the mission's own `alt_floor_m`, and the armed sustain climb stands aside
-  (`altitude_floor_override_m`, `sustain_climb_suppressed`).
-
-Apart from `o` (acs), no mission has a hotkey to itself: the jet's profile, else
-`mission.default_mission`, picks the mission, and battle entry, the `u` hotkey and
-the no-prior-mission restart all launch it through `_start_default_mission()`.
-
-**The J-20's cycle** (ADR 171). While `mission_j20` is in play the pursuit starts
-with a controlled descent to `j20_mission.descent_alt_m` (4000), levelling at
-acs's `nose_angle_deg`; the pitch is the descent's and the roll ACS's. It is then the
-ACS pursuit. It ends
-at the confirmed rearm, after its climb-out. `restart_last_mission(climb_back=True)`
-then holds the search-and-destroy loops off until `resume_alt_m`, while the tree
-climbs. No other mission's pursuit changes. While search and destroy runs, Engage
-steers only with the padlock confirmed off, a routine climb has limits of its own
-(`climb_max_pitch_deg`, `climb_max_rate`, `climb_pulse_s`), and above `ceiling_alt_m`
-the mission ends a routine climb and pulses the nose down.
-
-**Eject and dive** (`eject_and_dive`, ADR 069):
-
-Runs as a daemon thread on confirmed missiles-empty (the FSM enters `GAME_BATTLE_EJECT`). Descent control is closed-loop against telemetry: bounded NOSE_DOWN **impulse rotations** with mandatory observation gaps (continuous pitch input mushes the airframe — ADR 069 d2), a raw-altitude-rate dive criterion, then a hands-off **ballistic phase** with the afterburner gated on descending flight. Ends on respawn detection, the over-rotation guard, the pulse budget, or a 120 s safety timeout. Programmatic key presses are bracketed (`_programmatic_key_counts` + a release-grace window scaled to measured X-server latency) so wingman's own XTest auto-repeats are never mistaken for a manual takeover.
-
-**Missile evade** (`missile_evade_mode`, ADR 070):
-
-Started by the behavior tree's MissileEvade leaf on an incoming-missile detection; inside a pursuit, by the pursuit on an alert, for the trial's evade arm (ADR 163), drawn once a round (ADR 165). Holds AFTERBURNER + ROLL_RIGHT + YAW_LEFT until the detection has been clear for `clear_seconds` (measured on fresh perception samples — a stalled OCR cache cannot end the hold), with a tactical limit at `max_manoeuvre_s` (~6 s: beyond that the manoeuvre only bleeds energy) and an outer detector-fault backstop at `max_hold_s`. Yields the airframe to an eject within one 0.1 s poll (d11). A hard-emergency climb ends it and starts once its keys are up, and no evade starts while that climb flies (ADR 163 D5). Live evidence: 90% vs 68% ten-second engagement survival with the evade on (n=122).
-
-**Flare roll** (`flare_roll`, [FR-011](requirements/002-functional.md), [ADR 164](adr/164-roll-right-through-the-flares.md)):
-
-Started by the flare handler on every alert edge, after the flares. Holds ROLL_RIGHT, a continuous barrel roll that leaves the flight path alone, until `flare_roll_after_s` (2 s) after the burst's last flare; each burst during the hold extends it, so it lasts until the alerts stop. Runs whether or not the missile evade flies (the roll keys are leased, so the two share roll-right). Inside a pursuit the chase yields pitch and roll while it is held. Ends on takeover, exit, an eject or a hard-emergency climb, and at the `flare_roll_max_s` fault cap.
-
-**Game-starting loop** (`_start_game_starting_loop`):
-
-Runs as a daemon thread, started by `on_enter_GAME_STARTING`. Under the shipped `mission.starting_signal: hud` it presses nothing: every `starting_health_probe_interval_s` it hands a fresh frame to the analyzer's HUD probe, which reads health, speed and altitude, and it fires `good_luck_detected` and launches the mission once the probe confirms the HUD ([ADR 189](adr/189-the-match-start-is-read-off-the-hud-not-the-good-luck-emote.md)). Under `good_luck` it taps the Good Luck emote every 5 s, polls for the "Good Luck" reply, and after 10 s also arms the same probe as a fallback ([ADR 032](adr/032-game-battle-alive-fallback-trigger.md)). On the `starting_max_wait_s` timeout either mode fires `starting_timeout` → `GAME_STARTING_STALLED`.
-
-```
-while state == GAME_STARTING:
-    press J20 key
-    scan for event-refresh popup → dismiss if found
-    scan good_luck crop via OCR
-    if detected → wait 13s → launch the default mission → fire good_luck_detected trigger
-    if 10s elapsed → arm health-scan fallback
-    if game_battle_alive (fallback) → launch the default mission → fire good_luck_detected
-    else wait 5s
-
-on 120s timeout → fire starting_timeout trigger → GAME_STARTING_STALLED
-```
-
-**Manual takeover (GAME_BATTLE_MANUAL):**
-
-Any registered maneuver key pressed during `GAME_BATTLE` (outside the 2s entry grace period, and not injected by the bot) fires `manual_takeover` → `GAME_BATTLE_MANUAL`. In this state the bot does not restart missions automatically. Pressing `End` or detecting respawn returns to `GAME_BATTLE` via `respawn_reset` or transitions to `GAME_LOBBY` via `continue_clicked`.
-
----
-
-### `main.py` — Orchestration
-
-The main loop runs at `loop_interval_sec` (default 1.5 s). Per-concern logic lives in **handler objects** (`tick_handlers.py`, ADR 060) constructed once at startup and dispatched each tick; FSM entry-hooks are wired through a typed event registry (named subscribers, duplicate names raise at wiring time). Each iteration:
-
-0. Claim the single-instance lock — a second wingman is refused before anything
-   touches the game (SAF-014). Two instances inject into the same display and
-   fight each other and the operator, and neither can detect the other
-1. Capture frame — skip the cycle if `None`
-2. `analyzer.analyze_frame()` — returns cached state immediately
-3. FSM transition detection → `on_state_change` fan-out to every handler
-4. `RespawnHandler` — dual-sensor respawn detection and the health-gated restart flow (ADR 059/061/064)
-5. `AmmoEventsHandler` — incoming→flare bursts, low-flare reload, debounced no-missiles verdict (feeds the BT Eject leaf)
-6. `WaitingFallbackHandler` / lobby and END_B stall guards
-7. `BehaviorTreeHandler.tick()` — freeze an `AnalyzerSnapshot`, tick the tactic selector, actuate the selection (see Behavior Tree below)
-8. Startup stall watchdog — if `GAME_BATTLE` is never reached within `startup_stall_exit_after_s`, log at ERROR and exit **wingman only** (never the host)
-
----
-
-### Behavior Tree (ADR 024, active — 3.1a + 3.1b; composition per ADR 139)
-
-A py-trees priority selector ticked once per loop tick. Leaves read a single frozen `AnalyzerSnapshot` from the blackboard — no leaf touches the live analyzer. Selection priority is the mutual-exclusion mechanism: a higher tactic being selected is what stops lower tactics actuating.
-
-```mermaid
-flowchart LR
-    A[Idle] --> B[RespawnWait]
-    B --> C[Eject]
-    C --> D[MissileEvade]
-    D --> BT["BoundaryTurn (opt-in)"]
-    BT --> E[Evade]
-    E --> F[Disengage]
-    F --> CL["Climb (opt-in)"]
-    CL --> G[Engage]
-    G --> R["Regroup (opt-in)"]
-    R --> H[AttackSupport]
-```
-
-`build_tree()` assembles this from a single declared `_PRIORITY_ORDER` tuple
-(`wingman/behavior_tree.py`) — the source of truth for both rank and the
-diagram above — rather than the imperative `children.insert(pos, leaf)`
-calls it used before ADR 139 D1. That version found `pos` by searching for a
-named neighbor specifically because an even earlier offset-based version
-(`len(children) - 2`) silently meant "above Engage" only while exactly two
-leaves followed it, and broke the moment Regroup was added. Climb (ADR 073),
-BoundaryTurn (ADR 107) and Regroup (ADR 028 rev 4) are each present only
-when their config flag is on (`behavior_tree.climb.enabled`,
-`behavior_tree.boundary.turn_frac`, `minimap.regroup_enabled`) —
-`climb_tactic_enabled`/`boundary_tactic_enabled` (ADR 139 D2) are the single
-predicates deciding both tree presence and actuator wiring for those two,
-replacing what used to be two independently-written checks per tactic.
-`_build_slots` builds Climb before BoundaryTurn regardless of their
-priority order, since BoundaryTurn's condition reads Climb's emergency
-closure — build order and priority order are declared separately on
-purpose; see ADR 139 D1's own comment for why.
-
-Hysteresis state for Climb and BoundaryTurn (`ClimbCondition`/
-`BoundaryCondition`, ADR 139 D3) lives on named, read-only instance
-properties (`active`, `emergency_active`, `min_dist`, …) rather than a
-closure-captured dict — inspectable, not just a bool. `ConditionTactic` also
-accepts an `update_fn(snapshot)` (ADR 137 D9), called on every tick a tactic
-is already `RUNNING` (never on the same tick as `start_fn`) — the channel
-Climb uses to react to a mid-hold emergency escalation or de-escalation
-instead of only ever seeing the value frozen in at selection time.
-`BehaviorTreeHandler._push_climb_emergency` pushes the same hard verdict into a
-running climb hold on every tick whatever leaf is selected (ADR 148): once
-another leaf won, `update_fn` stopped running and a hold kept a stale
-emergency to its cap.
-
-A sibling gap on the other side of the same flag: BoundaryTurn's
-`yields_to_fn` reads `ClimbCondition.emergency_active`, but py-trees never
-ticks a leaf a higher-priority sibling keeps beating — while BoundaryTurn
-kept winning, Climb's own condition (and thus `emergency_active`) was never
-invoked at all, so the yield read permanently stale data (Anomaly 007,
-2026-09-14, a real live near-miss). Fixed with a THIRD update channel,
-`ClimbCondition.update_emergency(snapshot, now)`, called unconditionally by
-`BehaviorTreeHandler.tick()` before `tree.tick()` — the same "perceive
-before select" ordering `BoundaryPerceptionHandler` uses for boundary
-readings — so the flag is current regardless of which leaf wins selection.
-`__call__` still recomputes it inline as a fallback when nothing called this
-first (every direct-call test site), so the split is behavior-preserving
-outside the one gap it closes.
-
-| Leaf | Condition | Actuation |
-|---|---|---|
-| Idle | not in GAME_BATTLE | none — other states own the keys |
-| RespawnWait | respawn overlay detected | none |
-| Eject | debounced missiles-empty verdict | `eject_and_dive` (ADR 069) |
-| MissileEvade | incoming detected, sticky while the hold runs | `missile_evade_mode` (ADR 070) |
-| BoundaryTurn *(opt-in)* | aircraft approaching the map edge (hue-based boundary detector), release hysteresis on distance recovered; yields to Climb's emergency band | banked turn away from the edge (ADR 107) |
-| Evade | health threshold — unset, selection-only | none (uncalibrated; `ConditionTactic` never gets a `start_fn`) |
-| Disengage | all rings empty 30 s (MinimumHold) | `disengage_roll_right` |
-| Climb *(opt-in)* | altitude below the emergency band, or predicted time-to-ground short, or (ADR 075) armed sustain band while missiles remain. Terrain ahead (Design 001) is computed and logged but in shadow, so it does not select | `climb_mode` (ADR 073/086/075); the hard emergency also flies inside a pursuit (ADR 148) |
-| Engage | any minimap ring occupied | ring-engage geometry (`engage_nav.py`) |
-| Regroup *(opt-in)* | friendly icons visible and no enemy (ADR 028 rev 4) | steer to the aggregate friendly centroid |
-| AttackSupport | always | fallback |
-
-**Why Regroup exists.** The enemy rings are empty for ~57% of battle ticks, and
-the navigator issued no command on those — the aircraft held its heading until
-it left the arena. Friendly and objective icons mark where the battle is when no
-enemy renders, and the two signals are complementary in practice. It sits below
-Engage (a real target always wins) and above AttackSupport (which is `always`,
-so anything below it is unreachable).
-
-**Why BoundaryTurn sits above Evade rather than at the very top.** It is
-still below Eject and MissileEvade — a missile in the air or an empty rack
-outranks a boundary the aircraft has not crossed yet — but it must preempt
-ordinary Engage/Disengage/Climb geometry, or the aircraft flies out of the
-arena mid-turn.
-
-Actuating tactics self-terminate in their own Controller threads (clear timers, budgets, caps) — `ConditionTactic.terminate` is deliberately a no-op so selector churn cannot abort a manoeuvre mid-flight. Tactics that share keys (eject and evade both own AFTERBURNER) are excluded both by selector priority **and** a runtime yield check (ADR 070 d11), because priority orders selections, not thread lifetimes. Cruise Afterburner (below) shares the same key by a deliberately opposite rule — see there for why. `Controller._may_hold_key(key, requester)` (ADR 139 D4) is the one named point all five AFTERBURNER_KEY/AIRBRAKE_KEY holders (cruise, climb, missile evade, afterburner evade, eject) go through — a consolidation of five previously-independent inline conditions, not a new arbitration policy: each requester's check today reproduces exactly what its own call site did before D4.
-
----
-
-### Cruise Afterburner (ADR 134, active)
-
-Tree-independent by design: `Controller.note_afterburner_cruise()` is called
-once per tick from `tick_handlers.py`, next to `note_incoming()`, rather than
-being a Selector leaf. A leaf inserted at the bottom of the priority order
-above would almost never tick — `AttackSupport` is the `always`-true fallback
-just above it — and cruise doesn't need exclusive tree control anyway, since
-it only ever touches one key.
-
-**Hysteresis, not one threshold.** Holds afterburner from wherever fuel is
-down to `min_fuel_pct` (40%), then waits for a real recharge up to
-`rearm_fuel_pct` (90%) before holding again — not "re-arm the moment fuel
-ticks back above the floor," which was tried first and produced a rapid
-shallow oscillation that barely left the floor. `confirm_reads` debounces the
-*release* against a single noisy OCR read; no debounce is needed on the
-*engage* side.
-
-**Overrides climb, missile evade and eject rather than deferring to them —
-this is the deliberately opposite rule from the rest of the tree.** Each of
-those already toggles `AFTERBURNER_KEY` on its own schedule (its own fuel
-floor, its own gating), so an earlier design that skipped cruise whenever
-`is_climbing()` / `is_ejecting()` / etc. was true left gaps where fuel sat
-near-full unused during those tactics' own non-afterburner phases — measured
-live, fuel read 100% for roughly a third of one session because Climb kept
-re-selecting near the ground and blocking cruise even while Climb itself
-wasn't holding the key. Cruise now re-asserts the press **every tick** it may
-hold (not just on the engage/release edge), which is what lets it win the key
-back within one tick of any of those subsystems releasing it — a harmless
-repeat press when the key is already down. The one deliberate, named
-trade-off: this also means cruise can now put the key back within a tick of
-eject's own dive-descent controller (ADR 069) deliberately cutting it — an
-accepted cost, not an oversight, and worth watching if eject descents ever
-look off.
-
-It only operates inside `GAME_BATTLE` or `GAME_BATTLE_EJECT` (eject is a
-genuine flight-command state, not one where wingman should stand down), while
-a mission is running, and outside manual takeover
-(`_manual_takeover_active()`, SAF-001) — none of which are tactic state; all
-of them mean "wingman is not commanding flight input right now" rather than
-"a tactic more important than cruise is running." The manual-takeover and
-climb-emergency checks specifically are `_may_hold_key(AFTERBURNER_KEY,
-requester="cruise")` (ADR 139 D4) — cruise remains the only one of the five
-requesters that actually yields to either.
-
-Live-soaked 8h57m, 92 missions, 267 eject sequences: 916 engage/release
-cycles, exactly balanced, zero stuck keys. Whether the extra speed helps or
-hurts survival — the reason it was built — is still an open question, the
-same way ADR 128's afterburner-during-alert hold is; this soak validated the
-mechanism runs cleanly, not the outcome.
-
----
-
-### Flight-input precedence (CR-018-12)
-
-Three authorities decide flight input: the behavior tree, the per-tick reflexes that
-run outside it, and the mission threads' own control loops. This section is the one
-place their precedence is written down, per contested key or axis. Each writer is
-named by the owner it passes to the Actuator (CR-018-09), so the log's
-`Actuator: <owner> released <key> while <owner> held it` lines map straight onto it.
-
-**Rule:** a new writer of flight input outside the tree gets a row here in the same
-change. `tests/test_flight_precedence.py` fails when the code presses a key under an
-owner this section does not name.
-
-Everywhere, first: during a manual takeover (SAF-001) `_execute_key_press` refuses
-every key but flares, and `release_for_manual_takeover()` stops every writer through
-the registry (CR-018-10). Writers that press through `_climb_key` have no refusal of
-their own at press time unless the table says so.
-
-**Tree selection order** (`make tree`): Idle, RespawnWait, Eject, MissileEvade,
-BoundaryTurn, Evade, Disengage, Climb, Engage, Regroup, AttackSupport. An earlier
-child wins selection; the entry guards below also stop a tactic that is started
-directly rather than selected.
-
-**Throttle, `AFTERBURNER_KEY`.** Leased since CR-018-09 Phase 2 (ADR 151): a release
-lifts the key only when no remaining holder may hold it, and "Yields to" below is
-`Controller._THROTTLE_YIELDS`, which the leases and `_may_hold_key` both read. Cruise
-and stall prevention still re-press every tick, which now only renews their lease.
-
-| Owner | Kind | Yields to | Holds over | How it wins | Source |
-|---|---|---|---|---|---|
-| `stall_prevention` | per-tick reflex | manual takeover | everything, including the emergency airbrake | re-press every tick | operator directive, Phase 1 |
-| `cruise` | per-tick reflex | manual takeover, the emergency climb's airbrake, the approach brake (paused, not ended: it re-presses on the first tick after the brake lets go) | climb, missile evade, eject | re-press every tick | ADR 134 D9, ADR 159, Code Review 019 cycle 9 |
-| `evade` (afterburner evade) | per-tick reflex | manual takeover, the emergency climb's airbrake | climb | re-press every 1 s | ADR 128 D7, D8, ADR 159 |
-| `climb` | tactic hold | stops on its stop event; an emergency in a steep dive swaps it for the airbrake | nothing | presses at start, emergency or not; a hard emergency first ends a flying missile evade and waits for its release | ADR 073, ADR 159, ADR 163 D5 |
-| `missile_evade` | tactic hold; inside a pursuit started by the pursuit on an alert, for the trial's evade arm; does not start while a hard-emergency climb flies | eject (ADR 070 d11), a hard-emergency climb (ADR 163 D5) | nothing | presses at start | ADR 070, ADR 075, ADR 163 |
-| `eject_and_dive` | eject sequence | nothing | nothing; its descent control cuts the burner | presses at phase start | ADR 056, ADR 134 D9 |
-| `rearm_climb` | pursuit hold, `pursuit_mode.resupply_priority.rearm_climb_s` after a rearm | manual takeover, the emergency climb's airbrake | nothing; it adds its lease to whoever else holds | presses at the first count that shows the rearm, re-presses every steering tick | operator, 2026-10-13 |
-| `turn_burner` | pursuit hold in a `pursuit_mode.turn_brake` brake round, while the aim point (the lead ring or the marker) is `on_err` or more off the crosshair with the target under `max_km` and a fresh speed under `burner_below_kph` | manual takeover, the emergency climb's airbrake, any airbrake holder (the approach, closing or turn brake) | nothing; it adds its lease to whoever else holds | re-presses every steering tick, gives the lease back on the first tick the turn no longer wants it | operator, 2026-11-21; Design 021 |
-
-**Airbrake, `AIRBRAKE_KEY`.**
-
-| Owner | Kind | Yields to | Holds over | Source |
-|---|---|---|---|---|
-| `stall_prevention` | per-tick reflex | manual takeover | the emergency airbrake: releases it | operator directive |
-| `climb_emergency` | climb hold, emergency only, and only while the flight path is steeper than `climb.emergency_airbrake_below_deg` (-40) or, in any dive, while the speed is at or above `climb.emergency_airbrake_above_kph` (900) until it is down to `emergency_airbrake_release_kph` (750): otherwise it is released and the nose-up carries the afterburner; a missing angle keeps the current state, and a hold that starts with none does not brake | stall prevention | cruise and the afterburner evade, which yield to it | ADR 137, ADR 159 (amendment 1) |
-| `approach_brake` | pursuit hold while a resupply marker, control point or crown has the steering (`approach_brake.resupply`, `control_point`, `crown`), or with none steering in a dive of `dive_path_deg` (-10) or steeper under `dive_below_m` (3,000 m; `approach_brake.dive`, cycle 27): a fresh speed reading above `approach_brake.cap_kph` starts a dose of (reading - `target_kph`) / `decel_kph_s` seconds, at most `max_dose_s` | manual takeover, any climb (the emergency climb takes the key and releases it), an eject, a missile evade or the afterburner evade, the rearm climb-out, the marker losing the steering | cruise, which pauses for it | Code Review 019 cycles 9 and 27, operator 2026-10-15 |
-
-**Pitch, `NOSE_UP_KEY` and `NOSE_DOWN_KEY`.**
-
-| Owner | Kind | Yields to | Source |
-|---|---|---|---|
-| `eject_and_dive` | eject sequence | nothing; every tactic below refuses to start during an eject | ADR 056, ADR 070 d11 |
-| `missile_evade` | tactic hold (the pitch_down variant) | eject, a hard-emergency climb | ADR 070 d13, ADR 163 D5 |
-| `boundary` | tactic hold | eject, missile evade, the turn guard (ADR 132) | ADR 107 |
-| `climb` | tactic hold | eject, missile evade unless a hard emergency, which ends the evade once nothing else refuses the climb; a running pursuit unless `pursuit_mode.dive_safety`; a hard emergency inside a pursuit flies through and the pursuit yields (`pursuit_mode.crash_recovery`), until a fresh flight path is level or climbing, capped by `recovery_max_s` | ADR 073, ADR 148, ADR 163 D5 |
-| `spawn_guard` | tactic hold from death to hand-off | a running climb hold, which owns the pitch key | ADR 076 |
-| `tracking_pitch` | pursuit tracking hold | stopped with the mission on cancel; released while the dive recovery, the missile evade or the flare roll flies the pursuit | HLDD 005, ADR 148, ADR 163, ADR 164 |
-| mission steps (`nose_up`, `nose_down` verbs) | mission scripts | refused in manual; a mission cancel | ADR 144 |
-
-**Roll, `ROLL_LEFT_KEY` and `ROLL_RIGHT_KEY`.**
-
-| Owner | Kind | Yields to | Source |
-|---|---|---|---|
-| `missile_evade` | tactic hold; inside a pursuit started by the pursuit on an alert | eject, a hard-emergency climb | ADR 070, ADR 163 |
-| `flare_roll` | roll-right from every alert edge (the flare handler) until `missile_evade.flare_roll_after_s` after the burst's last flare, extended by each burst, capped by `flare_roll_max_s`; in GAME_BATTLE and GAME_BATTLE_EJECT, whether or not the missile evade flies | manual takeover, an eject, a hard-emergency climb, takeover and shutdown | FR-011, ADR 164 |
-| `boundary` | tactic hold | eject, missile evade, the turn guard | ADR 107, ADR 132 |
-| `disengage_roll` | tactic hold | takeover and shutdown only (not a mission cancel), the turn guard | SAF-001 2026-09-09 |
-| `tracking_roll` | pursuit tracking hold | stopped with the mission on cancel; released while the dive recovery, the missile evade or the flare roll flies the pursuit | HLDD 005, ADR 148, ADR 163, ADR 164 |
-| mission steps (roll verbs) | mission scripts | refused in manual; the turn guard; a mission cancel | ADR 132 |
-
-**Yaw, `YAW_LEFT`.** `missile_evade` only.
-
-**Machine gun, `FIRE_MACHINE_GUN`.** `pursuit_gun` only: the pursuit holds it while
-the tracked target is centred (`pursuit_mode.gun_on_centre`, operator 2026-09-28), or
-while a lead ring of that target is in use, wherever it is (ADR 182).
-It is not flight input, but it is held with the tracking holds and goes up with them
-on a cancel, a takeover and loop exit.
-
-**Active weapon, `FIRE_ACTIVE_WEAPON`.** `pursuit_rockets` holds it while the selected
-weapon's class fires `hold_on_lead` (the rocket pod; `weapon.classes`, ADR 180) and the
-weapon's lead diamond is on the crosshair. While such a weapon is selected
-`fire_active_weapon`, the tap every interval loop calls, presses nothing. Like the gun,
-it is not flight input; it goes up with the tracking holds on a cancel, a takeover and
-loop exit.
-
-This table records the code. The throttle's rows are the Actuator's priority data
-(ADR 151). The pitch keys (2026-10-24) and the roll keys (ADR 163) are leased too, with
-no yields: a release lifts the key only when no other owner still holds it, and their
-owners give the axis up by releasing. The yaw key is not leased; the missile evade is
-its only writer.
-
-### ACS — Autonomy Core System (Design 011, partly built)
-
-ACS is the airframe-independent combat layer. The padlock path (`mission_j20`,
-`search_and_destroy_loop`) fires through the padlock, which works on the J-20.
-Most other jets don't use the padlock. They need boresight: the nose pointed
-at the target. ACS steers the nose from what is on screen, so the same logic
-can fly any fighter. It is
-organised around the kill chain in `WINGMAN_VERSION_DETAILS`: find, fix, track,
-target, engage, assess.
-
-| ACS piece | Where | Status |
-|---|---|---|
-| Jet profile flag | `jet_profile` in config, `AnalyzerSnapshot.has_padlock` (whether the jet uses the padlock to fire) | Read at startup; nothing branches on it yet |
-| Jet detection | `jet_name.py`, `mission_for_jet` (ADR 167, ADR 171) | Live. Reads the lobby label and picks the mission |
-| Target tracking | `tracker.py` (Design 005) | Live. Senses every battle tick; steers only inside a pursuit |
-| Icon-directed search | `icon_steering.py` (Design 015) | Live inside pursuits |
-| Pursuit | `Controller.pursue_and_engage` (Design 015) | Live, `pursuit_mode.enabled: true` |
-| Boresight firing | `start_boresight_engage_loop()` | Live in ACS_MISSION. Fires on a fixed cadence, with no lock confirmation |
-| Assess | `PURSUIT SUMMARY` log line | Logged only; no decision reads it |
-| Weapon-lock confirmation | Design 011 `ToneWait` and `LockConfirmed` | Not built: no lock-indicator detector exists |
-| `BoresightEngage` tree leaf, chosen by `has_padlock` | Design 011 | Not built |
-| Event-driven target priority; waypoint and objective selection | Design 011 | Not built |
-
-**How ACS is reached today.** The pursuit starts in two places:
-
-- the missiles-empty response, on any mission;
-- the hand-off at the end of ACS_MISSION's script.
-
-Design 011's end state selects the engagement tactic from the jet profile
-inside the behavior tree. How jet-specific actions such as a cloak or a wing
-sweep fit into that is not designed yet; the per-jet missions that had them
-were removed (ADR 160).
-
-**Normal battle measures, it does not steer.** In `GAME_BATTLE`,
-`tracking.actuate` is `false` and the minimap navigation steers.
-`tracking.battle_priority_shadow` logs a `BATTLEPRI:` line for each navigation
-roll, recording what a lock, or failing that a ring icon, would have steered
-instead. This is the shadow stage for letting a lock or icon override the
-navigation in normal battle (Design 015, normal-battle priority).
-
-#### Pursuit (Design 015)
-
-`pursue_and_engage` chases with both tracking axes. It is not a separate FSM
-state. It enters `GAME_BATTLE_EJECT` through the same `eject_started` trigger
-as `eject_and_dive`, so every gate on that state applies to both.
-`AmmoEventsHandler.fire_eject()` is the single branch point between them.
-
-One daemon thread (`_pursuing_thread`) steers every `steer_interval_s`
-(0.1 s). Every `engage_interval_s` (0.3 s) it also reads ammo, fires and
-renders the HUD. Each steering tick runs `TargetTracker.update()` and picks one
-rung, in priority order (`_icon_rung`):
-
-| Rung | When | Pitch and roll |
-|---|---|---|
-| `recovery` | an ADR 148 dive recovery owns the airframe | the recovery's |
-| `track` | the tracker has a labelled target | roll and pitch onto the target |
-| `wait` | inside the resume delay after losing a lock | neutral |
-| `icon` | an icon score axis is active | the icon law below |
-| `hold` | an icon was seen within `blind_search_after_s` | wings level |
-| `blind` | none of the above | search roll towards the last known side, with look-down taps |
-
-**The icon law** (`IconPoints.intent`). The game's off-screen enemy arrows sit
-on a fixed ring around the screen centre, so each one gives a direction but not
-a distance. Each scan adds the direction to fading turn and pitch scores, and
-each axis switches on and off with hysteresis. A score below the horizon
-pushes with the wings level. One on or above it banks towards the enemy and
-pulls, since a bank without a pull does not turn the flight path (ADR 101).
-The push is withheld below `push_floor_m` and without a fresh altitude and
-flight-path angle.
-
-**The pursuit owns the airframe, except for a predicted crash.** With
-`dive_safety` off (shipped), `climb_mode` refuses the floor and sustain climbs
-and `_climb_exit_push` presses nothing while a pursuit flies. At start, the
-pursuit stops a running boundary turn or climb. The keyboard library keeps one
-state per key, not one per tactic, so another tactic's key release would
-otherwise drop a key the pursuit is holding.
-
-**Crash recovery (ADR 148, `pursuit_mode.crash_recovery`, shipped on).** The
-tree's hard emergency (time to ground from altitude over descent rate) still
-starts `climb_mode(emergency=True)` inside a pursuit. The hold flies through
-`GAME_BATTLE_EJECT`, sets the `recovery` rung so the pursuit, the resupply
-search and its look-down taps write neither axis, pulls up on the afterburner
-(the airbrake only while the path is steeper than
-`climb.emergency_airbrake_below_deg`, ADR 159), and hands back at the first
-fresh flight-path angle at or above level, whatever the tree's lagging altitude mean still says. The same
-rule stops a recovery from starting on a level or climbing path.
-`recovery_max_s` caps it.
-
-The recovery executes only after the target or the resupply disappears (operator,
-2026-10-08, `pursuit_mode.crash_recovery_clear_view_s`, shipped at 1.0). Each
-steering cycle the pursuit reports what it is flying at and can see: its target,
-the resupply marker when the resupply has the steering, or a control point or
-the crown when its marker has the steering (2026-10-12). The recovery does
-not start until none has been in view for that long, and a recovery that is
-flying hands back when one comes into view. Evidence and the cost:
-[Action Item 002](action-item/002-emergency-climb-abandons-resupply.md).
-
-**Resupply priority (ADR 152, Draft, actuated).** The pursuit counts confirmed
-missiles spent per rack. From two spent, a yellow resupply marker in the
-acquisition region competes with a visible target for the steering; with every
-rack empty the pursuit is in resupply mode: firing stops, targets are ignored,
-and it steers at the marker, or by the resupply pin on the indicator ring, or
-flies the search when neither is in view. A confirmed rearm ends it with a
-short nose-up hold (`rearm_climb_s`) and ordinary pursuit resumes.
-
-**Priority target (operator, 2026-10-09, `pursuit_mode.priority_target`,
-actuated).** The crown objective, which the game marks as it marks the
-resupply point: a yellow disc with a crown when it is in view, a crown pin on
-the indicator ring when it is not (`wingman/priority_target.py`). The marker is
-flown at as the resupply marker is, unless the resupply has the steering or a
-visible target is nearer the screen centre. The pin feeds the icon law in place
-of the red icons while the tracker has no target. With every rack empty the
-priority target is not looked for. Design 015, "Priority target", has the
-measurements.
-
-**Air superiority (operator, 2026-10-09, `pursuit_mode.air_superiority`,
-actuated).** The control points A, B and C while the enemy holds them: a red
-disc with the letter in view, a red pin on the indicator ring off screen
-(`wingman/air_superiority.py`). They go through the priority target's place in
-the steering (`Controller._scan_marked_objective`). A disc in view comes before
-any pin, and of several discs the largest, which is the nearest, is flown at. A
-point that is taken turns blue and is no longer found, which leaves the next
-red one. Design 015, "Air superiority".
-
-**The objectives flown through (operator, 2026-10-09,
-`wingman/objective_tally.py`).** The pursuit counts the air superiority points,
-resupply points and priority targets it flew through. The Wingman Session
-Summary prints the session's totals at exit
-(`Controller.objective_session_counts()` handed to
-`MissionStatsTracker.print_summary`); the operator asked for the totals there
-and nothing printed per round. At the round's end the main loop calls
-`Controller.log_round_objectives()`, which closes the round's count and logs
-its `ROUND OBJECTIVES` line at DEBUG. Nothing reads the score bar. A control
-point counts when its marker was followed, reached
-`pursuit_mode.objective_tally.near_px` across, and was then gone (operator,
-the same day). The crown counts when its marker was followed, was at least
-`near_px` across and within `pursuit_mode.objective_tally.centre_px` of the
-screen centre when last seen, and was then gone. The resupply point counts
-when the pursuit confirms a rearm from the ammo count, and by nothing else.
-Design 015, "Objectives flown through".
-
-**Termination (Design 015 D3).** When `pursuit_max_duration_s` elapses
-(shipped `0`, meaning no cap), the pursuit falls through to `eject_and_dive`.
-A confirmed-empty secondary weapon does the same only while
-`resupply_priority.actuate` is off; with it on (shipped), the empty pursuit
-stays in resupply mode instead. A respawn, manual takeover or shutdown
-(`_eject_stop`) stops it at once with no fall-through.
-
----
-
-## Game State Machine
-
-Nine states managed by the `transitions` library inside `GameStateAnalyzer`. All trigger calls go through `_trigger()`, which mutates state under `_state_lock` and defers external side effects until after the lock is released. `ignore_invalid_triggers=False` — invalid transitions raise `MachineError` immediately. See [ADR 025](adr/025-formalise-game-state-machine.md); `GAME_UNKNOWN` startup classification is ADR 042, `GAME_BATTLE_EJECT` is ADR 056.
-
-The diagram below is generated from the transition table in `wingman/state.py` (`make fsm`); `tests/test_fsm_table.py` fails if it drifts. The hand-drawn version it replaced was missing seven transitions (CR-018-14).
+| GAME_UNKNOWN | Startup, or lost. Wingman reads the screen until it recognises the lobby, a battle or the end screens ([ADR 042]). |
+| GAME_LOBBY | The lobby. The quick-scan finds PLAY or READY, and the controller clicks it. |
+| GAME_WAITING | PLAY has been clicked. Waiting for matchmaking to show CANCEL. |
+| GAME_STARTING | Matchmaking, then the match loading. Ends when the HUD shows ([ADR 189]). |
+| GAME_STARTING_STALLED | The start timed out after 150 s. The screen is reclassified through GAME_UNKNOWN. |
+| GAME_BATTLE | In a match, flying a mission. |
+| GAME_BATTLE_EJECT | The pursuit, or the eject dive, owns the aircraft. Both enter it through `eject_started`. The name comes from its first use ([ADR 056]); today it nearly always means an ACS pursuit is flying. |
+| GAME_BATTLE_MANUAL | The operator is flying ([SAF-001]). |
+| GAME_END_B | The end-of-round screens. |
+
+The diagram is generated from the transition table in `wingman/state.py` by
+`make fsm`. `tests/test_fsm_table.py` fails if it drifts.
 
 <!-- BEGIN GENERATED: make fsm -->
 ```mermaid
@@ -738,429 +367,1116 @@ stateDiagram-v2
 ```
 <!-- END GENERATED: make fsm -->
 
-`GAME_UNKNOWN` is both the boot state and the stall-recovery state: the startup classifier scans lobby/battle crops until one matches (ADR 042), and `GAME_STARTING_STALLED` re-enters it after a hold so live screen state can re-route the FSM.
+**How a transition happens.**
 
-**FSM callbacks wired by `main.py`:**
+- The machine is built with the `transitions` library from `FSM_TRANSITIONS`
+  ([ADR 025]). Every trigger goes through `GameStateAnalyzer._trigger()`,
+  under `_state_lock`.
+- A trigger that is not valid from the current state is logged as a warning
+  and ignored. The machine is built with `ignore_invalid_triggers=False`, and
+  `_trigger` catches the `MachineError`.
+- The `on_enter_*` hooks are analyzer methods. They do not call the
+  controller. They emit a `GameEvent`, which is delivered after the lock is
+  released (CR-019-03) to the subscribers that `main.py` registers.
+- Each transition is also put on the `TransitionQueue`, which the main loop
+  drains in order every tick (step 5 of the tick).
 
-| Hook | Action |
-|---|---|
-| `on_enter_GAME_LOBBY` | `ctrl.cancel_mission()`; clear health window and ceiling |
-| `on_enter_GAME_STARTING` | `ctrl._start_game_starting_loop()` |
-| `on_enter_GAME_BATTLE` | Clear health window + ceiling; set `alive_event` if health already ≥ 1 |
-| `on_enter_GAME_BATTLE_MANUAL` | `ctrl.cancel_mission()`; suppress auto-restart |
-
-**OCR gating by state** — only crops listed here are scanned on each frame:
-
-| State | Crops scanned |
-|---|---|
-| `GAME_BATTLE` | `respawn`, `incoming`, `click_to`, `HEALTH`, `AMMO_FLARES`, `AMMO_MISSILE`, `ENEMY_CLOSE_BY` |
-| `GAME_BATTLE_MANUAL` | `respawn`, `incoming`, `click_to`, `HEALTH`, `AMMO_FLARES`, `AMMO_MISSILE`, `ENEMY_CLOSE_BY` |
-| `GAME_END_B` | `click_to`, `FINAL_CONTINUE` |
-| `GAME_LOBBY` | `PLAY`, `READY`, `UNREADY`, `CANCEL`, `CREATION_FAILED`, `INSPECT`, `INVITED`, `REVEAL_ALL`, `TAP_HERE_TO_CONTINUE`, `UNLOCK_CLOSE`, `FINAL_CONTINUE`, `SILVER` |
-| `GAME_WAITING` | `PLAY`, `READY`, `CANCEL` |
-| `GAME_STARTING` / `GAME_STARTING_STALLED` | `good_luck` |
-
----
-
-## Respawn Recovery State Machine
-
-Respawn handling is **dual-sensor** (ADR 064) with a **single health-gated restart path** (ADR 059/061):
-
-- **Overlay OCR** detects the RESPAWN screen (recall ~92%). While the overlay is up, the mission lock is released and the FSM waits.
-- **Health-evidence fallback** covers OCR misses: a death mark (confirmed-zero read = strong tier; digits absent = weak tier, valid only in plain `GAME_BATTLE`) followed by a dead→alive transition fires the respawn plumbing, standing down when OCR owns the episode.
-- **The restart itself is gated on health returning**, never on the overlay clearing: the alive transition is a one-shot event with an explicit disposition for every FSM state (restart in battle, terminate-eject in `GAME_BATTLE_EJECT` after an observed death, consume elsewhere) — it is never consumed silently.
-
-Restart requires a short respawn-clear stability window so flapping OCR cannot relaunch into a still-open respawn screen.
+| GameEvent | Emitted when | Subscribers |
+|---|---|---|
+| CANCEL_MISSION | entering GAME_LOBBY or GAME_BATTLE_MANUAL | `Controller.cancel_mission` |
+| START_GAME_STARTING_LOOP | entering GAME_STARTING | the game-starting loop |
+| LOBBY_PLAY_CLICK | the quick-scan reads PLAY or READY | the controller, which clicks it; the jet-name read |
+| MANUAL_TAKEOVER | entering GAME_BATTLE_MANUAL | `Controller.release_for_manual_takeover` |
+| LOBBY_POPUP_CLICK, LOBBY_POPUP_ABSENT | a popup is seen, or seen to be gone | the popup handler; the unknown-state archive |
+| STALL_RECOVERY_ACTION, LOBBY_STALL | a stall screen to act on | the stall handler ([ADR 084]); the unknown-state archive |
+| FSM_TRANSITION | every transition | the mission statistics; the replay and capture test lanes |
+| RESPAWN_DETECTED | a respawn is detected | the live-capture test lane |
 
 ---
 
-## Threading Model
+## Deciding what to fly
 
-```mermaid
-flowchart TD
-    MT["Main Thread\nmain.py loop"]
-    MT --> TP["ThreadPoolExecutor\n13 workers — parallel OCR per crop"]
-    TP --> W0["Worker N: crop OCR\nthread-local EasyOCR reader"]
-    MT --> BOCT["Background OCR Thread\ndaemon — continuous perception in GAME_BATTLE / BATTLE_MANUAL"]
-    MT --> LQST["Lobby Quick-Scan Thread\ndaemon — lobby and waiting popup and play detection"]
-    MT --> GST["Game-Starting Loop Thread\ndaemon — active during GAME_STARTING / STALLED"]
-    MT --> MRT["Mission Runner Thread\ndaemon — guarded by _mission_lock"]
-    MRT --> PLT["Padlock Loop Thread\ndaemon — active during mission"]
-    MRT --> WFT["Weapon Fire Loop Thread\ndaemon — active during mission"]
-    MRT --> BFT["Boresight Fire Loop Thread\ndaemon — ACS fire loop with no padlock"]
-    MT --> PUT["Pursuit Loop Thread\ndaemon — ACS two-axis chase in GAME_BATTLE_EJECT"]
-    MT --> EDT["Eject-and-Dive Thread\ndaemon — closed-loop descent on missiles empty"]
-    MT --> MET["Missile-Evade Hold Thread\ndaemon — three-key hold with clear timer"]
-    MT --> DGT["Disengage Roll Thread\ndaemon — timed roll on enemy absence"]
-    MT --> FBT["Flare Burst Thread\ndaemon — fire-and-forget on INCOMING"]
-    MT --> HLT["Hotkey Listener Thread\nXRecord on Linux — always running"]
-```
+Three authorities decide flight: the mission threads (the pursuit among them),
+the behavior tree, and the reflexes that run beside the tree. The Actuator
+settles which of them holds a key, and
+[Flight-input precedence](#flight-input-precedence-cr-018-12) lists every case.
 
-All worker threads are `daemon=True` and stoppable via `threading.Event`. `analyzer.cleanup()` sets the stop events, then shuts down the `ThreadPoolExecutor`. `controller.cleanup()` stops the eject and evade threads (joining briefly so their `finally` blocks release keys), then **unconditionally releases every injectable key** — XTest key state lives in the X server and survives the process, so a key left held would auto-repeat into the focused window forever (SAF-007) — and finally deregisters hooks. Both are called from the main thread's `finally` block; SIGTERM is routed through the same path.
+### Missions
 
-Long-running daemon threads are stoppable via `threading.Event` — no bare `while True: time.sleep()` loops. See [CLAUDE.md](../CLAUDE.md) and [ADR 022](adr/022-concurrency-safety-patterns.md).
+The jet picks the mission ([ADR 171]). At launch `mission_for_jet` matches the
+jet's name, read in the lobby ([ADR 167]), against `jet_profile.profiles`. A jet
+with no profile flies `mission.default_mission`, which is `acs`. The J-20's
+profile names `j20`, but its mission trial sends every J-20 round to acs
+(`j20_mission.acs_share: 1.0`). As shipped, every round flies `mission_acs`.
 
----
+A mission is launched when the match starts (by the game-starting loop, once
+the HUD shows), by the Home hotkey, and after a respawn
+(`restart_last_mission`). The `o` hotkey starts `mission_acs` at once.
 
-## Unattended Mode
+**`mission_acs`** ([ADR 144], [ADR 147], [ADR 160]; the spec is
+[docs/missions/acs.md](missions/acs.md)). Once per life:
 
-Activated by pressing `M` or setting `unattended_mode: true` in config. When active, `GAME_LOBBY` entry automatically calls `start_auto_mission()`.
+1. Watch for a target for 2 s before climbing ([ADR 191]).
+2. Climb to 3,000 m (`acs_mission.climb_alt_m`), unless the round's start-climb
+   trial arm finds the level path clear ([ADR 204]).
+3. Set the nose to -10° (`nose_angle_deg`).
+4. Hand over to the pursuit, which fires `eject_started`. A target seen during
+   the climb hands over early (`yield_to_target`).
+
+The boresight fire loop taps the weapon until the hand-off. acs never presses
+the padlock key.
+
+**`mission_j20`** ([ADR 171]; [docs/missions/j20.md](missions/j20.md)). Search
+and destroy through the padlock: the padlock loop and the weapon loop run until
+the primary rack is empty. Then the pursuit descends to 4,000 m, attacks as
+ACS, rearms and climbs back to `resume_alt_m`, and the search resumes.
+
+### Behavior Tree
+
+A py-trees priority selector ([ADR 024]), ticked once per main-loop tick by
+`BehaviorTreeHandler`. The first leaf whose condition holds is selected. Leaves
+read only the frozen `AnalyzerSnapshot`. The order is the `_PRIORITY_ORDER`
+tuple in `behavior_tree.py` ([ADR 139]):
 
 ```mermaid
 flowchart LR
-    GB[GAME_BATTLE] -->|click_to_detected| GE[GAME_END_B]
-    GE -->|continue_clicked| GL[GAME_LOBBY]
-    GL -->|unattended: start_auto_mission| GW[GAME_WAITING]
-    GW -->|cancel_detected| GS[GAME_STARTING]
-    GS -->|good_luck_detected then 13s wait| GB
+  n1[Idle] --> n2[RespawnWait]
+  n2 --> n3[Eject]
+  n3 --> n4[MissileEvade]
+  n4 --> n5[TerrainTurn]
+  n5 --> n6[BoundaryTurn]
+  n6 --> n7[Evade]
+  n7 --> n8[Disengage]
+  n8 --> n9[Climb]
+  n9 --> n10[Engage]
+  n10 --> n11[Regroup]
+  n11 --> n12[AttackSupport]
 ```
+
+| Leaf | Selected when | Flies |
+|---|---|---|
+| Idle | the state is not GAME_BATTLE. In GAME_BATTLE_EJECT the pursuit owns the aircraft, and only Climb's emergency gets past Idle. | nothing |
+| RespawnWait | the respawn screen shows | nothing |
+| Eject | the missile rack is confirmed empty | `AmmoEventsHandler.fire_eject()`: the pursuit, or `eject_and_dive` with the pursuit off |
+| MissileEvade | an incoming warning | `missile_evade_mode` ([ADR 070]): the afterburner, `l` and the barrel roll, until the warning has been clear for `clear_seconds`, at most about 6 s |
+| TerrainTurn | the terrain service chose a left or right turn (the map arm, [ADR 174]) | a banked turn through `boundary_turn_mode`, held at least 2 s. Built only in live runs. |
+| BoundaryTurn | the aircraft is near the arena's edge ([ADR 107]) | a banked turn away from the edge |
+| Evade | a health threshold, which is not set, so it is never selected | nothing |
+| Disengage | no enemy on the minimap for 30 s | `disengage_roll_right` |
+| Climb | below the altitude floor, in the low-altitude emergency band, a predicted ground impact, or in the sustain band while armed | `climb_mode` ([ADR 073]) |
+| Engage | an enemy ring on the minimap | ring-engage rolls (`engage_nav.py`, [ADR 028]) |
+| Regroup | friendlies in view and no enemy | rolls toward the friendlies |
+| AttackSupport | always: the fallback | a seek to the arena's centre, in shadow |
+
+**Climb's numbers.** The hard floor is 4,000 m (`behavior_tree.climb.alt_floor_m`).
+acs flies its own 3,000 m floor and no sustain band ([ADR 147]). The sustain
+band, while missiles remain, starts below 4,000 m and ends above 5,000 m. The
+low-altitude emergency band starts below 500 m and ends above 1,000 m. Four
+other sources also start the emergency climb:
+
+- the time to ground ([ADR 086]);
+- the lowest point a pull-out would reach (`pullout.py`);
+- two terrain warnings that agree (`warning_agreement.py`);
+- in the map arm, the terrain service's warning ([ADR 174]).
+
+**Notes.**
+
+- **Selection is not ownership.** Tactics run on their own threads and end on
+  their own clocks. `ConditionTactic.terminate` does nothing, so churn in the
+  selection cannot cut a manoeuvre short. Tactics that share a key are kept
+  apart by entry guards and by the Actuator's leases, not by the tree.
+- **`make tree` leaves out TerrainTurn.** It prints the selection-only build,
+  which has no actuators. TerrainTurn is built only where it can fly, so that
+  it never takes the selection from the leaf below and then flies nothing.
+- **The climb emergency is worked out before selection**, every tick,
+  whichever leaf wins, and pushed into a running climb hold ([ADR 148],
+  [Anomaly 007]).
+- **The navigator still rolls during a climb.** Climb owns pitch. While Climb
+  is selected, Engage's navigator corrects the heading with roll only
+  ([ADR 028], revision 5).
+- **The navigator flies only in GAME_BATTLE with a mission running.** Engage,
+  Regroup, AttackSupport and the roll during a climb check this before they
+  press anything ([SAF-001]).
+- **Engage holds its course in the J-20's padlock view** until the padlock
+  camera is confirmed off ([ADR 171]).
+
+### Reflexes outside the tree
+
+These run every tick, or on an event, whichever leaf is selected:
+
+| Reflex | Trigger | Keys | Source |
+|---|---|---|---|
+| Flares | an incoming warning: a burst of 3 presses. A lock warning rolls but drops no flares. The KF-21 drops flares only while its special is greyed out. | space | [ADR 046], [ADR 198], [ADR 201] |
+| Flare roll | every alert | holds `;` until 2 s after the last flare or warning, with a 15 s cap | [FR-011], [ADR 164], [ADR 184], [ADR 185] |
+| Afterburner evade | an incoming warning | `e`, until the warning has been clear for 4 s | [ADR 128] |
+| Cruise afterburner | fuel back up to 90% | `e`, held until fuel is down to 40% | [ADR 134] |
+| Stall prevention | speed under 300 kph | `e`; lets go of the emergency airbrake | [ADR 141] |
+| Spawn guard | from a death to the mission's hand-off | nose up | [ADR 076] |
+| Special weapon, auxiliary feature | the ability's glyph is lit | `q`, `w` | [ADR 173], [ADR 186], [ADR 190] |
+| Respawn restart | health returns after a death | restarts the last mission | [ADR 059], [ADR 064] |
+
+### The pursuit (ACS)
+
+`Controller.pursue_and_engage` ([Design 015]) is where most of a round is
+flown. It runs on its own thread in GAME_BATTLE_EJECT. It steers every
+`steer_interval_s` (0.1 s; about 0.165 s measured). Every `engage_interval_s`
+(0.3 s) it also reads the ammunition, fires and renders the HUD.
+
+Each steering cycle picks one thing to fly at, in this order:
+
+1. **Stand aside** for the dive recovery, the missile evade, a known-air escape
+   ([ADR 214]) or the climb-out after a rearm. The flare roll is not on this
+   list: the chase steers through it ([ADR 193]).
+2. **The J-20's descent** to 4,000 m after its primary rack empties
+   ([ADR 171]).
+3. **Resupply**, when every rack is empty ([ADR 152]). Fly at the marker, else
+   at its pin on the indicator ring, else search. Firing stops and targets are
+   ignored, but a crown in view is still flown at.
+4. **An objective.** The crown in view beats a target ([ADR 194]). A control
+   point, or the resupply marker once 2 missiles are spent, beats a target only
+   when it is nearer the screen's centre. The objective already being flown
+   keeps the steering.
+5. **A target**, aimed by the first of these that shows: an ability's lead
+   diamond ([ADR 186]), a rocket's lead diamond ([ADR 180]), the gun's lead
+   ring ([Design 021]), the target's own marker.
+6. **Search**, with no target. Wait out the resume delay after a lost lock,
+   then steer by the off-screen arrows (the icon law), then hold the wings
+   level for a while after the last arrow, then fly a blind search roll.
+
+**The target hold** ([ADR 181], share 1.0). With a target in view, the chase
+keeps it: no missile evade, crash recovery or terrain turn. Two things break
+the hold. One is a pull-out that would bottom out under 300 m
+(`bypass_holdoff_below_m`, [ADR 192]). The other is the known-air escape
+([ADR 214]).
+
+**Crash recovery** ([ADR 148], `pursuit_mode.crash_recovery`). The tree's
+climb emergency flies through the pursuit. While it pulls up, the pursuit
+writes neither pitch nor roll, and it gets the airframe back at the first
+fresh flight path that is level or climbing. `recovery_max_s` caps it.
+
+A recovery waits until the target, the resupply marker or an objective has been
+out of view for 1 s (`crash_recovery_clear_view_s`). It starts at once, whatever
+is in view, for a pull-out that would bottom out under 300 m ([ADR 192]) or a
+known-air escape ([ADR 214]). On a resupply approach, two agreeing warnings
+also break off the approach, except in the hold-off arm of [ADR 172].
+
+**Weapons.**
+
+- Gun, `a` (`pursuit_gun`): held while the tracked target's lead ring shows
+  ([ADR 182]) or the target is centred, inside the gun's range gate
+  ([ADR 177]).
+- Active weapon, `f`: tapped on a fixed cadence. A weapon whose class fires
+  `hold_on_lead`, such as the rocket pod, is held on its lead diamond instead
+  (`pursuit_rockets`, [ADR 180]).
+- Switch weapon, `g`: pressed when the selected rack reads empty. It is a
+  toggle, so a rack that shows no count once selected presses nothing.
+- Abilities, `q`: chosen by glyph, on any jet ([ADR 186], [ADR 190]).
+
+**How it ends.** A respawn, a takeover or a shutdown stops it at once
+(`_eject_stop`). So do 15 s without a HUD (`no_hud_stop_s`, [ADR 200]). There
+is no time cap (`pursuit_max_duration_s: 0`). It falls through to
+`eject_and_dive` only if a cap is set, or if resupply actuation is off and
+every rack is empty.
+
+`objective_tally.py` counts the objectives flown through. The session summary
+prints the totals, and each round logs a `ROUND OBJECTIVES` line.
+
+### Terrain avoidance
+
+Several sources warn of terrain, at different stages of maturity. A warning
+starts the climb emergency or, in the map arm, a TerrainTurn.
+
+| Source | Module | Status | What it does |
+|---|---|---|---|
+| Time to ground | `telemetry.py`, `behavior_tree.py` | live | altitude over descent rate starts the emergency climb ([ADR 086]) |
+| Pull-out | `pullout.py` | live | the lowest point a pull-out started now would reach ([Design 001], part 2) |
+| Fast pull-out | `fast_pullout.py` | shadow | the same check on each new picture, read by glyph, with a 0.75 s reaction allowance ([ADR 230]) |
+| Warning agreement | `warning_agreement.py` | live | the loom, shape and clear-path warnings agreeing within 1 s, held 3 s |
+| Map warning | `terrain_service.py` ([Design 020]) | trial, share 0.5 | a minimap fix on the map's own heights; the projected path's time to impact starts the climb or a TerrainTurn ([ADR 174]) |
+| Known-good air | `known_air.py` | trial, share 0.5 | on a warning, fly the way out that stays in air flown safely before ([ADR 214]) |
+| Overhangs | `terrain_service.py` | live | the air under an overhang counts as air ([ADR 215]) |
+| Steer guard | `terrain_service.py` | shadow | asks the map before the chase dives or turns ([ADR 176]) |
+| Golden paths | `golden_path.py`, `golden_follow.py`, `map_steer.py` | shadow; following off | safe resupply routes ([Design 017]; [ADR 205], [ADR 206], [ADR 210]) |
+| Loom, shapes, clear path | `terrain_loom.py`, `terrain_shapes.py`, `clear_path.py` | shadow on their own | terrain read from the picture ([Design 001], phase 2) |
+| Depth view | `depth_view.py`, `depth_worker.py` | off | a monocular depth model in a process of its own |
+| Airspace record | `airspace.py` | built offline after each session | where aircraft have flown and lived ([Design 017]) |
+
+Inside a pursuit, a climb for terrain flies as the pursuit's crash recovery,
+with the waits and exceptions described under
+[The pursuit (ACS)](#the-pursuit-acs).
+
+### Per-round trials
+
+`round_trial.py` ([Design 022]) draws each trial's arm once per round, and the
+round's log line carries the tags. An unproven behavior runs in shadow first,
+then as a trial. A trial's share moves to 1 (adopted) or 0 (dropped) once the
+round outcomes show a difference. Round outcomes are noisy, so only arms drawn
+within the same sessions are compared. Once a share is set to 0 or 1 as the
+verdict, the next review cycle removes the trial's draw and the losing arm's
+code, in an ADR that supersedes the trial's ([ADR 227]). The in-pursuit missile
+evade, closed at 0, went that way.
+
+| Trial | Config key | Shipped share | The treatment arm |
+|---|---|---|---|
+| The J-20 flies acs | `j20_mission.acs_share` | 1.0 | J-20 rounds fly `mission_acs` |
+| Skip the start climb | `acs_mission.start_skip_share` | 0.5 as the fallback; `make trial-shares` sets the next share from every session's results ([ADR 211]) | skip the climb when the level path is clear ([ADR 204]) |
+| Map warning | `terrain_service.trial_share` | 0.5, the schema default | the map warning climbs or turns ([ADR 174]) |
+| Known-good air | `terrain_service.known_air.share` | 0.5 | the escape ([ADR 214]) |
+| Resupply hold-off | `behavior_tree.climb.warning_agreement.resupply_holdoff_share` | 0.5 as the fallback; `make trial-shares` sets the next share from every session's score per round ([ADR 221]) | agreeing warnings do not break off a resupply run ([ADR 172]) |
+| Turn brake | `pursuit_mode.turn_brake.share` | 0.5 | the airbrake in a hard turn at gun range, and the burner (`turn_burner`) when the turn is slow |
+| Golden follow | `terrain_service.golden_paths.follow.share` | 0.5 | nothing at present: `follow_paths`, `ring_return` and `ring_descent` are all off ([ADR 206], [ADR 210]) |
+| Lead-ring steering | `pursuit_mode.gun_lead.steer_share` | 1.0 | steer the crosshair onto the lead ring ([ADR 178], [ADR 182]) |
+| Target hold | `pursuit_mode.hold_target.share` | 1.0 | [ADR 181] |
+| Closing brake | `pursuit_mode.closing_brake.share` | 1.0 | brake when closing fast on a near target ([ADR 179]) |
 
 ---
 
-## Display Topology (ADR 098 / ADR 099)
+## Acting on the game
+
+### The Controller
+
+`Controller` (`controller.py`) turns decisions into input. It holds the
+missions and their loops, the pursuit, every held manoeuvre (the climb, the
+evades, the turns, the eject dive), clicks on named crops, the game-starting
+loop and takeover handling. It reads perception only through the Perception
+port. Its settings come from `controller_config.py`, the one place where a
+config block becomes a controller setting.
+
+`input_linux.py` is the Linux back end. It injects keys and clicks with XTest,
+and listens to the operator's keys with XRecord ([ADR 053]). On Windows the
+`keyboard` library does both ([ADR 002]). `pointer_isolation.py` keeps the
+operator's real mouse from moving the nested display's pointer during a click
+([ADR 156]).
+
+### The Actuator
+
+`actuator.py` is the only code that calls the keyboard back end's `press` and
+`release` (CR-018-09). `tests/test_actuator.py` fails if any other module
+does.
+
+- Every press names its owner, so the log can say
+  `Actuator: <owner> released <key> while <owner> held it`.
+- Six keys are leased: the afterburner `e`, nose up `i`, nose down `k`, the
+  bank-and-turn keys `j` and `l`, and the barrel roll `;`. A release lifts a
+  leased key only when no other owner still holds it.
+- Only the afterburner's leases have yields. `Controller._THROTTLE_YIELDS`
+  lists, for each owner, the conditions under which it may not hold the key
+  ([ADR 151]).
+- Every press first passes the press veto ([ADR 224]): in a takeover no key
+  but flares goes down, whichever owner asks, and each refusal is logged at
+  WARNING as `Actuator: refused <owner> pressing <key>`. A release is never
+  vetoed.
+- A focus-gated press then passes `_may_inject`, the focus guard
+  ([ADR 098]). On the nested display the game always has focus.
+- The lease bookkeeping and the backend call are one step under the
+  Actuator's lock, so one owner's release cannot lift a key another owner
+  pressed in between ([ADR 224]).
+
+### Flight-input precedence (CR-018-12)
+
+Three authorities decide flight input: the behavior tree, the reflexes that run
+outside it, and the mission threads' own control loops. This section is the one
+place their precedence is written down, per contested key or axis. Each writer
+is named by the owner it passes to the Actuator, so the log's
+`Actuator: <owner> released <key> while <owner> held it` lines map straight onto
+it.
+
+**Rule:** a new writer of flight input outside the tree gets a row here in the
+same change. `tests/test_flight_precedence.py` fails when the code presses a key
+under an owner this section does not name.
+
+**Everywhere, first.** During a manual takeover ([SAF-001]) the Actuator's
+press veto refuses every key but flares, whoever presses ([ADR 224]), and
+`release_for_manual_takeover()` stops every writer through the registry
+(CR-018-10). `_execute_key_press` and several writers also refuse for
+themselves; the veto is the check a new writer cannot forget.
+
+**Tree selection order:** Idle, RespawnWait, Eject, MissileEvade, TerrainTurn,
+BoundaryTurn, Evade, Disengage, Climb, Engage, Regroup, AttackSupport. An
+earlier leaf wins the selection. The entry guards below also stop a tactic that
+is started directly rather than selected.
+
+**Throttle, `AFTERBURNER_KEY` (`e`).** A release lifts the key only when no
+remaining holder may hold it. "Yields to" is `Controller._THROTTLE_YIELDS`,
+which the leases and `_may_hold_key` both read. Cruise and stall prevention
+press again every tick, which only renews their lease.
+
+| Owner | Kind | Yields to | Holds over | How it wins | Source |
+|---|---|---|---|---|---|
+| `stall_prevention` | per-tick reflex | manual takeover, which the reflex checks itself | everything, the emergency airbrake included | presses every tick | [ADR 141] |
+| `cruise` | per-tick reflex | manual takeover; the emergency climb's airbrake; the approach brake; a climb's burner cut above the jet's speed cap ([ADR 171]). Each is a pause, not an end: it presses again on the first tick after. | climb, missile evade, eject | presses every tick | [ADR 134] D9, [ADR 159], Code Review 019 cycle 9 |
+| `evade` (the afterburner evade) | per-tick reflex | manual takeover, the emergency climb's airbrake | climb | presses every 1 s | [ADR 128] D7 and D8, [ADR 159] |
+| `climb` | tactic hold | stops on its stop event. An emergency in a steep dive swaps the burner for the airbrake. Above the jet's speed cap it cuts the burner ([ADR 171]). | nothing | presses at start, emergency or not. A hard emergency first ends a flying missile evade and waits for its release. | [ADR 073], [ADR 159], [ADR 163] D5 |
+| `missile_evade` | tactic hold, started by the tree. One still flying when a pursuit begins flies on, the pursuit yielding to it; none starts inside a pursuit ([ADR 227]). Does not start while a hard-emergency climb flies. | eject ([ADR 070] d11), a hard-emergency climb ([ADR 163] D5) | nothing | presses at start | [ADR 070], [ADR 163] |
+| `eject_and_dive` | eject sequence | nothing | nothing; its descent control cuts the burner | presses at the start of each phase | [ADR 056], [ADR 134] D9 |
+| `rearm_climb` | pursuit hold for `pursuit_mode.resupply_priority.rearm_climb_s` after a rearm | manual takeover, the emergency climb's airbrake. In a steep or fast dive it takes the airbrake instead ([ADR 175]). | nothing; it adds its lease to whoever else holds | presses at the first count that shows the rearm, and again every steering tick | operator 2026-10-13, [ADR 175] |
+| `turn_burner` | pursuit hold in a turn-brake round, while the aim point (the lead ring or the marker) is `on_err` or more off the crosshair, with the target under `max_km` and a fresh speed under `burner_below_kph` | manual takeover, the emergency climb's airbrake, the approach brake (any airbrake the pursuit holds) | nothing; it adds its lease to whoever else holds | presses every steering tick, and gives the lease back on the first tick the turn no longer wants it | operator 2026-11-21, [Design 021] |
+
+**Airbrake, `AIRBRAKE_KEY` (`d`).** Not leased: each owner presses and releases
+its own hold.
+
+| Owner | Kind | Yields to | Holds over | Source |
+|---|---|---|---|---|
+| `stall_prevention` | per-tick reflex | manual takeover | the emergency airbrake: it releases it | [ADR 141] |
+| `climb_emergency` | climb hold, emergency only. Held only while the flight path is steeper than `climb.emergency_airbrake_below_deg` (-40), or, in any dive, from `climb.emergency_airbrake_above_kph` (900) until the speed is down to `emergency_airbrake_release_kph` (750). Otherwise the nose-up carries the afterburner. A missing angle keeps the current state, and a hold that starts with none does not brake. | stall prevention | cruise and the afterburner evade, which yield to it | [ADR 137], [ADR 159] |
+| `rearm_climb` | the climb-out after a rearm, by the emergency climb's steep-or-fast rule | manual takeover, the emergency climb | the burner, which it lets go first | [ADR 175] |
+| `approach_brake` | the pursuit's one airbrake hold. It brakes in four cases. (1) On the approach to a resupply marker, control point or crown (`approach_brake.resupply`, `control_point`, `crown`), when a fresh speed reading is above `approach_brake.cap_kph`: a dose of (reading - `target_kph`) / `decel_kph_s` seconds, at most `max_dose_s`. (2) With nothing steering, in a dive of `dive_path_deg` (-10) or steeper under `dive_below_m` (3,000 m). (3) Closing fast on a near target: the closing brake ([ADR 179]). (4) In a hard turn at gun range, in a turn-brake round. | manual takeover; any climb (the emergency climb takes the key and releases it); an eject; a missile evade or the afterburner evade; the rearm climb-out; the goal losing the steering | cruise, which pauses for it | Code Review 019 cycles 9 and 27, [ADR 179] |
+
+**Pitch, `NOSE_UP_KEY` (`i`) and `NOSE_DOWN_KEY` (`k`).** Leased, with no
+yields. Owners give the axis up by releasing.
+
+| Owner | Kind | Yields to | Source |
+|---|---|---|---|
+| `eject_and_dive` | eject sequence | nothing; every tactic below refuses to start during an eject | [ADR 056], [ADR 070] d11 |
+| `missile_evade` | tactic hold (the `pitch_down` variant, which is off) | eject, a hard-emergency climb | [ADR 070] d13, [ADR 163] D5 |
+| `boundary` | tactic hold: BoundaryTurn, and TerrainTurn, which flies through the same `boundary_turn_mode` | eject, missile evade, the turn guard ([ADR 132]) | [ADR 107], [ADR 174] |
+| `climb` | tactic hold | eject. A missile evade, unless the climb is a hard emergency, which ends the evade first. A running pursuit, except that a hard emergency flies through it while the pursuit yields (`pursuit_mode.crash_recovery`), until a fresh flight path is level or climbing, capped by `recovery_max_s`. With a target in view the recovery waits, as [The pursuit (ACS)](#the-pursuit-acs) describes. | [ADR 073], [ADR 148], [ADR 163] D5, [ADR 181], [ADR 192] |
+| `spawn_guard` | tactic hold from a death to the mission's hand-off | a running climb hold, which owns the pitch keys | [ADR 076] |
+| `tracking_pitch` | the pursuit's pitch hold, which also holds the nose up through the climb-out after a rearm | stopped with the mission on a cancel. Released while the dive recovery, the missile evade or a known-air escape flies. Not for the flare roll: the chase steers through it ([ADR 193]). | [Design 005], [ADR 148], [ADR 163], [ADR 214] |
+| mission steps (the `nose_up` and `nose_down` verbs) | mission scripts | refused in manual; a mission cancel | [ADR 144] |
+
+**Bank-and-turn, `ROLL_LEFT_KEY` (`j`) and `ROLL_RIGHT_KEY` (`l`).** Leased,
+with no yields ([ADR 163]).
+
+| Owner | Kind | Yields to | Source |
+|---|---|---|---|
+| `missile_evade` | tactic hold on `l`, started by the tree; the pursuit yields to one still flying | eject, a hard-emergency climb | [ADR 070], [ADR 163], [ADR 227] |
+| `boundary` | tactic hold: BoundaryTurn and TerrainTurn | eject, missile evade, the turn guard | [ADR 107], [ADR 132], [ADR 174] |
+| `disengage_roll` | tactic hold | takeover and shutdown only (not a mission cancel), the turn guard | [SAF-001], [ADR 135] |
+| `tracking_roll` | the pursuit's roll hold | stopped with the mission on a cancel. Released while the dive recovery, the missile evade or a known-air escape flies. Not for the flare roll ([ADR 193]). | [Design 005], [ADR 148], [ADR 163], [ADR 214] |
+| the roll verbs (`roll_left`, `roll_right`) | mission scripts, and the Engage and Regroup navigator's timed rolls | refused in manual; the turn guard; a mission cancel | [ADR 028], [ADR 132] |
+
+**Barrel roll, `BARREL_ROLL_KEY` (`;`).** Leased since [ADR 185], because the
+flare roll and the missile evade both hold it. `YAW_LEFT` is ADR 070's name for
+the same key.
+
+| Owner | Kind | Yields to | Source |
+|---|---|---|---|
+| `flare_roll` | from every alert edge until `missile_evade.flare_roll_after_s` (2 s) after the last flare or warning, extended by each one, capped by `flare_roll_max_s` (15 s). Flies in GAME_BATTLE and GAME_BATTLE_EJECT, whether or not the missile evade flies. | manual takeover, an eject, a hard-emergency climb, shutdown | [FR-011], [ADR 164], [ADR 184], [ADR 185] |
+| `missile_evade` | tactic hold, together with `e` and `l` | eject, a hard-emergency climb | [ADR 070] |
+
+**Machine gun, `FIRE_MACHINE_GUN` (`a`).** `pursuit_gun` only. The pursuit holds
+it while the tracked target is centred (`pursuit_mode.gun_on_centre`) or while a
+lead ring of that target shows, wherever it is ([ADR 182]), inside the gun's
+range gate ([ADR 177]). It is not flight input, but it is held with the tracking
+holds and goes up with them on a cancel, a takeover and loop exit.
+
+**Active weapon, `FIRE_ACTIVE_WEAPON` (`f`).** `pursuit_rockets` holds it while
+the selected weapon's class fires `hold_on_lead` (the rocket pod;
+`weapon.classes`, [ADR 180]) and the weapon's lead diamond is on the crosshair.
+While such a weapon is selected, `fire_active_weapon`, the tap the fire loops
+call, presses nothing. Like the gun, it goes up with the tracking holds.
+
+These tables record the code. The throttle's rows are the Actuator's priority
+data ([ADR 151]). The pitch, bank-and-turn and barrel-roll keys are leased with
+no yields, and their owners give the axis up by releasing. The airbrake is not
+leased.
+
+### Manual takeover
+
+The operator can take the aircraft at any moment ([SAF-001]).
+
+- **Enter** at the game window toggles a takeover in a battle state. It claims
+  this round, or, in the waiting and starting states, the coming one. It holds
+  until the round ends or Enter is pressed again ([SAF-001.4]).
+- **In the lobby, Enter** hands the operator the lobby: wingman clicks nothing
+  until Enter is pressed again ([SAF-001.5]).
+- **The arrow keys**, and the flight keys `i`, `j`, `k` and `l` when wingman did
+  not inject them, also take over. From the operator's own display these need
+  Ctrl+Alt. Such a takeover ends at the next respawn, unless
+  `mission.manual_takeover.persist_through_respawn` is set.
+- **Home** or **`n`** hands the aircraft back at once.
+
+What happens on a takeover:
+
+1. The `manual_takeover` trigger moves the FSM to GAME_BATTLE_MANUAL. A sound
+   cue marks it (`cue.py`).
+2. Entering the state emits MANUAL_TAKEOVER and CANCEL_MISSION.
+   `release_for_manual_takeover()` stops every writer through the registry,
+   cancels the mission, and releases every injectable key. The FSM change alone
+   would not lift keys that are already down, because X holds key state, not
+   this process.
+3. From then on the Actuator refuses every key but flares ([ADR 224]), so a
+   writer that starts during the takeover presses nothing even if it forgets
+   its own check. `_execute_key_press`, cruise, stall prevention and the
+   afterburner evade also check for themselves (CR-018-07).
+4. Perception keeps running: health, ammunition and incoming warnings are
+   still read.
+
+**Why Enter.** Wingman injects `i`, `j`, `k` and `l` itself, so on the nested
+display its own presses and the operator's look the same. Telling them apart by
+echo timing failed when it was measured: echoes arrived 1.67 to 9.74 s after
+release against a 1.0 s window, which made four false takeovers in 23 minutes.
+Enter and the arrow keys are never injected, so there is nothing to tell apart
+([ADR 099] D4b). `_programmatic_key_counts` still discounts wingman's own
+presses of the flight keys.
+
+**The listener must be able to hear** ([SAF-001.3]). Each minute, if wingman
+injected at least five keys (`_DEAF_MIN_INJECTED`) and the listener heard none
+of them, it logs `the listener is deaf; restarting it` and restarts the
+recording ([Design 009]). CR-019-16 fixed a restart that could block. Why a
+listener goes deaf is still unknown.
+
+### Hotkeys
+
+`hotkeys.py` registers the operator's global hotkeys once, through
+`Controller.register_hotkeys()` (CR-018-13). At the game window they are
+plain keys. From the operator's own display they need Ctrl+Alt, so that typing
+in an editor does not fire them ([ADR 099]).
+
+| Key | Action |
+|---|---|
+| Home | Start the configured mission. In a takeover, hand the aircraft back. It was `u` until [ADR 212]. |
+| `o` | Start `mission_acs` now. |
+| End | Cancel the mission and the automatic restart. |
+| `n` | Read the screen and click PLAY or READY. Refused in battle unless pressed twice. In a takeover, hand the aircraft back. |
+| `z` | Finish the round, then exit and close the game ([ADR 094]). Press again to cancel. |
+| Backspace | Stop wingman and leave the game running. A second press closes everything. |
+| `x` | Toggle the weapon loop. |
+| `v` | Save a screenshot. |
+| `b` | Simulate a respawn, for testing. |
+| `p` | The operator's own padlock press pauses the padlock loop for 10 s. |
+
+### Shutdown
+
+Every way out (the end of the loop, Ctrl-C, SIGTERM, SIGHUP) runs the same
+`finally` path in `main()`, in this order:
+
+1. A shutdown watchdog is armed, so a hung exit still ends and leaves evidence
+   ([ADR 121], [FR-010]).
+2. The session's summary lines are logged, before any cleanup that could block.
+3. The capture, the recorders and the display guards stop. The stuck-modifier
+   guard stops before the keys are released, so it cannot inject into a display
+   that is being torn down ([ADR 157]).
+4. `Controller.cleanup()` stops and joins the flight writers, stops the
+   perception helpers, releases every injectable key through the Actuator, and
+   removes the hotkey hooks. A key left down in the X server would auto-repeat
+   into the game forever ([SAF-007]). After a first Backspace, the Backspace
+   hook stays, so that a second press can still close everything.
+5. `analyzer.cleanup()` stops the readers and writes the performance run file,
+   and the mission statistics are finalised.
+
+`game_shutdown.py` closes MetalStorm when the session ends with it (`z`, the
+session cycle, a second Backspace), and the nested display goes with it
+([ADR 094], [ADR 105]).
+
+---
+
+## A round, from lobby to lobby
+
+```mermaid
+flowchart TD
+  lobby[Lobby] -->|PLAY clicked| waiting[Waiting]
+  waiting -->|PLAY click missed| waiting
+  waiting -->|CANCEL seen| starting[Starting]
+  starting -->|HUD seen| battle[Battle]
+  battle -->|rack empty or mission hand-off| pursuit[Pursuit]
+  pursuit -->|respawn| battle
+  battle -->|CLICK TO CONTINUE| endscreens[End screens]
+  pursuit -->|CLICK TO CONTINUE| endscreens
+  endscreens -->|lobby button seen| lobby
+```
+
+1. **Lobby.** The quick-scan reads PLAY or READY and emits LOBBY_PLAY_CLICK. The
+   controller clicks it, and the jet's name is read for the choice of mission.
+   - Popups are dismissed as they appear.
+   - An ESC press every 45 s clears stray menus, unless the operator holds the
+     lobby.
+   - Invitations are accepted when `accept_invite` is on ([ADR 196]).
+   - The squadron leaderboard is read when it is due ([ADR 166]).
+2. **Waiting.** CANCEL on screen means matchmaking is running and moves the
+   state to GAME_STARTING. Without it, PLAY is clicked again. After 180 s
+   wingman goes back to the lobby.
+3. **Starting.** The game-starting loop probes the HUD every 0.4 s and presses
+   nothing ([ADR 189]). When health, speed and altitude read, it launches the
+   jet's mission and fires `good_luck_detected`. PLAY seen again means the
+   match never started ([ADR 102]). After 150 s without a HUD, the start
+   stalls.
+4. **Battle.** The mission flies; most of the round is the pursuit. Each death
+   shows the respawn screen, and health returning restarts the mission
+   ([ADR 059], [ADR 064]). A battle with no HUD for a minute goes back to
+   GAME_UNKNOWN ([ADR 195]).
+5. **End screens.** CLICK TO CONTINUE cancels the mission and starts the
+   click-through. It clicks what it sees, one page at a time ([ADR 213]),
+   reads the score, kills, deaths and assists from the PERFORMANCE panel, and
+   stays in GAME_END_B until a lit lobby button shows ([ADR 208], [ADR 209]).
+   After 30 s the main loop forces the lobby.
+
+**Recovery guards.**
+
+| Guard | Trips when | Does | Source |
+|---|---|---|---|
+| Startup stall | no battle within 600 s of the start | exits wingman | the main loop |
+| Unknown-state archive | GAME_UNKNOWN persists | saves the screen for later analysis | [ADR 074] |
+| Close button | an unknown popup holds GAME_UNKNOWN | clicks its white close cross | [ADR 146] |
+| Stall recovery | a known stall screen persists, such as a squad that never starts or the parts dialog | its own action, such as leaving the squad or confirming the parts | [ADR 084] |
+| Lobby blackout | the lobby goes black | holds ESC back, then presses it past a ceiling | [ADR 087], [ADR 093] |
+| Liveness | no state change and no OCR progress | ends the session at a safe point | [ADR 093] |
+| Memory | memory over 6,000 MB (soft) or 10,000 MB (hard) | ends the session at a safe point | [ADR 090] |
+| Window size | the nested window shrinks | restores the configured size | [ADR 162] |
+| Stuck modifier | Alt or another modifier stays down | releases it after 1.5 s | [ADR 157] |
+
+**How a session ends.**
+
+- `z`: finish the round, exit at the lobby and close the game ([ADR 094]).
+- The session cycle: after 30 rounds wingman stops at the lobby, closes the
+  game, waits 120 s and exits with code 75. `make r` then relaunches the game
+  and wingman ([ADR 202]).
+- A guard above, an update dialog ([ADR 093]), or the game exiting on its own
+  ([ADR 105]).
+- Backspace, Ctrl-C or SIGTERM.
+
+After each session, `make r` runs `scripts/round-scores.py after-session` (the
+score records, [Design 018]). When the session cycle ended the session (exit 75), wingman
+has already run it, before the wait, and `make r` skips it. `make r` then runs
+`make airspace-build` detached, which first runs `make trial-shares` ([ADR 211],
+[ADR 221]) and then rebuilds the airspace record and the golden paths ([Design 017]).
+
+---
+
+## Threads
+
+| Thread | Started by | Runs while | Stops on |
+|---|---|---|---|
+| Main loop | `main()` | the session | exit |
+| Background OCR, with a 13-worker pool | the analyzer | battle states and GAME_END_B | `cleanup()` |
+| Click-to | the analyzer | after classification | `cleanup()` |
+| Lobby quick-scan | the analyzer | the session, acting by state | `cleanup()` |
+| Game-starting loop | START_GAME_STARTING_LOOP | GAME_STARTING | leaving the state |
+| Mission runner | `mission_acs`, `mission_j20` | a mission | `_mission_cancel` |
+| Padlock loop and weapon loop | `mission_j20` | search and destroy | the mission's end |
+| Boresight fire loop | `mission_acs` | until the hand-off | the mission's end |
+| Pursuit | `fire_eject()`, or the acs hand-off | GAME_BATTLE_EJECT | respawn, takeover, shutdown (`_eject_stop`) |
+| Eject dive | `fire_eject()` with the pursuit off | the dive | respawn, its own caps |
+| Tactic holds: climb, missile evade, boundary and terrain turns, disengage roll, spawn guard | the tree or the pursuit | the manoeuvre | their own clear timers and caps |
+| Hold tactics: afterburner evade, flare roll, special hold | the reflexes | the hold | `HoldTactic` stop (CR-018-10) |
+| Flare burst | an incoming warning | 3 presses | done |
+| Click-through | CLICK TO CONTINUE | the end screens | the lobby |
+| Lobby ESC loop | lobby entry | GAME_LOBBY | leaving the lobby |
+| Key listeners (`XKeyListener`) | `input_linux.py` | the session, one per observed display | shutdown |
+| Shared grabber ([ADR 226]) | `Capture`, with `nested.shared_grab` | the session | `Capture.cleanup()` |
+| Fast pull-out ([ADR 230]) | `main()`, with `behavior_tree.climb.pullout.fast_shadow` | the session; it judges only in battle states | shutdown |
+| Guards: stuck modifier, nested size, present copy | `main()` | the session | shutdown |
+| Perception helpers: target range, clear path, kill card, depth view, the HUD writer | `main()` | the session | shutdown |
+| Recorders and short jobs: the session video, the round's performance read, the jet-name read, the squadron ranking, sound cues | `main()` | as needed | done, or shutdown |
+
+The rules, from [CLAUDE.md](../CLAUDE.md) and [ADR 022]:
+
+- A long-running thread stops on a `threading.Event` and ticks with
+  `event.wait(timeout=...)`, never `while True: sleep()`. `cleanup()` sets the
+  stop events before it shuts the pool down.
+- A lock a background thread can hold is taken on main-loop paths with
+  `acquire(timeout=...)`, and the tick skips its work on a timeout.
+- A `finally` releases a lock only after checking `locked()`.
+- Only the main thread calls `Capture.get_frame()`. Other threads use
+  `grab_from_thread()`.
+
+---
+
+## Display Topology
 
 Wingman is positional by nature: it injects at the X server's **focus** and
-captures the **screen**. Both follow whatever the operator is looking at, so a
-naive single-display setup types into their editor the moment they alt-tab.
+captures the **screen**. Both follow whatever the operator is looking at, so on
+a shared display it would type into their editor the moment they switched
+windows.
 
-The nested display lane removes the shared channel rather than policing it. The
-game runs on its own rootful Xwayland, where it is the only client and therefore
-always focused, and whose root window is a real framebuffer `XGetImage` can read.
+The nested display lane ([ADR 099], [Design 009]) removes the shared channel
+rather than policing it. The game runs on its own rootful Xwayland (`:3`), where
+it is the only client and therefore always has focus, and whose root window is a
+real framebuffer that `XGetImage` can read.
 
 ```mermaid
 flowchart TB
-  subgraph op["Operator display"]
-    ed["Editor and terminal"]
-    kb["Physical keyboard"]
+  subgraph op [Operator display]
+    ed[Editor and terminal]
+    kb[Physical keyboard]
   end
-  subgraph nest["Nested display"]
-    wd["Wine Desktop at origin"]
-    fb["Root framebuffer"]
+  subgraph nest [Nested display]
+    wd[Wine desktop at origin]
+    fb[Root framebuffer]
   end
-  wg["Wingman process"]
+  wg[Wingman process]
   wd --> fb
-  wg -->|"XTest keys and clicks"| fb
-  fb -->|"mss XGetImage"| wg
-  kb -->|"XRecord hotkeys"| wg
-  wg -.->|"cannot reach"| ed
+  wg -->|XTest keys and clicks| fb
+  fb -->|mss XGetImage| wg
+  kb -->|XRecord hotkeys| wg
+  wg -.->|cannot reach| ed
 ```
 
-**`DISPLAY` has four consumers and they do not all want the same value.** This is
-the single most important fact about this subsystem — three of the four were
-wrong at some point during implementation, each failing in a different way:
+**`DISPLAY` has four consumers, and they do not all want the same value.** This
+is the most important fact about this subsystem. Three of the four were wrong at
+some point during implementation, each failing in a different way:
 
-| Consumer | Code | Display | Wrong value looks like |
+| Consumer | Code | Display | A wrong value looks like |
 |---|---|---|---|
 | Capture | `capture.py` `_MssBackend` | nested | OCR reads the operator's desktop |
-| Key and mouse injection | `input_linux.py` `_inject_display_name` | nested | Keystrokes land in the editor |
-| Hotkey observation (XRecord) | `input_linux.py` `_observe_display_names` | **operator AND nested** | Backspace and takeover keys dead |
-| Focus guard | `focus_guard.py` `config_for_display` | nested | Every key and click suppressed |
+| Key and mouse injection | `input_linux.py` `_inject_display_name` | nested | keystrokes land in the editor |
+| Hotkey observation (XRecord) | `input_linux.py` `_observe_display_names` | **the operator's AND the nested** | Backspace and the takeover keys are dead |
+| Focus guard | `focus_guard.py` `config_for_display` | nested | every key and click is suppressed |
 
-Capture takes an explicit display (`mss(display=...)`), injection reads a
-module-level override set by `set_injection_display()`, and the focus guard is
-handed the injection display via `config_for_display()`.
+Capture takes an explicit display (`mss(display=...)`). Injection reads a
+module-level override set by `set_injection_display()`. The focus guard is
+handed the injection display through `config_for_display()`.
 
-Observation is the awkward one: it is **not a single display**. `:0` is a
-rootless Xwayland and receives key events only while an X11 client holds focus —
-and the nested lane removed the only X client that was ever focused. Pinning the
-listener to the operator's display therefore killed every hotkey just as
+Observation is the awkward one, because it is **not a single display**. `:0` is
+a rootless Xwayland, which receives key events only while an X11 client holds
+focus, and the nested lane removed the only X client that ever had focus.
+Pinning the listener to the operator's display therefore killed every hotkey as
 thoroughly as moving it to the nested one. One listener thread runs per display
 in `_observe_display_names()`, so keys are caught whether the operator is
-looking at an X11 window or at the nested game.
+looking at an X11 window or at the nested game. Native-Wayland windows, such as
+VS Code, are invisible to every X11 listener.
 
-Observing the nested display means wingman also sees its own injected keys. That
-is the pre-nested topology, and `_programmatic_key_counts` already discounts
-them per-key; `is_injected` alone is unreliable and was never the guard. Manual
-takeover is a safety property, not a convenience.
-
-Native-Wayland windows (e.g. VS Code) are invisible to every X11 listener — a
-pre-existing limitation, not something the lane introduced.
+Observing the nested display means wingman also sees its own injected keys.
+`_programmatic_key_counts` discounts them per key; `is_injected` alone is
+unreliable and was never the guard. Manual takeover is a safety property, not a
+convenience.
 
 The lane is switched by `nested.enabled` in `config.yaml`, not by a separate run
 target, so the Makefile and wingman cannot disagree about which lane is active.
-A single environment variable cannot express the table above.
+With the game alone on its own display, the focus guard ([ADR 098]) always
+passes there. It remains the protection for the on-screen lane.
 
-With the game alone on its own display, ADR 098's focus guard becomes a
-tautology there (the game always has focus) and remains the protection for the
-on-screen lane.
+**Living beside the operator.**
+
+- Hotkeys pressed on the operator's display need Ctrl+Alt ([ADR 099]).
+- Xwayland delivers XTest clicks on `:3` only while the host pointer is over the
+  window. `pointer_isolation.py` detaches the host pointer devices for the
+  length of a click when the pointer is over no window, so clicks land wherever
+  the operator's mouse is. It never disables them, because that crashes Xwayland
+  ([ADR 156]).
+- `StuckModifierGuard` releases a modifier left down on the nested display, such
+  as Alt after Alt+Tab ([ADR 157]).
+- `NestedSizeGuard` puts the nested window back to its configured size
+  ([ADR 162]).
+- `PresentCopyGuard` would keep the game drawing at full rate while its window
+  is hidden. It is off (`block_page_flips: false`).
+- The replay and live-screen gates run on a private Xvfb, because GNOME 50 asks
+  for permission for every XTest client on the session display ([ADR 153]).
 
 ---
 
 ## Configuration
 
-All tunable values live in `wingman/config.yaml`. Key bindings are module-level constants in `controller.py`.
+`wingman/config.yaml` holds every tunable value, in 58 top-level sections.
 
-| Section | Controls |
+- **Validated at startup.** `config_schema.py` declares every key with its type,
+  range and default. An unknown key, a wrong type or a missing required key
+  stops the start. A new key declares its default once
+  (`Leaf(..., default=...)`), and code reads it with
+  `schema_default("section.key")` (CR-018-16).
+- **Per-machine overlay.** A live run merges the untracked
+  `wingman/config.local.yaml` over it (`config_local.py`), and the same schema
+  validates the result. Tests and replays read only the shipped file, so
+  operator state never goes in `config.yaml`.
+- **Key bindings** live in `keybindings.py`, not the config. They must match the
+  game's own bindings ([ADR 052]).
+- **Crops** are calibrated with `make calibrate`, against the gate corpus
+  ([ADR 072]).
+
+| Group | Sections |
 |---|---|
-| `region` | Capture area (left, top, width, height) and monitor index |
-| `crops` | Named OCR regions as fractional coordinates; recalibrate with `make calibrate` (references come from the gate corpus — ADR 072) |
-| `unattended_mode` | Enable/disable fully automated play |
-| `loop_interval_sec` | Main loop tick rate |
-| `mission` | No-missiles debounce, stall/reclassify timers, startup stall exit, respawn-clear stability |
-| `respawn_detection` / `health` | Dual-sensor mode, confirmation window/tolerance, death evidence thresholds (ADR 063/064) |
-| `incoming_detection` | Template threshold/near band, OCR fallback, debounce (ADR 046) |
-| `behavior_tree` | Selector mode (off / shadow / active), disengage/evade holds, `missile_evade` block (ADR 024/070) |
-| `j20_mission` / `minimap` | Ring-engage geometry, orbit cadence, blob band (Design 003) |
-| `telemetry` | Plausibility bounds, smoothing, `eject_closed_loop` thresholds (ADR 038/067/069) |
-| `nested` | Nested display lane: `enabled`, `display`, `size` (ADR 099). Override one run with `make r NESTED=0` |
-| `minimap` | Ring mask and EMA, plus `regroup_enabled` and `friendly_hsv` (ADR 028 rev 4) and the Design 010 boundary instrumentation (`boundary_hsv`, `boundary_near_frac`, `boundary_trace_ticks`) |
-| `jet_profile` | ACS (Design 011): the active airframe profile and its `has_padlock`, meaning whether the jet uses the padlock to fire, read at startup, with nothing branching on it yet. Each profile's `match` and `mission` pick a jet's mission at launch (ADR 171) |
-| `tracking` | ACS target tracker (Design 005): acquisition region, HUD exclusion zones, nameplate cluster gates, roll and pitch gains. `actuate: false` keeps it sensing only in normal battle. `battle_priority_shadow` logs `BATTLEPRI:` |
-| `pursuit_mode` | ACS pursuit (Design 015): `enabled`, `pursuit_max_duration_s` (0 = no cap), steering and engage cadences, search-resume delays, ammo confirmation, `dive_safety`, `crash_recovery` and `recovery_max_s` (ADR 148), the `resupply_priority` block (ADR 152), and the `icon_steering` block |
-| `acs_mission` | ACS_MISSION's script: climb and nose-angle numbers, `alt_floor_m`, `yield_to_target` |
-| `mission.default_mission` | Which mission battle entry and the `u` hotkey launch for a jet with no profile: `acs` (shipped) or `j20` (ADR 145, ADR 160) |
-| `j20_mission` | `mission_j20`'s cycle (`resupply_return`, the `descent_*` keys, `resume_alt_m`, `climb_back_max_s`, ADR 171) and `target_painting_mode`. The rest of the block tunes the shared Engage tactic |
-| `hud` | Live HUD snapshot output path and archive |
-| `capture_budget` | Free-space floor and per-directory file and size limits for every capture writer |
-| `game_unknown_close` | Close-button recovery (ADR 146): `min_stuck_s`, retry interval, click budget, match score |
-| `mission.manual_takeover` | `persist_through_respawn` — off by default, so a respawn resumes the last mission |
-| `return_to_battle` | Design 010 instrumentation: colour trigger `region`, narrower `ocr_region` for the once-per-crossing confirmation, and partial `text` tokens |
-| `focus_guard` | Suppress injection when the game lacks focus (ADR 098); follows the nested display automatically |
-| `performance` | Regression gate thresholds and histogram output |
+| Run and display | `nested`, `region`, `monitor`, `game_window_offset`, `loop_interval_sec`, `focus_guard`, `debug`, `sound` |
+| Screen reading | `crops`, `enemy_hsv`, `respawn_detection`, `health`, `fuel`, `incoming_detection`, `special_weapon`, `weapon`, `jet_name`, `padlock_indicator`, `padlock_center_indicator`, `tracking_hsv`, `return_to_battle`, `kill_card`, `round_performance` |
+| Missions | `jet_profile`, `mission`, `acs_mission`, `j20_mission` |
+| Flight | `behavior_tree`, `minimap`, `telemetry`, `tracking`, `pursuit_mode`, `approach_brake` |
+| Terrain | `terrain_avoidance`, `terrain_service`, `clear_path`, `depth_view`, `full_map` |
+| Session and recovery | `session_cycle`, `finish_round_then_exit`, `accept_invite`, `unattended_mode`, `liveness_guard`, `stall_recovery`, `unknown_anomaly`, `game_unknown_close`, `lobby_blackout`, `eject_stuck_detector`, `memory_guard`, `leak_gate` |
+| Records | `hud`, `session_recording`, `capture_budget`, `performance`, `resource_monitor`, `heap_census`, `squadron_ranking`, `score_dashboard` |
+
+**Names that mislead.**
+
+- `j20_mission` also tunes the Engage tactic that every mission uses, not only
+  the J-20's.
+- `respawn_detection.use_gpu` switches every EasyOCR reader, not only the
+  respawn reader.
+- The missile evade's settings, the flare roll's included, live under
+  `behavior_tree.missile_evade`.
+- `unattended_mode` is set but nothing reads it. The lobby always clicks PLAY or
+  READY unless the operator holds the lobby or a guard stops it.
+- `terrain_service.golden_paths.follow.share` draws an arm whose behaviors are
+  all switched off.
 
 ---
 
-## Key Flows
+## Records and measurement
 
-### Startup
-
-```
-load config
-init Capture (mss on Windows; PipeWire portal pipeline on Linux)
-init GameStateAnalyzer (FSM starts at GAME_UNKNOWN; pre-warm 13 OCR workers)
-init Controller (registers all hotkeys)
-construct tick handlers + behavior tree (ADR 060/024)
-if unattended_mode → set unattended_active event
-enter main loop → startup classifier routes GAME_UNKNOWN → lobby or battle (ADR 042)
-```
-
-### Normal Game Cycle (Unattended)
-
-```
-[GAME_LOBBY]
-  → cancel_mission() + health window reset  (on_enter_GAME_LOBBY callback)
-  → lobby quick-scan thread: detects PLAY/READY → click play → play_clicked → GAME_WAITING
-
-[GAME_WAITING]
-  → scan for CANCEL every 3s
-  → CANCEL visible → fire cancel_detected → GAME_STARTING
-
-[GAME_STARTING]
-  → _start_game_starting_loop() thread starts (starting_signal: hud, ADR 189)
-  → every 0.4s probe health, speed and altitude; no key pressed
-  → HUD confirmed → launch the jet's mission
-    (_start_default_mission, jet_profile.profiles, else mission.default_mission)
-  → fire good_luck_detected → GAME_BATTLE
-  (starting_signal: good_luck instead presses u every 5s, waits for the
-   Good Luck reply, then up to 13s or until health confirms)
-
-[GAME_BATTLE]
-  → background OCR thread runs continuous parallel OCR
-  → the default mission flies: a per-jet script hands over to ACS pursuit,
-    or j20 runs the padlock and weapon fire loops under the behavior tree
-  → click_to detected → fire click_to_detected → GAME_END_B
-
-[GAME_END_B]
-  → _click_through_game_end(): click x7, click PLAY
-  → fire continue_clicked → GAME_LOBBY
-  → cycle repeats
-```
-
-### Missiles Empty
-
-```
-AMMO_MISSILE OCR reads 0 (debounced: consecutive confirmations + grace windows)
-  → BT Eject leaf consumes the confirmed verdict → fire_eject()
-  → FSM: GAME_BATTLE → GAME_BATTLE_EJECT (eject_started)
-  → pursuit_mode.enabled (shipped): pursue_and_engage (Design 015)
-      → switch to the secondary weapon, chase on both axes (see ACS, Pursuit)
-      → every rack confirmed empty → resupply mode (ADR 152): fly to the
-        resupply point, rearm, resume the chase
-      → a predicted crash at any point → crash recovery (ADR 148), then the
-        chase resumes
-      → pursuit time cap (shipped 0, none) → falls through to eject_and_dive
-  → pursuit off, or on that fall-through: eject_and_dive
-  → descent control (ADR 069): impulse rotations → dive confirmed → ballistic,
-    afterburner gated on descending flight
-  → respawn detected (overlay OCR, or health evidence after an observed death)
-      → eject ends → FSM back to GAME_BATTLE
-  → alive transition → health-gated restart → restart_last_mission()
-```
-
-### Incoming Missile
-
-```
-Incoming template match (>= 0.82, debounced 500 ms)
-  → AmmoEventsHandler: flare burst thread (3 presses)   [always]
-  → BT selects MissileEvade (outranks Engage; yields to Eject)
-      → missile_evade_mode: hold AFTERBURNER + ROLL_RIGHT + YAW_LEFT
-      → exits: clear (3 s fresh-negative window) | manoeuvre limit (~6 s)
-               | eject preemption | detector-fault cap
-  → per-engagement survival recorded in MissionStatsTracker (ADR 070 V5)
-```
-
-### Manual Takeover
-
-```
-Player presses ENTER at the game window, or an arrow key, or ctrl-alt plus a
-flight key on their own display, during GAME_BATTLE
-  (outside the 2s grace period, and not a press wingman injected)
-  → maneuver_key_pressed handler fires the manual_takeover trigger
-  → FSM: GAME_BATTLE → GAME_BATTLE_MANUAL
-  → on_enter_GAME_BATTLE_MANUAL emits MANUAL_TAKEOVER
-  → Controller.release_for_manual_takeover(): stop every writer (eject,
-    missile evade, climb, spawn guard, loops), cancel the mission, and RELEASE
-    every injectable key
-  → from here the only automation is flare deployment. _execute_key_press
-    refuses every other key; presses through _climb_key carry no refusal of
-    their own, so cruise, stall prevention and the afterburner evade check for
-    the takeover themselves and the other _climb_key writers rely on having
-    been stopped above (CR-018-07, CR-018-09)
-  → OCR continues (health, ammo, incoming all still monitored)
-  → a respawn ends the takeover and restart_last_mission() resumes what was
-    flying, or 'u' hands control back on request
-```
-
-**Why ENTER and not the flight keys.** Wingman injects `i/j/k/l` itself, so on
-the nested display its own presses and the operator's are identical in content.
-Discriminating by echo timing was measured failing — echoes arrived 1.67 to
-9.74 s after release against a 1.0 s grace window, causing four spurious
-takeovers in 23 minutes. `enter` and the arrow keys are never injected, so there
-is nothing to discriminate (SAF-001, ADR 099 D4b).
-
-**The listener must be able to hear (SAF-001.3).** On 2026-09-26, 3 of 21
-sessions had a nested-display listener that heard nothing for the whole
-session, with no error logged. `_KeyTally` counts wingman's own injected
-presses per display. If a one-minute interval has at least five of them and the
-listener received nothing, wingman logs a WARNING (`the listener is deaf;
-restarting it`) and sets the recording up again (Design 009).
-
-**Releasing the keys is not optional.** The FSM transition alone changes the
-selection, not the presses already in flight: X holds key state, not this
-process. Before the release existed, a takeover left the aircraft climbing on a
-held afterburner and pitch key, and the operator could not fly.
+| Record | Written by | Used for |
+|---|---|---|
+| `wingman.log` | every module | the operator's review, `/check`, the analysis scripts |
+| Session summary and per-round lines | `mission_stats.py` ([ADR 055]) | outcomes per round and per session; trial analysis |
+| Round score, kills, deaths and assists | `round_performance.py` | score per round, in Grafana ([Design 018]) |
+| OCR timing and reaction latency | `performance.py` ([ADR 031], [ADR 034]) | `docs/performance/current/run_*.json`, the regression check, and the release charts, which only VEDA builds ([ADR 100]) |
+| Resource samples | `resource_monitor.py`, `heap_census.py` | the `RESOURCE` lines, the memory guard, leak analysis |
+| HUD snapshot | `hud.py` | an annotated picture of what wingman sees |
+| Session video and tree trace | `session_recording.py` ([Design 012]) | review; opt in with `--record-session` |
+| Airspace record and golden paths | `airspace.py` and the `scripts/airspace-*.py` builders | the terrain service and the golden paths ([Design 017]) |
+| Evidence screenshots | the anomaly helpers, under `capture_budget` | the screens later fixes are built from |
 
 ---
 
-## ADR Index
+## Testing without the game
 
-| ADR | Decision |
+| Layer | Command | What it proves |
+|---|---|---|
+| Unit and integration tests | `make test`, or `make docker-test` with no X display | the logic, with fakes for perception (`tests/perception_fake.py`) and for the keyboard |
+| Replay gate | `make rr-path1-gate` | the real main loop, fed recorded screenshots, walks the FSM through a round ([ADR 044]) |
+| Live-screen gate | `make rr-live-path1-gate` | the real capture path sees timed screenshots in time ([ADR 045]) |
+| Real OCR | `make ocr` | EasyOCR reads the archived game screenshots ([ADR 037]) |
+| Release gates | `make tp`, `make tp-full` | `tp`: lint, the tests, the requirements gate ([ADR 066]), both runtime gates, the leak check and a performance preview. `tp-full` adds the real-OCR lane. Both run only on VEDA. |
+
+The gates run on a private Xvfb ([ADR 153]). In the replay lanes
+`ScreenshotReplayCapture` stands in for `Capture`, and `ReplayAssertionEngine`
+checks the FSM's states and timing (`replay.py`; the paths are in
+`tests/replay_paths/`).
+
+Two tests check this document: `tests/test_fsm_table.py` (the generated FSM
+block) and `tests/test_flight_precedence.py` (every press owner is named in
+[Flight-input precedence](#flight-input-precedence-cr-018-12)).
+
+`tests/test_size_ratchet.py` holds the largest functions and classes to their
+sizes in `tests/size_ratchet.json`, and stops any other reaching 120 or 500
+lines ([ADR 229]). `make size-ratchet` lowers the sizes after code shrinks.
+`scripts/pursuit-goal-replay.py` replays a session's `PURSUITGOAL:` lines through
+the pursuit's goal function ([ADR 228]).
+
+---
+
+## Module map
+
+Every module in `wingman/`, by layer. A module is live unless its row says
+otherwise.
+
+**Entry and orchestration**
+
+| Module | What it is |
 |---|---|
-| [001](adr/001-easyocr-for-screen-number-detection.md) | EasyOCR for text detection |
-| [002](adr/002-keyboard-library-for-game-input.md) | `keyboard` library for game input |
-| [003](adr/003-grid-based-screen-scanning-architecture.md) | Original grid-based screen region addressing (superseded by ADR 023) |
-| [004](adr/004-background-ocr-threading-for-non-blocking-analysis.md) | Non-blocking OCR via background threading |
-| [005](adr/005-multi-instance-architecture-for-android-emulators.md) | Multi-instance architecture |
-| [006](adr/006-multi-monitor-screen-selection.md) | Multi-monitor support |
-| [007](adr/007-ocr-time-reduction.md) | OCR performance optimizations |
-| [008](adr/008-levenshtein-distance-for-ocr-text-matching.md) | Levenshtein distance for fuzzy OCR matching |
-| [009](adr/009-sequential-ocr-outperforms-parallel.md) | Sequential vs parallel OCR tradeoffs |
-| [010](adr/010-respawn-incoming-ocr-threading-fix.md) | Threading fix for respawn + incoming OCR |
-| [011](adr/011-respawn-mission-restart-flowchart.md) | Respawn → restart state machine |
-| [012](adr/012-dual-region-ocr-architecture.md) | Single-frame dual-region OCR pipeline |
-| [013](adr/013-automated-test-architecture.md) | Test architecture |
-| [014](adr/014-mouse-click-via-win32-mouse-event.md) | Win32 `mouse_event` for click injection |
-| [015](adr/015-game-state-machine.md) | Original game state machine (superseded by ADR 025) |
-| [016](adr/016-ocr-multiprocessing-to-threading-migration.md) | Multiprocessing → threading migration |
-| [017](adr/017-ocr-performance-gpu-vs-template-matching.md) | GPU OCR vs template matching |
-| [018](adr/018-adb-input-injection-and-remote-control-architecture.md) | ADB input injection for remote control |
-| [019](adr/019-incoming-region-subgrid-ocr-optimization.md) | Subgrid crop optimization for incoming OCR |
-| [020](adr/020-cpu-only-ocr-optimizations.md) | CPU-only OCR: skip GPU probe, workers=0, thread pool |
-| [021](adr/021-ocr-pipeline-design-rationale.md) | OCR pipeline advanced patterns rationale |
-| [022](adr/022-concurrency-safety-patterns.md) | Lock release in finally, stoppable threads, lock timeouts |
-| [023](adr/023-percentage-coordinate-crop-regions.md) | Named crop regions with percentage coordinates |
-| [024](adr/024-phase3-behavior-tree-architecture.md) | Phase 3 behavior tree architecture (Draft) |
-| [025](adr/025-formalise-game-state-machine.md) | Formal FSM via `transitions` library |
-| [026](adr/026-game-lobby-state-machine-sequence.md) | GAME_LOBBY state machine sequence (superseded by ADR 029) |
-| [027](adr/027-j20-target-painting-mode.md) | J20 target painting mode |
-| [028](adr/028-enemy-quadrant-detection-and-nose-orientation.md) | Minimap enemy bearing and overhead attack positioning (Draft) |
-| [029](adr/029-game-lobby-quick-scan-thread.md) | GAME_LOBBY dedicated quick-scan background thread |
-| [030](adr/030-health-ceiling-from-repeated-readings.md) | Health ceiling spike filter from rolling OCR window |
-| [031](adr/031-round-end-histogram-reporting.md) | Round-end OCR timing histogram on GAME_LOBBY entry (Draft) |
-| [032](adr/032-game-battle-alive-fallback-trigger.md) | `game_battle_alive` fallback trigger for GAME_STARTING → GAME_BATTLE |
-| [033](adr/033-phase3-architecture-recommendations.md) | Phase 3 architecture recommendations |
-| [034](adr/034-two-tier-performance-regression-detection.md) | Two-tier performance regression detection |
-| [035](adr/035-runtime-performance-release-trend-chart.md) | Runtime performance release trend chart |
-| [036](adr/036-game-lobby-play-template-matching-pilot.md) | PLAY template-matching pilot |
-| [037](adr/037-timed-screenshot-replay-integration-testing.md) | Timed screenshot replay integration testing |
-| [038](adr/038-game-battle-altitude-speed-signals-for-phase3-and-eject-dive.md) | Altitude/speed telemetry signals |
-| [039](adr/039-reduce-orchestration-coupling-first.md) | Reduce orchestration coupling first |
-| [040](adr/040-game-waiting-secondary-matchmaking-confirmation.md) | GAME_WAITING secondary matchmaking confirmation |
-| [041](adr/041-live-replay-auto-capture-for-integration-screenshots.md) | Live auto-capture for integration screenshots |
-| [042](adr/042-game-unknown-startup-state-detection-and-resume.md) | GAME_UNKNOWN startup classification and resume |
-| [043](adr/043-sqlite-performance-store.md) | SQLite performance store |
-| [044](adr/044-runtime-screenshot-driven-automation-lane.md) | Runtime screenshot-driven automation gate |
-| [045](adr/045-dual-lane-runtime-validation-replay-and-live-screen.md) | Dual-lane runtime validation (replay + live screen) |
-| [046](adr/046-incoming-template-matching-replacement.md) | Incoming detection via template matching |
-| [047](adr/047-host-environment-preflight-check.md) | Host environment preflight check |
-| [048](adr/048-dual-ai-assistant-instructions.md) | Dual AI assistant instructions |
-| [049](adr/049-linux-migration-game-and-automation-layer.md) | Linux migration: game and automation layer |
-| [050](adr/050-wayland-screen-capture.md) | PipeWire screen capture on GNOME Wayland |
-| [051](adr/051-linux-pitch-control-joystick-binding.md) | Pitch control: joystick mode under Wine |
-| [052](adr/052-metalstorm-keybinding-persistence.md) | MetalStorm keybinding persistence |
-| [053](adr/053-linux-one-command-launch.md) | Linux one-command launch: XTest + XRecord input stack |
-| [054](adr/054-gnome-wayland-freeze-on-wine-window-drag.md) | GNOME freeze on Wine window drag |
-| [055](adr/055-mission-level-statistics-tracker.md) | Mission-level statistics tracker |
-| [056](adr/056-game-battle-eject-fsm-state.md) | Eject as a first-class FSM state |
-| [057](adr/057-gnome-shell-extension-window-left-placement.md) | Window left-placement extension |
-| [058](adr/058-eject-dive-confirmation-via-raw-descent-rate.md) | Eject dive confirmation via raw descent rate |
-| [059](adr/059-health-gated-immediate-mission-restart.md) | Health-gated immediate mission restart |
-| [060](adr/060-tick-loop-handlers-and-typed-event-registry.md) | Tick-loop handlers and typed event registry |
-| [061](adr/061-eject-termination-via-observed-death-health-signal.md) | Eject termination via observed-death health signal |
-| [062](adr/062-health-signal-respawn-detection-retiring-respawn-ocr.md) | Health-signal respawn detection (rejected; superseded by 064) |
-| [063](adr/063-health-ocr-value-confirmation-filter.md) | Health OCR value-confirmation filter |
-| [064](adr/064-dual-sensor-respawn-detection.md) | Dual-sensor respawn detection |
-| [065](adr/065-starting-health-probe-reachability.md) | GAME_STARTING health probe reachability |
-| [066](adr/066-strictdoc-requirements-adoption.md) | StrictDoc requirements adoption |
-| [067](adr/067-metric-hud-units-pitch-normalization-recalibration.md) | Metric HUD units and pitch normalization |
-| [068](adr/068-eject-dive-angle-target-and-over-rotation-evidence.md) | Eject dive-angle target and over-rotation evidence |
-| [069](adr/069-eject-impulse-rotation-and-ballistic-descent.md) | Eject: impulse rotation and ballistic descent |
-| [070](adr/070-missile-evade-tactic.md) | MISSILE_EVADE_MODE behavior tactic |
-| [071](adr/071-single-gate-corpus-screenshot-set.md) | Single gate-corpus screenshot set |
-| [072](adr/072-calibration-screenshot-consolidation.md) | Calibration screenshots consolidated onto the gate corpus |
-| [098](adr/098-focus-guard-for-key-injection.md) | Focus guard for key injection |
-| [099](adr/099-nested-display-lane-for-unattended-operation.md) | Nested display lane for unattended operation |
-| [028 rev 4](adr/028-enemy-quadrant-detection-and-nose-orientation.md) | Regroup: steer to friendlies when no enemy is on the minimap |
-| [Design 010](hldd/010-mini-map-detection/010-mini-map-detection-hldd.md) | Map-boundary instrumentation (measurement only; no guard) |
-| [100](adr/100-repository-growth-and-generated-artifacts.md) | Repository growth: generated artifacts stay out of git |
-| [101](adr/101-boundary-aware-climb.md) | Boundary-aware climb: roll away from the map edge without leaving the climb |
-| [102](adr/102-lobby-recheck-from-game-starting.md) | Lobby recheck from GAME_STARTING: PLAY still visible means the match never started |
-| [103](adr/103-ocr-queue-frame-retention.md) | OCR queue frame retention: submit detached crops, not whole frames |
-| [105](adr/105-close-the-nested-display-when-the-game-exits.md) | Close the nested display when the game exits on its own |
-| [106](adr/106-return-to-battle-rate-tracking.md) | RETURN TO BATTLE rate tracking: the series ADR 101 is judged by |
-| [107](adr/107-boundary-turn-tactic.md) | Boundary turn tactic: a first-class leaf that owns pitch and roll |
-| [108](adr/108-boundary-detection-for-the-new-minimap.md) | Boundary detection for the new minimap: reconnect the line, pick by shape |
-| [109](adr/109-eject-yields-to-the-survival-hold.md) | Eject yields to the survival hold: loiter's objective outranks the empty-rack trade |
-| [110](adr/110-the-survival-hold-owns-the-flight-path.md) | The survival hold owns the flight path: the combat branch yields, the orbit holds altitude |
-| [121](adr/121-a-hung-shutdown-must-leave-evidence.md) | A hung shutdown must leave evidence: the ADR 121 watchdog, plus the SIGHUP and standby-Ctrl-C-race gaps found and closed 2026-09-08 (FR-010) |
-| [128](adr/128-afterburner-during-an-incoming-alert.md) | Afterburner held during an incoming alert — the direct precedent for ADR 134's cruise hold |
-| [134](adr/134-cruise-afterburner-above-fuel-floor.md) | Cruise afterburner above a fuel floor: tree-independent hysteresis hold, overrides climb/evade/eject |
-| [135](adr/135-disengage-roll-ignored-manual-takeover.md) | Disengage roll ignored manual takeover |
-| [136](adr/136-heatseeker-dive-invokable-mode.md) | Tracking-guided roll during the automatic eject dive |
-| [137](adr/137-emergency-climb-airbrake-and-crash-instrument.md) | Emergency climb airbrake, tightened pulse cadence, crash-while-armed instrument |
-| [138](adr/138-boundary-turn-requires-mission-running.md) | BoundaryTurn requires a running mission |
-| [139](adr/139-behavior-tree-slot-composition-and-wiring.md) | Behavior tree slot-based composition, inspectable hysteresis state, consolidated wiring |
-| [140](adr/140-padlock-camera-state-detection.md) | Padlock camera state detection via multi-signal fusion |
-| [141](adr/141-phase1-altitude-floor-stall-prevention-and-emergency-yields.md) | Altitude floor, stall prevention and emergency-yield fixes |
-| [142](adr/142-gate-terrain-ahead-on-padlock-state.md) | Gate the terrain-ahead trigger on padlock state |
-| [143](adr/143-classify-died-armed-deaths-enemy-fire-vs-terrain.md) | Classify "died armed" deaths as enemy fire or terrain |
-| [144](adr/144-mission-su30-scripted-sequence.md) | mission_su30: the scripted Su-30 sequence and its pursuit hand-off |
-| [145](adr/145-mission-jas39-cloak-and-u-launches-the-configured-mission.md) | mission_jas39 (J20 plus cloak); `u` launches the configured mission |
-| [146](adr/146-generic-close-button-recovery-for-stuck-game-unknown.md) | Generic close-button recovery for a stuck GAME_UNKNOWN |
-| [147](adr/147-mission-su30-flies-its-own-altitude-doctrine.md) | mission_su30 flies its own altitude doctrine |
-| [148](adr/148-a-dive-recovery-flies-through-a-pursuit.md) | A dive recovery flies through a pursuit; the 2026-10-02 crash-recovery amendments |
-| [149](adr/149-mission-f111-su30-plus-wing-sweep.md) | mission_f111: the Su-30 script plus the F-111 wing sweep |
-| [150](adr/150-reject-digit-dropped-altitude-reads.md) | Reject digit-dropped altitude reads |
-| [151](adr/151-one-actuator-and-throttle-leases.md) | One Actuator, and leases for the throttle (CR-018-09) |
-| [152](adr/152-pursuit-resupply-priority.md) | Escalating resupply priority in pursuit mode |
-| [159](adr/159-the-emergency-climbs-nose-up-carries-the-afterburner.md) | The emergency climb's nose-up carries the afterburner; the airbrake is for a steep dive only |
-| [160](adr/160-acs-mission-and-j20-are-the-only-missions.md) | ACS_MISSION (was mission_su30) and J20 are the only missions; loiter, survey, F-111 and JAS39 removed |
-| [171](adr/171-the-jet-picks-the-mission-and-j20-comes-back-from-a-rearm.md) | The jet picks the mission; mission_j20 descends and levels at the switch to the secondary, attacks as ACS, rearms, climbs back and resumes |
-| [Design 001](hldd/001-terrain-avoidance-hldd.md) | Terrain avoidance: shadow sky-occlusion check, and the Phase 2 motion-based looming design |
-| [Design 011](hldd/011-acs-mode-hldd.md) | ACS: the airframe-independent combat layer |
-| [Design 015](hldd/015-target-tracking-pursuit-mode-hldd.md) | ACS pursuit and icon-directed search |
+| `main.py` | `main()`: startup, the main loop and shutdown; `WINGMAN_VERSION` |
+| `tick_handlers.py` | the handlers the loop calls: respawn, ammunition events, the waiting fallback, the behavior tree, boundary perception, the HUD ([ADR 060]) |
+| `state.py` | the FSM's vocabulary: `GameState`, `GameEvent`, `BATTLE_STATES` and the transition table. Standard library only. |
+| `transition_queue.py` | every FSM transition, in order, for the main loop |
+| `fsm_diagram.py` | renders the transition table as Mermaid (`make fsm`) |
+| `round_trial.py` | the per-round trial draw ([Design 022]) |
+| `session_cycle.py` | ends a session after 30 rounds ([ADR 202]) |
+| `liveness_guard.py` | ends a session that has stopped making progress ([ADR 093]) |
+| `eject_stuck_detector.py` | diagnostic: ends a recorded session stuck in GAME_BATTLE_EJECT ([Anomaly 003]) |
+| `game_shutdown.py` | closes MetalStorm and the nested display ([ADR 094], [ADR 105]) |
+| `wine_prefix.py` | whether a Wine prefix has a live wineserver |
+| `host_mode.py` | which foundry host mode wingman runs under |
+| `suppressed.py` | failures a guarded handler swallows, made visible at INFO (CR-018-17) |
 
-*(This index is incomplete: ADRs 073-097 and 111-120/122-127/129-133 are not yet
-listed. The gap is largest around the boundary-turn/loiter tuning series
-(101-127) and the takeover-attribution/standby series (129-133) — see
-`docs/adr/` directly for the full set until this index catches up.)*
+**Configuration**
+
+| Module | What it is |
+|---|---|
+| `config_schema.py` | the schema and the startup validation |
+| `config_local.py` | the `config.local.yaml` overlay (CR-018-16) |
+| `controller_config.py` | typed `Controller` settings, built from the config |
+| `keybindings.py` | the game's key bindings and the emote list |
+| `crop_region.py` | `CropCoords` and its helpers; no internal imports |
+
+**Sense**
+
+| Module | What it is |
+|---|---|
+| `capture.py` | `Capture`: `mss`, or PipeWire on the on-screen Wayland lane |
+| `portal.py` | the desktop portal's screencast session ([ADR 050]) |
+| `analyzer.py` | `GameStateAnalyzer`: the FSM, the OCR readers, respawn detection, health and ammunition |
+| `perception.py` | the Perception port (CR-018-15) |
+| `telemetry.py` | altitude, speed and flight-path angle from the HUD ([ADR 038]) |
+| `hud_digits.py` | the HUD's speed and altitude read by glyph templates, and the shadow's tally ([ADR 225]) |
+| `hud_digit_glyphs.py` | the digit templates, generated by `make hud-digits`; not edited by hand |
+| `tracker.py` | the ACS target tracker ([Design 005]) |
+| `icon_steering.py` | the off-screen enemy arrows, for the search ([Design 015]) |
+| `engage_nav.py` | minimap ring binning and engage navigation ([ADR 028]) |
+| `resupply.py`, `priority_target.py`, `air_superiority.py` | the resupply marker, the crown and the control points |
+| `lead_ring.py`, `rocket_lead.py`, `aimed_ability.py`, `target_range.py` | aiming: the gun's lead ring, the hold-to-fire and ability diamonds, the target's range |
+| `target_projection.py`, `gun_damage.py` | where the target is going, and the gun's hits (both shadow) |
+| `weapon_name.py`, `special_weapon.py`, `gun_heat.py` | the selected weapon, the special weapon's glyph, the gun's heat |
+| `jet_name.py` | the jet's name in the lobby ([ADR 167]) |
+| `compass.py` | the heading, from the minimap's rim (logged) |
+| `full_map.py` | the position, from the full map (dormant) |
+| `round_performance.py`, `kill_card.py`, `game_stats.py`, `squadron_ranking.py` | the round's score, what ended each life, the game's own figures, the squadron's place |
+| `panel_read_watch.py` | warns when weapon-panel reads produce nothing for a stretch of battle |
+| `close_button.py` | finds and clicks the white close cross ([ADR 146]) |
+
+**Terrain**
+
+| Module | What it is |
+|---|---|
+| `terrain_service.py` | the map fix and the path-against-terrain check ([Design 020]); in trial |
+| `known_air.py` | the escape into known-good air ([ADR 214]); in trial |
+| `pullout.py` | the lowest point a pull-out would reach |
+| `fast_pullout.py` | the same check on every new picture, in shadow ([ADR 230]) |
+| `warning_agreement.py` | two agreeing warnings start the climb |
+| `agreement_trial.py` | the resupply hold-off trial ([ADR 172]) |
+| `terrain_loom.py`, `terrain_shapes.py`, `clear_path.py` | terrain read from the picture (shadow) |
+| `depth_view.py`, `depth_worker.py` | monocular depth (off) |
+| `airspace.py` | the free-airspace record ([Design 017]), built offline |
+| `golden_path.py`, `golden_follow.py`, `map_steer.py` | the golden paths (shadow) and their follower (off) |
+
+**Decide**
+
+| Module | What it is |
+|---|---|
+| `behavior_tree.py` | the tactic selector and `AnalyzerSnapshot` ([ADR 024]) |
+| `hold_tactic.py` | the lifecycle a held-key tactic needs (CR-018-10) |
+| `hold_model.py` | how long a steering key must stay down ([Design 005]) |
+| `pursuit_hold.py` | the target-hold trial ([ADR 181]) |
+| `pursuit_goal.py` | what steers each axis of the pursuit this cycle, one pure choice for both, and its `PURSUITGOAL:` record ([ADR 228]) |
+| `start_climb.py` | the start-climb skip trial ([ADR 204]) |
+| `closing_brake.py`, `turn_brake.py` | the chase's brakes ([ADR 179]) |
+| `objective_tally.py` | objectives flown through, per round and per session |
+
+**Act**
+
+| Module | What it is |
+|---|---|
+| `controller.py` | `Controller`: missions, the pursuit, manoeuvres, clicks, takeover |
+| `actuator.py` | the only code that presses keys (CR-018-09) |
+| `input_linux.py` | XTest injection and the XRecord listeners |
+| `hotkeys.py` | the operator's hotkeys (CR-018-13) |
+| `focus_guard.py` | no injection without game focus ([ADR 098]) |
+| `pointer_isolation.py` | the host pointer detached during a click ([ADR 156]) |
+| `nested_size_guard.py`, `present_copy_guard.py` | the nested window's size; full-rate drawing (off) |
+| `cue.py` | the operator's sound cues |
+
+**Records**
+
+| Module | What it is |
+|---|---|
+| `mission_stats.py` | outcomes per round and per session ([ADR 055]) |
+| `performance.py` | OCR timing and reaction latency |
+| `resource_monitor.py`, `heap_census.py` | memory samples and the heap census |
+| `hud.py` | the annotated HUD snapshot |
+| `session_recording.py` | the session video and tree trace ([Design 012]) |
+| `capture_budget.py` | the disk budget every capture writer shares |
+| `replay.py` | the replay and live-screen test lanes |
+
+**Tools**, run by make targets and not part of a session: `capture_frame_debug.py`,
+`debug_crops.py`, `find_game_window.py`, `move_game_window.py`.
+
+---
+
+## Open work
+
+Architectural work visible from this document that is still open. Defects are
+tracked in the code reviews (`docs/code-review/`, local only); the latest is
+Code Review 020.
+
+- **Terrain.** The map service's warning and the known-air escape are in trial
+  ([ADR 174], [ADR 214], [ADR 215]). The steer guard ([ADR 176]) and the golden
+  paths are in shadow, and the picture-based detectors act only through the
+  agreement. [Design 020] and [Design 017] hold the plan.
+- **Resupply.** Following the golden paths cost rearms, so it is off ([ADR 206]).
+  The empty-rack ring descent is off too ([ADR 210]). An empty aircraft with no
+  marker or pin in view searches until it finds one or dies.
+- **The deaf listener.** The watchdog restarts a listener that hears nothing
+  ([SAF-001.3], CR-019-16), but why a listener goes deaf is not known.
+- **ACS consolidation** ([Design 011]). Weapon-lock confirmation, a
+  `BoresightEngage` leaf chosen by the jet profile, and event-driven target
+  priority are not built. The jet profile's `has_padlock` is read, but nothing
+  branches on it.
+- **The Evade leaf.** Its health threshold is unset, so it is never selected.
+- **The arena edge inside a pursuit.** No tree tactic but Climb's emergency acts
+  in GAME_BATTLE_EJECT, and the pursuit has no time cap, so a long search is not
+  guarded against the boundary ([Design 015], open question 3).
+- **Steering by lock or icon in normal battle.** Logged in shadow only
+  (`tracking.battle_priority_shadow`, the `BATTLEPRI:` lines).
+- **Fast HUD reads** ([ADR 225]). The glyph reader runs in shadow beside
+  EasyOCR, and the pull-out check runs in shadow on its readings of every new
+  picture ([ADR 230]). Making the reader the primary source waits on ADR 225's
+  Validation. Letting the fast check start a climb waits on that and on ADR
+  230's comparison (`make fast-pullout-lead`).
+- **Learning over the trials** ([Design 022]). The per-round draws exist; the
+  learner is not built.
+- **A GPU profile** ([Design 008]). Designed, not scheduled. The CPU path stays
+  the default.
+- **Squad coordination** (README, phase 3). Not started.
+
+---
+
+## Decisions that shape the architecture
+
+There are over 200 ADRs in [docs/adr/](adr/). These are the ones to read first
+for the structure described here.
+
+| Decision | What it settled |
+|---|---|
+| [ADR 004] | OCR runs on background threads, and the main loop never waits on it |
+| [ADR 020] | OCR on the CPU, with a reader per thread |
+| [ADR 022] | the concurrency rules: stoppable threads, lock timeouts, guarded releases |
+| [ADR 023] | named crops in fractions of the screen |
+| [ADR 024] | the behavior tree and the snapshot |
+| [ADR 025] | the formal game state machine |
+| [ADR 042] | startup classification from GAME_UNKNOWN |
+| [ADR 046] | the incoming warning by template matching |
+| [ADR 056] | the eject state, which the pursuit now uses |
+| [ADR 060] | tick handlers and the typed event registry |
+| [ADR 064] | respawn detection from two sensors |
+| [ADR 070] | the missile evade |
+| [ADR 073] | the climb tactic |
+| [ADR 093] | the lobby-blackout livelock, and the liveness guard that bounds a stalled session |
+| [ADR 099] | the nested display |
+| [ADR 139] | how the tree is composed and wired |
+| [ADR 148] | a dive recovery flies through a pursuit |
+| [ADR 151] | one Actuator, and leases |
+| [ADR 152] | resupply inside the pursuit |
+| [ADR 160] | acs and the J-20 are the only missions |
+| [ADR 171] | the jet picks the mission |
+| [ADR 181] | the chase keeps its target |
+| [ADR 189] | the match start is read off the HUD |
+| [ADR 202] | the game restarts every 30 rounds |
+| [Design 009] | nested display isolation |
+| [Design 011] | ACS |
+| [Design 015] | the pursuit |
+| [Design 020] | the terrain service |
+| [Design 022] | per-round trials, and learning over them |
+| Future 003 (`docs/FUTURE/`, local only) | the target architecture |
+
+<!-- Reference links -->
+
+[ADR 002]: adr/002-keyboard-library-for-game-input.md
+[ADR 004]: adr/004-background-ocr-threading-for-non-blocking-analysis.md
+[ADR 008]: adr/008-levenshtein-distance-for-ocr-text-matching.md
+[ADR 020]: adr/020-cpu-only-ocr-optimizations.md
+[ADR 021]: adr/021-ocr-pipeline-design-rationale.md
+[ADR 022]: adr/022-concurrency-safety-patterns.md
+[ADR 023]: adr/023-percentage-coordinate-crop-regions.md
+[ADR 024]: adr/024-phase3-behavior-tree-architecture.md
+[ADR 025]: adr/025-formalise-game-state-machine.md
+[ADR 028]: adr/028-enemy-quadrant-detection-and-nose-orientation.md
+[ADR 030]: adr/030-health-ceiling-from-repeated-readings.md
+[ADR 031]: adr/031-round-end-histogram-reporting.md
+[ADR 034]: adr/034-two-tier-performance-regression-detection.md
+[ADR 037]: adr/037-timed-screenshot-replay-integration-testing.md
+[ADR 038]: adr/038-game-battle-altitude-speed-signals-for-phase3-and-eject-dive.md
+[ADR 042]: adr/042-game-unknown-startup-state-detection-and-resume.md
+[ADR 044]: adr/044-runtime-screenshot-driven-automation-lane.md
+[ADR 045]: adr/045-dual-lane-runtime-validation-replay-and-live-screen.md
+[ADR 046]: adr/046-incoming-template-matching-replacement.md
+[ADR 050]: adr/050-wayland-screen-capture.md
+[ADR 052]: adr/052-metalstorm-keybinding-persistence.md
+[ADR 053]: adr/053-linux-one-command-launch.md
+[ADR 055]: adr/055-mission-level-statistics-tracker.md
+[ADR 056]: adr/056-game-battle-eject-fsm-state.md
+[ADR 059]: adr/059-health-gated-immediate-mission-restart.md
+[ADR 060]: adr/060-tick-loop-handlers-and-typed-event-registry.md
+[ADR 063]: adr/063-health-ocr-value-confirmation-filter.md
+[ADR 064]: adr/064-dual-sensor-respawn-detection.md
+[ADR 066]: adr/066-strictdoc-requirements-adoption.md
+[ADR 067]: adr/067-metric-hud-units-pitch-normalization-recalibration.md
+[ADR 070]: adr/070-missile-evade-tactic.md
+[ADR 072]: adr/072-calibration-screenshot-consolidation.md
+[ADR 073]: adr/073-climb-tactic-shadow-first.md
+[ADR 074]: adr/074-game-unknown-popup-dismissal.md
+[ADR 076]: adr/076-respawn-nose-up-spawn-crash-guard.md
+[ADR 080]: adr/080-health-ocr-dropout-diagnosis.md
+[ADR 084]: adr/084-stall-screen-recovery-actions.md
+[ADR 086]: adr/086-climb-exit-attitude-and-time-to-ground-recovery.md
+[ADR 087]: adr/087-blackout-evidence-capture.md
+[ADR 090]: adr/090-memory-guard-bounded-session.md
+[ADR 093]: adr/093-lobby-blackout-livelock.md
+[ADR 094]: adr/094-finish-round-then-exit-hotkey.md
+[ADR 097]: adr/097-altitude-gate-units-and-anchor-poisoning.md
+[ADR 098]: adr/098-focus-guard-for-key-injection.md
+[ADR 099]: adr/099-nested-display-lane-for-unattended-operation.md
+[ADR 100]: adr/100-repository-growth-and-generated-artifacts.md
+[ADR 102]: adr/102-lobby-recheck-from-game-starting.md
+[ADR 105]: adr/105-close-the-nested-display-when-the-game-exits.md
+[ADR 107]: adr/107-boundary-turn-tactic.md
+[ADR 121]: adr/121-a-hung-shutdown-must-leave-evidence.md
+[ADR 128]: adr/128-afterburner-during-an-incoming-alert.md
+[ADR 132]: adr/132-fly-the-spawn-heading-first.md
+[ADR 134]: adr/134-cruise-afterburner-above-fuel-floor.md
+[ADR 135]: adr/135-disengage-roll-ignored-manual-takeover.md
+[ADR 137]: adr/137-emergency-climb-airbrake-and-crash-instrument.md
+[ADR 139]: adr/139-behavior-tree-slot-composition-and-wiring.md
+[ADR 141]: adr/141-phase1-altitude-floor-stall-prevention-and-emergency-yields.md
+[ADR 144]: adr/144-mission-su30-scripted-sequence.md
+[ADR 146]: adr/146-generic-close-button-recovery-for-stuck-game-unknown.md
+[ADR 147]: adr/147-mission-su30-flies-its-own-altitude-doctrine.md
+[ADR 148]: adr/148-a-dive-recovery-flies-through-a-pursuit.md
+[ADR 150]: adr/150-reject-digit-dropped-altitude-reads.md
+[ADR 151]: adr/151-one-actuator-and-throttle-leases.md
+[ADR 152]: adr/152-pursuit-resupply-priority.md
+[ADR 153]: adr/153-gate-lanes-on-a-private-display.md
+[ADR 156]: adr/156-detach-the-host-pointer-while-a-click-is-sent.md
+[ADR 157]: adr/157-release-modifiers-left-held-on-the-nested-display.md
+[ADR 159]: adr/159-the-emergency-climbs-nose-up-carries-the-afterburner.md
+[ADR 160]: adr/160-acs-mission-and-j20-are-the-only-missions.md
+[ADR 162]: adr/162-the-nested-display-keeps-its-size.md
+[ADR 163]: adr/163-the-missile-evade-flies-through-a-pursuit.md
+[ADR 164]: adr/164-roll-right-through-the-flares.md
+[ADR 165]: adr/165-the-evade-trial-draws-its-arm-per-round.md
+[ADR 166]: adr/166-read-the-squadron-leaderboard-from-the-lobby.md
+[ADR 167]: adr/167-read-each-rounds-jet-from-the-lobby.md
+[ADR 168]: adr/168-read-the-jet-again-through-the-wait-for-a-match.md
+[ADR 171]: adr/171-the-jet-picks-the-mission-and-j20-comes-back-from-a-rearm.md
+[ADR 172]: adr/172-agreeing-terrain-warnings-leave-the-resupply-run-in-half-the-rounds.md
+[ADR 173]: adr/173-the-special-weapon-fires-on-the-jets-trigger-when-its-icon-is-lit.md
+[ADR 174]: adr/174-the-map-warning-starts-the-emergency-climb-in-half-the-rounds.md
+[ADR 175]: adr/175-the-rearm-climb-out-brakes-in-a-steep-or-fast-dive.md
+[ADR 176]: adr/176-the-chase-asks-the-map-before-it-dives-or-turns.md
+[ADR 177]: adr/177-the-gun-fires-only-under-2-km.md
+[ADR 178]: adr/178-the-chase-steers-the-crosshair-onto-the-lead-ring-in-half-the-rounds.md
+[ADR 179]: adr/179-the-chase-brakes-when-it-closes-fast-on-a-near-target-in-half-the-rounds.md
+[ADR 180]: adr/180-the-rocket-pod-holds-f-on-its-lead-diamond-instead-of-tapping.md
+[ADR 181]: adr/181-the-chase-stays-on-its-target-through-missile-and-terrain-warnings.md
+[ADR 182]: adr/182-the-gun-holds-while-the-lead-ring-shows.md
+[ADR 184]: adr/184-the-roll-holds-until-the-lock-warning-has-been-gone-2-s.md
+[ADR 185]: adr/185-the-flare-roll-holds-the-roll-key-not-the-turn-key.md
+[ADR 186]: adr/186-an-ability-aimed-on-its-lead-diamond-the-nuke.md
+[ADR 189]: adr/189-the-match-start-is-read-off-the-hud-not-the-good-luck-emote.md
+[ADR 190]: adr/190-an-unknown-special-weapon-is-pressed-whenever-it-is-lit.md
+[ADR 191]: adr/191-a-life-looks-for-a-target-before-it-climbs.md
+[ADR 192]: adr/192-a-predicted-impact-pulls-up-through-the-chase-hold.md
+[ADR 193]: adr/193-the-chase-steers-through-the-flare-roll.md
+[ADR 194]: adr/194-the-crown-in-view-takes-the-steering-from-a-target.md
+[ADR 195]: adr/195-a-battle-with-no-hud-finds-its-way-back.md
+[ADR 196]: adr/196-an-accepted-invite-gets-its-own-squad-clock-and-one-ready-click.md
+[ADR 198]: adr/198-the-kf-21-drops-flares-only-while-its-special-is-greyed-out.md
+[ADR 200]: adr/200-no-hud-no-start-key-and-no-pursuit.md
+[ADR 201]: adr/201-lock-warning-rolls-but-drops-no-flares.md
+[ADR 202]: adr/202-restart-the-game-every-30-rounds.md
+[ADR 204]: adr/204-skip-the-start-climb-when-the-level-path-is-clear.md
+[ADR 205]: adr/205-fly-resupply-runs-onto-the-best-golden-path-as-a-trial.md
+[ADR 206]: adr/206-follow-a-golden-path-only-when-it-is-on-the-way.md
+[ADR 208]: adr/208-get-from-the-end-screens-to-the-lobby-faster.md
+[ADR 209]: adr/209-leave-the-end-screens-when-the-lobby-is-seen.md
+[ADR 210]: adr/210-an-empty-rack-search-comes-down-to-the-rings-height.md
+[ADR 211]: adr/211-the-start-climb-trial-moves-its-own-share.md
+[ADR 212]: adr/212-the-mission-start-key-moves-from-u-to-home.md
+[ADR 213]: adr/213-the-end-of-round-watcher-clicks-what-it-sees.md
+[ADR 214]: adr/214-a-terrain-warning-flies-into-known-good-air.md
+[ADR 215]: adr/215-the-terrain-service-sees-the-air-under-an-overhang.md
+[ADR 221]: adr/221-the-resupply-holdoff-trial-moves-its-share-on-score.md
+[ADR 224]: adr/224-the-actuator-refuses-every-press-but-flares-in-a-takeover.md
+[ADR 225]: adr/225-the-hud-numbers-are-read-by-glyph-templates-in-shadow.md
+[ADR 226]: adr/226-thread-grabs-are-counted-and-can-share-one-x-connection.md
+[ADR 227]: adr/227-the-closed-in-pursuit-evade-trial-is-removed-and-closed-trials-are-retired.md
+[ADR 228]: adr/228-the-pursuits-goal-is-one-pure-choice-for-both-axes-and-is-recorded.md
+[ADR 229]: adr/229-the-largest-functions-and-classes-may-shrink-and-may-not-grow.md
+[ADR 230]: adr/230-the-pull-out-check-runs-on-every-new-picture-in-shadow.md
+[Design 001]: hldd/001-terrain-avoidance-hldd.md
+[Design 005]: hldd/005-target-tracking-hldd.md
+[Design 008]: hldd/008-gpu-accelerated-realtime-wingman-hldd.md
+[Design 009]: hldd/009-nested-display-isolation-hldd.md
+[Design 011]: hldd/011-acs-mode-hldd.md
+[Design 012]: hldd/012-session-recording-and-bt-trace-hldd.md
+[Design 015]: hldd/015-target-tracking-pursuit-mode-hldd.md
+[Design 017]: hldd/017-terrain-map-from-flight-footage-hldd.md
+[Design 018]: hldd/018-score-per-round-in-grafana-hldd.md
+[Design 020]: hldd/020-terrain-service-from-the-maps-own-geometry-hldd.md
+[Design 021]: hldd/021-gun-aim-on-the-lead-ring-hldd.md
+[Design 022]: hldd/022-reinforcement-learning-over-wingmans-choices-hldd.md
+[Anomaly 003]: anomaly/003-eject-no-telemetry-false-death-leaves-aircraft-unflown.md
+[Anomaly 007]: anomaly/007-boundary-turn-never-yields-to-a-live-climb-emergency.md
+[SAF-001]: requirements/001-safety.md
+[SAF-001.3]: requirements/001-safety.md
+[SAF-001.4]: requirements/001-safety.md
+[SAF-001.5]: requirements/001-safety.md
+[SAF-007]: requirements/001-safety.md
+[SAF-014]: requirements/001-safety.md
+[FR-010]: requirements/002-functional.md
+[FR-011]: requirements/002-functional.md

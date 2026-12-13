@@ -514,11 +514,20 @@ def test_main_wires_the_path_perception_for_live_runs_only():
     """The replay and capture lanes hand out scripted screenshots on every
     grab, as for the main tick's loom."""
     src = inspect.getsource(main_module.main)
-    guard = src.index("if not replay_mode and not capture_mode:\n        behavior_tree.set_terrain_loom(")
+    header = "if not replay_mode and not capture_mode:\n        behavior_tree.set_terrain_loom("
+    guard = src.index(header)
+    # The guard's block runs to the first line indented no deeper than the `if`.
+    # (A fixed 900-character window broke when e1fd7e4 added the VEDA hostname
+    # check inside the block, though the wiring stayed in it.)
+    indent = guard - (src.rfind("\n", 0, guard) + 1)
+    lines = src[guard:].split("\n")
+    body = next((i for i, ln in enumerate(lines[1:], 1)
+                 if ln.strip() and len(ln) - len(ln.lstrip()) <= indent), len(lines))
+    end = guard + len("\n".join(lines[:body]))
     wiring = src.index("path_perception = PathPerception(")
-    assert guard < wiring < guard + 900
+    assert guard < wiring < end
     # Cycle 25: the warning agreement is wired inside the same guard.
-    assert guard < src.index("ctrl.set_warning_agreement(warning_agreement)") < guard + 2600
+    assert guard < src.index("ctrl.set_warning_agreement(warning_agreement)") < end
 
 
 # ---------------------------------------------------------------------------

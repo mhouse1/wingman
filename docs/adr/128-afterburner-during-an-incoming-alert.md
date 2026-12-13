@@ -73,6 +73,16 @@ climb means terrain is imminent, which is certain loss; a missile still has
 flares against it. When the emergency clears and the alert persists, the next
 detection starts the hold again.
 
+**D9. Yield to the rearm climb-out's dive airbrake, added 2026-12-11 for CR-022-01
+(operator: "proceed").** The rearm climb-out holds the airbrake in the steep or fast
+dive where the emergency climb brakes (ADR 159's rule, `_rearm_brake_held`). The
+evade yields to it as D8 yields to the emergency: it does not start while the brake
+holds, and a running hold ends within one poll. The brake lifts the burner before
+it goes on (`Actuator.reevaluate`, as the approach brake does). Over 98 sessions
+(2026-12-03 to 2026-12-11), 64 rearm brakes met a running or starting evade with
+no emergency climb to settle it ([Code Review 022](../code-review/022-2026-12.md)).
+Cruise still holds its burner through this brake; that is outside D9.
+
 ## Consequences
 
 Fuel burns faster during alerts. `climb_mode` has a fuel floor for its own
@@ -112,7 +122,14 @@ ability to defeat a missile geometrically. The measurement decides.
   mid-hold ends it within one poll; the hold resumes once the emergency clears.
   `tests/test_afterburner_evade.py` and `tests/test_may_hold_key.py`.
 - **V12 (D8), live.** Emergency-climb windows log no `INCOMING — afterburner held` line.
-  Not yet observed.
+  Passed (2026-12-11, Code Review 022): no hold started inside 4,001 windows in 98 sessions; see
+  the table below.
+- **V13 (D9).** No press under the rearm dive brake while the alert persists; the brake
+  mid-hold ends it within one poll; the burner is lifted before the brake goes on.
+  `tests/test_afterburner_evade.py` and `tests/test_may_hold_key.py`.
+- **V14 (D9), live.** No `INCOMING — afterburner held` line while a rearm climb-out's
+  airbrake holds, and `afterburner evade ended — rearm climb-out airbrake` lines where
+  one met a hold. Not yet observed.
 - **V10 (D7), live.** In a session with a manual takeover during an incoming
   alert, the log shows no `INCOMING — afterburner held` line inside the manual
   window. A hold running at the takeover logs `afterburner evade ended — manual
@@ -124,6 +141,7 @@ ability to defeat a missile geometrically. The measurement decides.
 |---------|------------|------------------------:|---------------------------:|---------|
 | 2026-09-27 11:41-15:17, `logs/wingman_20260927_151759.log`, 36 missions | before D8 | 1 (8 s) | 0 | Baseline: the conflict is rare, so V12 needs several sessions |
 | 2026-09-27 15:54-18:33, pid 2844217, 29 rounds | D8 (uncommitted) | 0 | 0 | Not exercised: no emergency climb; check later sessions' logs |
+| 2026-12-03 11:47 to 2026-12-11 06:23, `logs/wingman_202612*.log`, 98 sessions, 1,444 rounds | D8 | 4,001 (14,914 s) | **0** (6,471 started outside) | **V12 passed.** The evade also ended mid-hold for the emergency 1,454 times and was refused 887 times. Read offline, Code Review 022 |
 
 ### Live evidence for D7
 

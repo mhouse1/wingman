@@ -124,3 +124,57 @@ def test_the_toggle_keeps_other_local_settings(tmp_path):
     subprocess.run(command, check=True, capture_output=True, text=True)
     assert yaml.safe_load((tmp_path / "config.local.yaml").read_text(encoding="utf-8")) == {
         "loop_interval_sec": 2.0, "accept_invite": True}
+
+
+# ---------------------------------------------------------------------------
+# A click that did not take (2026-12-10 07:11:45)
+# ---------------------------------------------------------------------------
+
+from wingman.main import INVITE_RECLICK_S, _POPUP_COOLDOWN_S, _invite_still_up  # noqa: E402
+
+
+def test_a_dialog_still_up_after_accept_is_not_reported_accepted(caplog):
+    with caplog.at_level("INFO", logger=_LOG.name):
+        assert _invite_still_up(True, _LOG) is True
+    assert "ACCEPT did not take" in caplog.text
+    assert "accepted" not in caplog.text
+
+
+def test_a_closed_dialog_carries_on_to_ready():
+    assert _invite_still_up(False, _LOG) is False
+
+
+def test_a_failed_read_carries_on_as_before(caplog):
+    """No evidence either way: the accept must not be stranded by a failed read."""
+    with caplog.at_level("INFO", logger=_LOG.name):
+        assert _invite_still_up(None, _LOG) is False
+    assert "could not read" in caplog.text
+
+
+def test_the_invite_is_clicked_again_well_inside_the_30s_popup_cooldown():
+    """34 s passed between the 07:11:45 click that missed and the one that took."""
+    assert _POPUP_COOLDOWN_S["INVITED"] == INVITE_RECLICK_S
+    assert INVITE_RECLICK_S < 30.0
+
+
+def test_the_reclick_waits_out_a_stale_frame_of_the_closed_dialog():
+    """The quick-scan reads frames up to 3 s old and the dialog closes within
+    1.5 s of a click that takes: a sooner re-click could hit the lobby behind a
+    dialog that already closed."""
+    assert INVITE_RECLICK_S >= 3.0 + 1.5
+
+
+def test_main_checks_the_dialog_closed_before_saving_or_readying():
+    src = (_ROOT / "wingman" / "main.py").read_text(encoding="utf-8")
+    body = src[src.index("def _click_ready_after_invite"):]
+    check = body.index("_invite_still_up(analyzer.invite_dialog_shown(new_frame)")
+    assert check < body.index("_save_invite_screenshot(new_frame")
+    assert check < body.index("scan_region_for_play_button(new_frame)")
+
+
+def test_main_gives_the_invite_its_own_cooldown():
+    src = (_ROOT / "wingman" / "main.py").read_text(encoding="utf-8")
+    handler = src[src.index("def _handle_lobby_popup"):]
+    handler = handler[:handler.index("ctrl.record_popup_click(popup)")]
+    assert "_POPUP_COOLDOWN_S.get(popup)" in handler
+    assert "cooldown=cooldown_s" in handler

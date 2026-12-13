@@ -24,7 +24,9 @@ from pathlib import Path
 # Constructor names to track. Extend deliberately — see the module docstring.
 _WATCHED = ("Display",)
 
-SOURCE_DIR = Path("wingman")
+# Anchored to this file, not the working directory: a relative "wingman" from
+# any other directory globbed nothing and every guard below passed (CR-021-03).
+SOURCE_DIR = Path(__file__).resolve().parent.parent / "wingman"
 
 # (module, enclosing function) -> (count, why it is allowed)
 _APPROVED_SITES = {
@@ -48,6 +50,16 @@ _APPROVED_SITES = {
         1, "once per session, on the guard's own thread (ADR 162): it polls the "
            "nested screen's size every second, and an Xlib connection is not safe "
            "to share with the injection thread that owns the shared one"),
+    ("window_frame_guard.py", "_open_display"): (
+        1, "once per session, on the guard's own thread (ADR 220): WindowFrameGuard._run "
+           "opens it before its polling loop and closes it in its finally, and start() "
+           "never runs a second thread; an Xlib connection is not safe to share with the "
+           "injection thread that owns the shared one"),
+    ("takeover_record.py", "_display"): (
+        1, "once per session, on the recorder's own thread (ADR 237): _XInputs opens it on "
+           "the first read of a takeover and keeps it, and reopens it only after a failed "
+           "read closed it; polling at 50 Hz through the shared one would hold "
+           "_display_lock against the injection thread"),
 }
 
 _GUIDANCE = """
@@ -85,7 +97,9 @@ def _sites_in(path: Path) -> dict:
 
 def _scan() -> dict:
     sites: dict = {}
-    for path in sorted(SOURCE_DIR.glob("*.py")):
+    paths = sorted(SOURCE_DIR.glob("*.py"))
+    assert paths, f"no modules under {SOURCE_DIR}: the guard would scan nothing"
+    for path in paths:
         sites.update(_sites_in(path))
     return sites
 

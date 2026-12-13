@@ -44,6 +44,13 @@ def _compact(text: str) -> str:
     return re.sub(r"[^A-Z0-9]", "", text.upper())
 
 
+def same_weapon(a: str, b: str) -> bool:
+    """Two reads of the panel name one weapon: equal letters and digits, or as
+    close as `classify`'s own match ("AIM-ZE Sparrow" for "AIM-7E Sparrow")."""
+    a, b = _compact(a), _compact(b)
+    return a == b or difflib.SequenceMatcher(None, a, b).ratio() >= _FUZZY_RATIO
+
+
 def classify(name: str, classes: dict) -> "tuple[str | None, str]":
     """(class, fire mode) of a weapon name, by the first class with a matching
     word; (None, "tap") when none matches."""

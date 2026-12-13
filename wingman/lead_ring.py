@@ -22,6 +22,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from .round_trial import RoundTrial
 from .suppressed import log_suppressed
 
 logger = logging.getLogger(__name__)
@@ -301,29 +302,11 @@ class LeadRingWatch:
         return "; ".join(parts) + "; colours: " + cols
 
 
-class RingAimTrial:
+class RingAimTrial(RoundTrial):
     """Design 021 Phase 3: this round's arm. `ring` (with probability `share`)
     steers the crosshair onto the lead ring and fires on it; `marker` steers at
     the tracked marker and fires on the marker rule, as before. Drawn once a
     round at the round start (main loop); read on the pursuit thread."""
 
     def __init__(self, share: float, rng: "random.Random | None" = None) -> None:
-        if not 0.0 <= share <= 1.0:
-            raise ValueError(f"steer_share {share!r} is outside 0 to 1")
-        self.share = float(share)
-        self._rng = rng if rng is not None else random.Random()
-        self.arm: "str | None" = None
-        self.rounds = 0
-
-    @property
-    def enabled(self) -> bool:
-        return self.share > 0.0
-
-    def new_round(self) -> "str | None":
-        """Draw this round's arm, or None while the trial is off."""
-        if not self.enabled:
-            self.arm = None
-            return None
-        self.arm = "ring" if self._rng.random() < self.share else "marker"
-        self.rounds += 1
-        return self.arm
+        super().__init__(share, "ring", "marker", label="steer_share", rng=rng)

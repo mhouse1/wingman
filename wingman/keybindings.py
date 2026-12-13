@@ -23,6 +23,9 @@ ROLL_RIGHT_KEY = 'l'       # FLIGHT_CONTROL_KEY barrel roll
 # own axis while j/l bank it into a turn (operator, 2026-11-16; ADR 185).
 BARREL_ROLL_KEY = ';'
 YAW_LEFT = BARREL_ROLL_KEY  # ADR 070's name for the same key
+# ADR 239: the four steering keys above. A hold_while_steering ability (the SU-47's
+# loop) holds `q` only while wingman holds one of these.
+FLIGHT_CONTROL_KEYS = (NOSE_UP_KEY, NOSE_DOWN_KEY, ROLL_LEFT_KEY, ROLL_RIGHT_KEY)
 AFTERBURNER_KEY = 'e'
 AIRBRAKE_KEY = 'd'
 # The jet's auxiliary feature (was the wing sweep): on the KF-21 it sends the
@@ -36,6 +39,12 @@ FIRE_MACHINE_GUN = 'a'
 FIRE_ACTIVE_WEAPON = 'f'
 SWITCH_WEAPON = 'g'
 SPECIAL_ABILITY = 'q'
+
+# --- Chat -------------------------------------------------------------------
+# The game's Good Luck emote. Only the legacy `starting_signal: good_luck` loop
+# taps it (ADR 189 made the HUD signal the default). It was also wingman's
+# mission start key until ADR 212 moved that hotkey to Home.
+GOOD_LUCK_EMOTE_KEY = 'u'
 
 # --- Camera -----------------------------------------------------------------
 PADLOCK_CAMERA = 'p'
@@ -70,8 +79,12 @@ _WATCHED_MANEUVER_KEYS = (NOSE_UP_KEY, NOSE_DOWN_KEY, ROLL_LEFT_KEY, ROLL_RIGHT_
 # keyboard rather than injected, so they must not collide with the game bindings
 # above (test_keybindings.py asserts that).
 TOGGLE_WEAPON_LOOP_KEY = 'x'   # toggle the weapon firing loop
-MISSION_J20_KEY = 'u'          # start the configured mission
-                               # (mission.default_mission, ADR 145)
+MISSION_J20_KEY = 'home'       # start the configured mission
+                               # (mission.default_mission, ADR 145); in
+                               # GAME_BATTLE_MANUAL it hands the aircraft back.
+                               # Was 'u' until ADR 212: 'u' sits between the
+                               # i and j flight keys, so a slip while flying
+                               # by hand gave the aircraft back to wingman.
 MISSION_ACS_KEY = 'o'          # start ACS_MISSION (docs/missions/acs.md, ADR 160)
 CANCEL_MISSION_KEY = 'end'     # cancel the active mission
 CAPTURE_SCREEN_SHOT = 'v'      # capture a screenshot (testing/debugging)
@@ -92,8 +105,7 @@ FINISH_ROUND_THEN_EXIT = 'z'    # finish the round, exit wingman at the lobby,
 #   EMOTE3   Defend
 #   EMOTE4   Attack          bind to T — pairs with Design 003 target painting,
 #                            for marking targets for the weapon loop
-#   EMOTE5   Good luck       bind to 'u', same key as the J20 mission so it is
-#                            easy to reach at the start of a match
+#   EMOTE5   Good luck       bound to 'u' (GOOD_LUCK_EMOTE_KEY)
 #   EMOTE6   Well Played
 #   EMOTE7   Wow!
 #   EMOTE8   Thanks!

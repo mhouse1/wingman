@@ -69,9 +69,6 @@ class _Ctrl:
         self.rolls += 1
         return True
 
-    def pursuit_evade_on_alert(self, ts):
-        return (None, False)
-
 
 def _alert(waits, ready):
     from wingman.tick_handlers import AmmoEventsHandler

@@ -4,7 +4,7 @@ Wingman flies a fighter jet in MetalStorm (PC) on its own. It reads the screen,
 decides what to do, and presses the keys, for hours at a time, on an ordinary
 CPU.
 
-Current version: v1.9.4 — runs on **Windows** and **Linux** (GNOME Wayland, Ubuntu 24.04 or later), on **CPU only**, from a low-end laptop to a desktop workstation.
+Current version: v1.10.0 — runs on **Windows** and **Linux** (GNOME Wayland, Ubuntu 24.04 or later), on **CPU only**, from a low-end laptop to a desktop workstation.
 
 ![Wingman mid-fight: one enemy destroyed, already chasing the next](docs/images/game-battle-hud-pursuit.png)
 
@@ -73,15 +73,17 @@ One full match cycle:
 
 Manual takeover is always available: press **Enter** at the game window, from
 the Good Luck countdown on (see Runtime Hotkeys). It holds until the round ends
-or you press **`u`**, and the next round starts under wingman.
+or you press **`Home`** ([ADR 212](docs/adr/212-the-mission-start-key-moves-from-u-to-home.md)), and the next round starts under wingman.
 
 ### Current Capabilities
 
 | Capability | Status |
 |------------|--------|
-| Fully unattended match loop: hours-long sessions with zero input | ✅ |
+| Fully unattended match loop: hours-long sessions with zero input, closing and restarting the game every 30 rounds ([ADR 202](docs/adr/202-restart-the-game-every-30-rounds.md)) | ✅ |
 | Behavior-tree tactic selection (Engage, MissileEvade, Climb, Disengage, Eject), with shadow-first rollout of new tactics (ADR [024](docs/adr/024-phase3-behavior-tree-architecture.md)/[070](docs/adr/070-missile-evade-tactic.md)/[073](docs/adr/073-climb-tactic-shadow-first.md)) | ✅ |
 | ACS any-jet combat: target tracking, icon-directed search, two-axis pursuit, boresight firing (Design [011](docs/hldd/011-acs-mode-hldd.md)/[015](docs/hldd/015-target-tracking-pursuit-mode-hldd.md)) | ⚙️ in progress |
+| Weapons by name: the selected weapon is read from its panel and fired as its class needs, a tap or a hold on the lead ([ADR 180](docs/adr/180-the-rocket-pod-holds-f-on-its-lead-diamond-instead-of-tapping.md)); the chase steers the crosshair onto the gun's lead ring and fires while it shows ([Design 021](docs/hldd/021-gun-aim-on-the-lead-ring-hldd.md), [ADR 182](docs/adr/182-the-gun-holds-while-the-lead-ring-shows.md)) | ✅ |
+| Special abilities on any jet: each is a config row keyed by its HUD glyph, and an unknown one is pressed whenever it is lit (ADR [186](docs/adr/186-an-ability-aimed-on-its-lead-diamond-the-nuke.md)/[190](docs/adr/190-an-unknown-special-weapon-is-pressed-whenever-it-is-lit.md)) | ✅ |
 | Incoming-missile detection (template matching with OCR fallback) and flare response ([ADR 046](docs/adr/046-incoming-template-matching-replacement.md)) | ✅ |
 | Dual-sensor respawn detection and immediate restart when health returns (ADR [064](docs/adr/064-dual-sensor-respawn-detection.md)/[059](docs/adr/059-health-gated-immediate-mission-restart.md)) | ✅ |
 | Missiles-empty eject with a telemetry-verified dive (ADR [056](docs/adr/056-game-battle-eject-fsm-state.md)/[069](docs/adr/069-eject-impulse-rotation-and-ballistic-descent.md)) | ✅ |
@@ -91,6 +93,8 @@ or you press **`u`**, and the next round starts under wingman.
 | Ground-crash recovery: nose-up on the afterburner when altitude and descent rate predict an impact, with the airbrake in a steep dive or at 900 KPH and over, including inside an ACS ([Design 011](docs/hldd/011-acs-mode-hldd.md)) pursuit (ADR [086](docs/adr/086-climb-exit-attitude-and-time-to-ground-recovery.md)/[137](docs/adr/137-emergency-climb-airbrake-and-crash-instrument.md)/[148](docs/adr/148-a-dive-recovery-flies-through-a-pursuit.md)/[159](docs/adr/159-the-emergency-climbs-nose-up-carries-the-afterburner.md)) | ✅ |
 | Speed limit in dives during a pursuit: under 3,000 m, a dive steeper than 10 degrees gets the airbrake whenever the speed reads over 850 KPH, as objective approaches already do ([Design 001](docs/hldd/001-terrain-avoidance-hldd.md)) | ⚙️ live trial |
 | Terrain warnings from the forward view: the picture expanding round the flight path, outlines that grow, and a clear-path planner that checks the line to the target. Each one only logs; two agreeing within a second start the emergency climb ([Design 001](docs/hldd/001-terrain-avoidance-hldd.md)) | ⚙️ live trial |
+| Terrain service and free-airspace record: each arena's collision geometry, the position fix from the minimap, and the air flown through and survived, shown in 3D by `make airspace` (Design [020](docs/hldd/020-terrain-service-from-the-maps-own-geometry-hldd.md)/[017](docs/hldd/017-terrain-map-from-flight-footage-hldd.md)) | ⚙️ in progress |
+| Trials that learn: per-round trials draw their arm by Thompson sampling, and their shares move with the measured outcome (Design [022](docs/hldd/022-reinforcement-learning-over-wingmans-choices-hldd.md), ADR [211](docs/adr/211-the-start-climb-trial-moves-its-own-share.md)/[221](docs/adr/221-the-resupply-holdoff-trial-moves-its-share-on-score.md)/[223](docs/adr/223-the-map-warning-trial-moves-its-share-on-score.md)) | ⚙️ live trial |
 | Metric HUD telemetry (altitude, speed, flight-path angle) feeding eject, evade and climb (ADR [038](docs/adr/038-game-battle-altitude-speed-signals-for-phase3-and-eject-dive.md)/[067](docs/adr/067-metric-hud-units-pitch-normalization-recalibration.md)) | ✅ |
 | Manual takeover at any moment, and no key ever left held on exit ([SAF-001](docs/requirements/001-safety.md), [SAF-007](docs/requirements/001-safety.md)) | ✅ |
 | Per-mission and per-session statistics, including per-engagement survival (ADR [055](docs/adr/055-mission-level-statistics-tracker.md)/[070](docs/adr/070-missile-evade-tactic.md)) | ✅ |
@@ -122,6 +126,31 @@ and terrain is outlined, coloured by how soon it would be reached (white: not
 closing). The cyan `heading` marker is where the aircraft is going, and the
 magenta band runs from it to the target being pursued.*
 
+### How it knows the terrain
+
+The terrain service ([Design 020](docs/hldd/020-terrain-service-from-the-maps-own-geometry-hldd.md))
+loads each arena's collision geometry from the game's own map files, fixes the
+aircraft's position from the minimap, and logs the ground under it and the time
+to impact on every battle tick. Every flight adds to a free-airspace record of
+each arena: air an aircraft flew through and survived
+([Design 017](docs/hldd/017-terrain-map-from-flight-footage-hldd.md)).
+`make airspace` shows the jet flying through that scene in a browser, live from
+`wingman.log` or replayed from an archived log; `make airspace-build` rebuilds
+the records and scenes from the session logs.
+
+![The game on its nested display beside the airspace view: Stormbreak's collision geometry, golden paths and the jet's trail](docs/images/terrain-mapping1.png)
+
+![The same view with the ground layer and crash samples on](docs/images/terrain-mapping2.png)
+
+*Stormbreak, the game on the left and the airspace view on the right. Grey:
+the collision geometry; red circle: the arena edge; red, orange and yellow
+lines: golden paths into the resupply rings, coloured by the chance of a clean
+re-arm on their heading; cyan circles: ring sites. The green arrow is the jet,
+the cyan line its trail since it spawned, and the readout gives its altitude,
+the ground under it and its height over the record's flown floor. In the second
+picture the ground layer is on and the red diamonds are where aircraft
+crashed.*
+
 ---
 
 ## Quick Start
@@ -151,7 +180,7 @@ on your own display, and work bare when the nested game window has focus. See [A
 | Key | Action |
 |-----|--------|
 | `enter` | **Manual takeover** — wingman releases every control instantly; only flare deployment continues |
-| `u` | Start the mission for the jet on record (`mission.default_mission` when it has no profile) — and, while in manual, hand control back to wingman |
+| `home` | Start the mission for the jet on record (`mission.default_mission` when it has no profile) — and, while in manual, hand control back to wingman. Was `u` until [ADR 212](docs/adr/212-the-mission-start-key-moves-from-u-to-home.md) |
 | `o` | Start ACS_MISSION, taking the aircraft from a running mission |
 | `n` | Activate unattended mode (also auto-enabled from config) |
 | `end` | Cancel active mission |
@@ -166,7 +195,7 @@ on your own display, and work bare when the nested game window has focus. See [A
 
 **Missions.** The jet picks the mission ([ADR 171](docs/adr/171-the-jet-picks-the-mission-and-j20-comes-back-from-a-rearm.md)): the name on the lobby label is matched against
 `jet_profile.profiles`, and any other jet flies `mission.default_mission` in
-`wingman/config.yaml`. Battle entry and `u` launch it, and a respawn restarts it ([ADR 145](docs/adr/145-mission-jas39-cloak-and-u-launches-the-configured-mission.md)). There are
+`wingman/config.yaml`. Battle entry and `Home` ([ADR 212](docs/adr/212-the-mission-start-key-moves-from-u-to-home.md)) launch it, and a respawn restarts it ([ADR 145](docs/adr/145-mission-jas39-cloak-and-u-launches-the-configured-mission.md)). There are
 two. `acs` (ACS_MISSION, the default, [Design 011](docs/hldd/011-acs-mode-hldd.md))
 climbs, fires along the bore sight and hands over to pursuit; it was the Su-30 script, renamed once it flew other jets.
 `j20`, flown by the J-20, is the original padlock mission: when the primaries run out it descends, levels
@@ -192,8 +221,9 @@ Note: automated replay/capture test lanes disable hotkeys to avoid accidental in
 Layered lanes from fast unit checks to runtime-realistic gates:
 
 ```bash
+make test-fast          # the suite less its real-EasyOCR (`slow`) tests: the edit-and-run loop
 make test               # core pytest suite and HTML report — portable, runs on any clone
-make tp                 # fast preview bundle: test + ADR044/ADR045 gates + performance previews
+make tp                 # fast preview bundle: test + ADR044/ADR045 gates + runtime metrics
 make tp-full            # full preview bundle: tp + ADR037 PATH1/PATH2 real-OCR lane
 make rr-path1-gate      # ADR044 deterministic runtime replay gate (full wingman.main loop + assertions)
 make rr-live-path1-gate # ADR045 live-screen gate (desktop presenter + real monitor capture)
@@ -246,15 +276,6 @@ across 33 calibrated crops.
 
 Every session writes per-crop OCR timings and incoming→flare reaction latency to `docs/performance/current/`, which `make wrelease` promotes into `docs/performance/release/` as the comparison baseline. That baseline is not in git: it lives on veda, the only host that generates performance reports ([ADR 100](docs/adr/100-repository-growth-and-generated-artifacts.md) D8). `PerformanceTracker` fails the run if the current session regresses against that baseline beyond the thresholds in `config.yaml`.
 
-Live artifacts (regenerated by `make tp` / `make tp-full`):
-
-- `docs/performance/runtime-performance-trends.preview.html` — current, including uncommitted sessions
-- `docs/performance/runtime-performance-trends.html` — released baselines only
-
-The chart below is a historical snapshot covering v1.6.7 through v1.6.19, captured before the Linux migration; it is kept for the long-run trend, not as current data.
-
-![Runtime performance trend v1.6.7–v1.6.19](docs/performance/run_time_performance_tracking.png)
-
 ---
 
 ## Score and Resource Dashboard
@@ -266,7 +287,7 @@ wingman already writes into Postgres; both run in Docker beside Grafana, and the
 dashboard itself is provisioned from `grafana/dashboards/score-per-round.json`.
 
 ```bash
-make grafana         # start the stack, ingest, serve http://127.0.0.1:3000
+make grafana         # start the stack, ingest, serve http://127.0.0.1:3001
 make grafana-ingest  # load new rounds and samples into a running stack
 make grafana-down    # stop the stack (the rows stay in its volume)
 ```
@@ -286,19 +307,10 @@ average in blue and manual takeover in orange; the score range of each jet; and
 the squadron's leaderboard rank and trophies read from the lobby
 ([ADR 166](docs/adr/166-read-the-squadron-leaderboard-from-the-lobby.md)).*
 
-![Score dashboard over 30 days: squadron trend, wingman by jet, score and rounds per day, periods and tags](docs/images/dashboard_2.png)
-
-*Thirty days. Wingman by jet compares mean score, kills, deaths and assists per
-airframe ([ADR 167](docs/adr/167-read-each-rounds-jet-from-the-lobby.md)); the
-daily bars split rounds whose end-of-round panel was read from those that were
-not.*
-
-![Resource panels: memory, threads and open files, OCR time per sample, and resources per session](docs/images/dashboard_3.png)
-
-*The resource trail. Wingman's 5-minute `RESOURCE` samples chart wingman and
-game RSS, malloc live and retained, threads, open files and OCR time, with each
-session's growth in MB/h (the long-session leak tracked in
-[Performance 008](docs/performance/008-long-session-memory-leak-and-ocr-degradation.md)).*
+More views: [thirty days, with wingman by jet](docs/images/dashboard_2.png)
+([ADR 167](docs/adr/167-read-each-rounds-jet-from-the-lobby.md)) · [the resource
+trail](docs/images/dashboard_3.png): memory, threads, open files and OCR time
+per session ([Performance 008](docs/performance/008-long-session-memory-leak-and-ocr-degradation.md)).
 
 ---
 
@@ -342,6 +354,10 @@ Wingman evolves through deliberate phases, each raising the AI level of the syst
 | **3** | **Behavior tree for adaptive tactics: the aircraft chooses what to do from live battlefield state instead of following a fixed script — and the start of multi-instance squad coordination** | **Task planning** | **🎯 In progress (active)** |
 | 4 | Reinforcement learning — strategy improves from gameplay outcomes | Learning | Future |
 | 5 | Deep RL + vision — policies from raw frames | Research | Future |
+
+Learning has a first foothold ahead of Phase 4: the per-round trials already
+move their own shares with the measured outcome
+([Design 022](docs/hldd/022-reinforcement-learning-over-wingmans-choices-hldd.md)).
 
 **Multi-agent squad coordination is not a distant end-phase — it begins during Phase 3 and continues beyond it.** The behavior tree is what makes coordination practical: each Wingman instance can hold a role (aggressive, loiter, target-painting, support) as a tactic configuration of the same tree, so the first squad work is multiple instances flying complementary roles. Later phases deepen coordination (shared target priority, learned policies) rather than introduce it.
 
@@ -433,7 +449,10 @@ Roadmap: [`docs/PROJECT_AI_ROADMAP.md`](docs/PROJECT_AI_ROADMAP.md) · Architect
 | [`docs/hldd/015-target-tracking-pursuit-mode-hldd.md`](docs/hldd/015-target-tracking-pursuit-mode-hldd.md) | ACS ([Design 011](docs/hldd/011-acs-mode-hldd.md)) pursuit and icon-directed search, with rollout evidence and open questions |
 | [`docs/hldd/005-target-tracking-hldd.md`](docs/hldd/005-target-tracking-hldd.md) | ACS ([Design 011](docs/hldd/011-acs-mode-hldd.md)) target tracker: finding and locking enemy nameplates on screen |
 | [`docs/hldd/001-terrain-avoidance-hldd.md`](docs/hldd/001-terrain-avoidance-hldd.md) | Terrain avoidance: the direction (speed, dive angle and height first; the forward view second), the forward-view detectors, and the measurements behind both |
-| [`docs/hldd/017-terrain-map-from-flight-footage-hldd.md`](docs/hldd/017-terrain-map-from-flight-footage-hldd.md) | Free airspace record and golden resupply paths: where aircraft have flown safely on each arena, the flight planner's query on it, and a recorded path to each resupply ring. Builds on [Design 020](docs/hldd/020-terrain-service-from-the-maps-own-geometry-hldd.md)'s position fix. Not built yet |
+| [`docs/hldd/017-terrain-map-from-flight-footage-hldd.md`](docs/hldd/017-terrain-map-from-flight-footage-hldd.md) | Free airspace record and golden resupply paths: where aircraft have flown safely on each arena, the flight planner's query on it, a recorded path to each resupply ring, and the 3D airspace view (`make airspace`). Builds on [Design 020](docs/hldd/020-terrain-service-from-the-maps-own-geometry-hldd.md)'s position fix |
+| [`docs/hldd/020-terrain-service-from-the-maps-own-geometry-hldd.md`](docs/hldd/020-terrain-service-from-the-maps-own-geometry-hldd.md) | Terrain service: each arena's collision geometry from the game's map files, the position fix from the minimap, and the ground and time to impact on every battle tick |
+| [`docs/hldd/021-gun-aim-on-the-lead-ring-hldd.md`](docs/hldd/021-gun-aim-on-the-lead-ring-hldd.md) | Gun aim on the lead ring: finding the ring, firing while the crosshair is on it, steering onto it |
+| [`docs/hldd/022-reinforcement-learning-over-wingmans-choices-hldd.md`](docs/hldd/022-reinforcement-learning-over-wingmans-choices-hldd.md) | Reinforcement learning over wingman's choices: Thompson sampling for the per-round trials |
 | [`docs/hldd/018-score-per-round-in-grafana-hldd.md`](docs/hldd/018-score-per-round-in-grafana-hldd.md) | The Grafana dashboard: score per round, squadron rank and trophies, wingman by jet, and the resource trail |
 | [`docs/hldd/009-nested-display-isolation-hldd.md`](docs/hldd/009-nested-display-isolation-hldd.md) | Nested display lane: the four `DISPLAY` consumers and the takeover-key listener |
 | [`docs/hldd/008-gpu-accelerated-realtime-wingman-hldd.md`](docs/hldd/008-gpu-accelerated-realtime-wingman-hldd.md) | **A GPU-accelerated real-time profile** — batched GPU OCR, per-frame missile detection, and what must not regress. Design only; the CPU path stays the default |

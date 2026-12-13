@@ -58,6 +58,14 @@ CAPTURE_DIR = "test_screenshots/round_performance"
 MAX_READS = 6
 READ_INTERVAL_S = 0.3
 
+# ADR 208: once a frame shows the panel, this many more frames are grabbed at
+# once, this far apart, and the clicking goes on while they are read. A read
+# takes about 0.9 s of OCR, and the pages turn by themselves: on 2026-12-05
+# 07:15 the frame after a good read was already PILOT RANK. Grabbing the second
+# frame before reading the first is both faster and surer of the panel.
+SPARE_FRAMES = 2
+SPARE_INTERVAL_S = 0.1
+
 _SCORE_ALLOWLIST = "0123456789,."
 # A round's counts run to two digits, without a leading zero: the scoreboard's
 # columns read as '63/4/040' on 2026-10-29 03:18, which the old pattern took.
@@ -183,28 +191,63 @@ def read_panel(reader, frame, score_crop, kda_crop) -> PanelRead:
                      kda_text, score_text)
 
 
-def read_round(read_fn, grab_frame, sleep_fn=time.sleep) -> "tuple[RoundPerformance | None, list]":
+def read_round(read_fn, grab_frame, sleep_fn=time.sleep,
+               on_ready=None) -> "tuple[RoundPerformance | None, list]":
     """(the round's figures, [(frame, its PanelRead)] for each frame read). The
     figures are the first two frames in a row that read alike, or None when
-    none do in `MAX_READS` frames.
+    none do.
+
+    Frames are read `READ_INTERVAL_S` apart until one shows the panel, at most
+    `MAX_READS`. Then `SPARE_FRAMES` more are grabbed at once, `on_ready()` says
+    the reader needs the screen no longer, and the spares are read (ADR 208):
+    the panel is gone once the clicking resumes, so a round whose panel frames
+    never read alike is not read. `on_ready()` is also called when no frame
+    shows the panel.
 
     `read_fn(frame)` returns `read_panel`'s answer for one frame, or None when
     OCR could not run; `grab_frame()` a fresh frame, or None when there is none."""
-    previous = None
     reads = []
-    while len(reads) < MAX_READS:
-        if reads:
-            sleep_fn(READ_INTERVAL_S)
-        frame = grab_frame()
-        if frame is None:
-            break
-        panel = read_fn(frame)
-        reads.append((frame, panel))
-        reading = None if panel is None else panel.reading
-        if reading is not None and reading == previous:
-            return reading, reads
-        previous = reading
-    return None, reads
+    released = False
+
+    def _release():
+        nonlocal released
+        if not released:
+            released = True
+            if on_ready is not None:
+                on_ready()
+
+    try:
+        while len(reads) < MAX_READS:
+            if reads:
+                sleep_fn(READ_INTERVAL_S)
+            frame = grab_frame()
+            if frame is None:
+                break
+            panel = read_fn(frame)
+            reads.append((frame, panel))
+            previous = None if panel is None else panel.reading
+            if previous is None:
+                continue
+            spares = []
+            for k in range(SPARE_FRAMES):
+                if k:
+                    sleep_fn(SPARE_INTERVAL_S)
+                spare = grab_frame()
+                if spare is None:
+                    break
+                spares.append(spare)
+            _release()
+            for spare in spares:
+                panel = read_fn(spare)
+                reads.append((spare, panel))
+                reading = None if panel is None else panel.reading
+                if reading is not None and reading == previous:
+                    return reading, reads
+                previous = reading
+            return None, reads
+        return None, reads
+    finally:
+        _release()
 
 
 def describe_read(panel: "PanelRead | None") -> str:

@@ -16,7 +16,7 @@ from wingman.analyzer import GameState
 from wingman.controller import Controller
 from wingman.controller_config import ControllerConfig
 from wingman.hold_tactic import HoldTactic
-from wingman.keybindings import AFTERBURNER_KEY
+from wingman.keybindings import AFTERBURNER_KEY, AIRBRAKE_KEY
 
 
 def _ctrl(clear_s=0.3, max_s=5.0, state=GameState.GAME_BATTLE):
@@ -275,3 +275,41 @@ def test_the_evade_resumes_when_the_emergency_clears():
     c.note_incoming(True)
     assert c.is_afterburner_evading()
     _settle(c)
+
+
+# --- CR-022-01 / ADR 128 D9: so does the rearm climb-out's dive airbrake ------
+
+def test_no_press_under_the_rearm_dive_brake():
+    """2026-12-03 13:13:23: the climb-out braked a dive with the evade's burner
+    still down, for up to 3 s; the two cancel each other (ADR 137)."""
+    c = _ctrl(clear_s=2.0)
+    c._rearm_brake_held = True
+    c.note_incoming(True)
+    assert not c.is_afterburner_evading()
+    assert not _presses(c), "the throttle cancelled the rearm dive brake"
+    assert "rearm climb-out" in c._afterburner_evade_refusal()
+
+
+def test_the_rearm_dive_brake_mid_hold_ends_it_within_one_poll():
+    c = _ctrl(clear_s=10.0)
+    c.note_incoming(True)
+    assert c.is_afterburner_evading()
+    c._rearm_brake_held = True
+    assert _wait(lambda: not c.is_afterburner_evading(), timeout=1.0)
+    assert _releases(c), "the rearm dive brake left the afterburner pressed"
+
+
+def test_the_rearm_dive_brake_lifts_the_burner_before_it_goes_on(monkeypatch):
+    """As the approach brake does: the burner comes down before the airbrake goes up."""
+    c = _ctrl()
+    c._rearm_brake_held = False
+    calls = []
+    actuator = mock.MagicMock()
+    actuator.reevaluate.side_effect = lambda key: calls.append(
+        ("reevaluate", key, c._rearm_brake_held))
+    monkeypatch.setattr(controller_module, "_actuator", actuator)
+    c._climb_key.side_effect = lambda key, press, action: calls.append(
+        ("press" if press else "release", key, action))
+    c._rearm_airbrake(True)
+    assert calls == [("reevaluate", AFTERBURNER_KEY, True),
+                     ("press", AIRBRAKE_KEY, "rearm_climb")]

@@ -196,6 +196,40 @@ def test_a_log_takes_its_account_from_the_run_file_line():
         "a log cut off before the line names no account"
 
 
+# PerformanceTracker's start line (2026-12-01), as wingman/performance.py logs it.
+def _started(run_id):
+    return _line("02:00:00", f"PerformanceTracker: session run_id {run_id}")
+
+
+def test_a_log_cut_off_before_its_run_file_takes_its_account_from_the_start_line():
+    """2026-12-01: a `make r1` session ended when :3 went away, wrote no run
+    file, and its 24 rounds showed as "no account"."""
+    for run_id, account in (("20261201_003805", "mobius1"),
+                            ("20261201_003805_acct1", "mobius0"),
+                            ("20261201_003805_acct3", "mobius3")):
+        log = [_started(run_id)] + _LOG
+        assert {r.tags["account"] for r in rs.rows_from_log(log, "x")} == {account}
+        ranked = [_started(run_id),
+                  _line("02:10:00", "SQUADRON RANKING: rank 659, trophies 358,032")]
+        assert rs.rankings_from_log(ranked, "x")[0].tags["account"] == account
+
+
+def test_a_session_named_only_at_its_start_has_its_account_but_is_not_complete():
+    _, session = rs.resources_from_log([_started("20261029_040000_acct2")]
+                                       + _RESOURCE_LOG[:2], _SESSION_START)
+    assert (session.run_id, session.complete, session.tags) == (
+        None, False, {"account": "mobius2"})
+
+
+def test_a_listed_log_session_gets_its_account_and_a_named_one_keeps_its_own():
+    (run_id, account), = rs.LOG_ACCOUNTS.items()
+    def accounts(log, rid):
+        return {r.tags.get("account") for r in rs.with_log_account(rs.rows_from_log(log, rid), rid)}
+    assert accounts(_LOG, run_id) == {account}
+    assert accounts([_started("20261201_003805_acct2")] + _LOG, run_id) == {"mobius2"}
+    assert accounts(_LOG, "x") == {None}
+
+
 def test_a_session_rebuilt_from_its_log_is_read_again():
     starts = rs.loaded_starts(["20261029_071302_acct3", "20261030_072533_log", "20261029_185939"])
     assert starts == [rs.session_start("20261029_071302_acct3"),
@@ -316,13 +350,18 @@ def test_no_squadron_panel_depends_on_the_account():
     assert sqls and not any("tags" in sql or "account" in sql for sql in sqls)
 
 
-def test_the_jet_ranges_then_the_squadron_charts_sit_right_under_score_per_round():
-    """Operator, 2026-11-03: the jet ranges go under Score per round."""
+def test_memory_then_the_jet_ranges_then_the_squadron_charts_sit_under_score_per_round():
+    """Operator, 2026-11-03: the jet ranges go under Score per round. Operator,
+    2026-11-25: Memory per sample goes between them, at the same width, so memory
+    growth and score line up on one time axis."""
     dashboard = json.loads(Path("grafana/dashboards/score-per-round.json").read_text(encoding="utf-8"))
     place = {p["title"].split(" (")[0]: p["gridPos"] for p in dashboard["panels"]}
     score = place["Score per round: wingman and manual takeover"]
+    memory = place["Memory per sample"]
+    assert memory["y"] == score["y"] + score["h"]
+    assert (memory["x"], memory["w"]) == (score["x"], score["w"])
     jets = place["Score range by jet"]
-    assert jets["y"] == score["y"] + score["h"]
+    assert jets["y"] == memory["y"] + memory["h"]
     below = jets["y"] + jets["h"]
     assert place["Squadron rank per reading"]["y"] == below
     assert place["Squadron trophies per reading"]["y"] == below
@@ -544,10 +583,11 @@ def test_the_resource_panels_sit_under_the_score_panels_and_ignore_the_tags_box(
     assert [p["title"] for p in panels] == ["Memory per sample (MB)",
                                             "Threads and open files per sample",
                                             "OCR time per sample", "Resources per session"]
+    rest = panels[1:]  # Memory per sample sits under Score per round (2026-11-25)
     others = [p for p in dashboard["panels"] if p not in panels
               and not any("run_timings" in t["rawSql"] for t in p["targets"])]
-    assert min(p["gridPos"]["y"] for p in panels) == max(
-        p["gridPos"]["y"] + p["gridPos"]["h"] for p in others)
+    assert min(p["gridPos"]["y"] for p in rest) == max(
+        p["gridPos"]["y"] + p["gridPos"]["h"] for p in others + panels[:1])
     assert not any("tags @>" in t["rawSql"] for p in panels for t in p["targets"])
 
 

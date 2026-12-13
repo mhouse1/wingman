@@ -9,6 +9,7 @@ Usage: uv run pytest tests/test_tick_handlers.py -q
 import time
 from types import SimpleNamespace
 
+import pytest
 
 from wingman.analyzer import GameState
 from wingman.telemetry import TelemetrySignal, TelemetrySnapshot
@@ -54,12 +55,12 @@ class _CtrlStub:
         self.clicks.append(kw.get("region_name"))
 
 
-def _handler(analyzer, ctrl=None, **cfg):
+def _handler(analyzer, ctrl=None, lobby_manual=lambda: False, **cfg):
     base = {"waiting_fallback_min_elapsed_s": 0.0, "waiting_fallback_score_threshold": 2,
             "waiting_fallback_consecutive_required": 1, "waiting_fallback_diff_threshold": 0.08}
     base.update(cfg)
     return WaitingFallbackHandler(analyzer, ctrl or _CtrlStub(), base,
-                                  cancel_scan_interval_s=0.0)
+                                  cancel_scan_interval_s=0.0, lobby_manual=lobby_manual)
 
 
 class TestArming:
@@ -157,6 +158,17 @@ class TestPlayReclick:
         a = _AnalyzerStub(play_crop="READY", leave_pending=True)
         ctrl = _CtrlStub()
         h = _handler(a, ctrl, waiting_fallback_enabled=False, play_reclick_missed_interval=0.0)
+        h.on_state_change(GameState.GAME_WAITING)
+        h.tick(object(), GameState.GAME_WAITING)
+        assert ctrl.clicks == []
+
+    @pytest.mark.parametrize("crop", ["PLAY", "READY"])
+    def test_nothing_is_reclicked_during_lobby_manual(self, crop):
+        """SAF-001.5: the button on screen is the operator's to click."""
+        a = _AnalyzerStub(play_crop=crop)
+        ctrl = _CtrlStub()
+        h = _handler(a, ctrl, lobby_manual=lambda: True, waiting_fallback_enabled=False,
+                     play_reclick_missed_interval=0.0)
         h.on_state_change(GameState.GAME_WAITING)
         h.tick(object(), GameState.GAME_WAITING)
         assert ctrl.clicks == []
@@ -355,29 +367,15 @@ class _AmmoCtrlStub:
             raise self.flare_roll_error
         return True
 
-    # ADR 163: the controller's answer on an alert edge; tests set it.
-    pursuit_evade_result = (None, False)
-
-    def pursuit_evade_on_alert(self, ts):
-        self.pursuit_evade_alerts = getattr(self, "pursuit_evade_alerts", []) + [ts]
-        if isinstance(self.pursuit_evade_result, Exception):
-            raise self.pursuit_evade_result
-        return self.pursuit_evade_result
-
-    # ADR 165: the round starts the flare handler passes on; tests may set it to raise.
-    new_rounds = 0
-    new_round_error = None
-
-    def pursuit_evade_new_round(self):
-        self.new_rounds += 1
-        if self.new_round_error is not None:
-            raise self.new_round_error
-
-    # ADR 172: the terrain trial draws at the same round start.
+    # ADR 172: the round starts the flare handler passes on to the terrain
+    # trial; tests may set it to raise.
     agreement_rounds = 0
+    agreement_round_error = None
 
     def agreement_trial_new_round(self):
         self.agreement_rounds += 1
+        if self.agreement_round_error is not None:
+            raise self.agreement_round_error
 
     # Design 021 Phase 3: and the gun aim trial.
     gun_aim_rounds = 0
@@ -582,40 +580,12 @@ class TestFlares:
         h, _, c = _ammo(a)
         h.suppress_after_respawn(60.0)
         assert h.deploy_flares_on_new_incoming() is False
-        assert not getattr(c, "pursuit_evade_alerts", []), "a suppressed alert is no engagement"
 
-    def test_the_alert_edge_asks_the_controller_and_counts_the_arm(self):
-        """ADR 163: the summary's engagement opens first, then the arm and the
-        evade attach to it, all at the one alert time."""
-        stats = _StatsStub()
-        a = _AmmoAnalyzerStub(incoming=True, incoming_ts=100.0)
-        h, _, c = _ammo(a, stats=stats)
-        c.pursuit_evade_result = ("evade", True)
-        assert h.deploy_flares_on_new_incoming() is True
-        assert stats.events == ["flare_burst_deployed", "evade_trial_evade", "missile_evade"]
-        assert len(c.pursuit_evade_alerts) == 1
-
-    def test_a_control_engagement_counts_its_arm_and_no_evade(self):
-        stats = _StatsStub()
-        a = _AmmoAnalyzerStub(incoming=True, incoming_ts=100.0)
-        h, _, c = _ammo(a, stats=stats)
-        c.pursuit_evade_result = ("control", False)
-        h.deploy_flares_on_new_incoming()
-        assert stats.events == ["flare_burst_deployed", "evade_trial_control"]
-
-    def test_an_alert_outside_the_trial_adds_nothing(self):
+    def test_an_alert_edge_counts_its_burst(self):
         stats = _StatsStub()
         a = _AmmoAnalyzerStub(incoming=True, incoming_ts=100.0)
         h, _, _ = _ammo(a, stats=stats)
         h.deploy_flares_on_new_incoming()
-        assert stats.events == ["flare_burst_deployed"]
-
-    def test_a_failing_trial_costs_neither_the_flares_nor_the_engagement(self):
-        stats = _StatsStub()
-        a = _AmmoAnalyzerStub(incoming=True, incoming_ts=100.0)
-        h, _, c = _ammo(a, stats=stats)
-        c.pursuit_evade_result = RuntimeError("boom")
-        assert h.deploy_flares_on_new_incoming() is True
         assert stats.events == ["flare_burst_deployed"]
 
     def test_every_alert_edge_rolls_until_the_last_flare_is_out(self):
@@ -636,14 +606,13 @@ class TestFlares:
         h.deploy_flares_on_new_incoming()
         assert not getattr(c, "flare_rolls", [])
 
-    def test_a_failing_roll_costs_neither_the_flares_nor_the_trial(self):
+    def test_a_failing_roll_costs_neither_the_flares_nor_the_engagement(self):
         stats = _StatsStub()
         a = _AmmoAnalyzerStub(incoming=True, incoming_ts=100.0)
         h, _, c = _ammo(a, stats=stats)
         c.flare_roll_error = RuntimeError("boom")
-        c.pursuit_evade_result = ("control", False)
         assert h.deploy_flares_on_new_incoming() is True
-        assert stats.events == ["flare_burst_deployed", "evade_trial_control"]
+        assert stats.events == ["flare_burst_deployed"]
         assert c.flare_rolls[0].wait(timeout=3.0)
         assert c.flares_deployed == 3
 
@@ -657,18 +626,17 @@ class TestFlares:
         assert c.reloads == 1
 
 
-class TestEvadeTrialRounds:
-    """ADR 165: the flare handler tells the trial where a round starts, by the
-    session summary's own rule: entering a battle state from outside one."""
+class TestRoundStarts:
+    """The flare handler tells the trials where a round starts, by the session
+    summary's own rule: entering a battle state from outside one."""
 
     def test_a_battle_entry_from_outside_a_battle_starts_a_round(self):
         h, _, c = _ammo()
         h.on_state_change(GameState.GAME_WAITING, GameState.GAME_LOBBY)
         h.on_state_change(GameState.GAME_STARTING, GameState.GAME_WAITING)
-        assert c.new_rounds == 0
+        assert c.agreement_rounds == 0
         h.on_state_change(GameState.GAME_BATTLE, GameState.GAME_STARTING)
-        assert c.new_rounds == 1
-        assert c.agreement_rounds == 1           # ADR 172, the same round start
+        assert c.agreement_rounds == 1           # ADR 172
         assert c.gun_aim_rounds == 1             # Design 021 Phase 3, the same
         assert c.closing_brake_rounds == 1       # ADR 179, the same
 
@@ -678,23 +646,24 @@ class TestEvadeTrialRounds:
         h.on_state_change(GameState.GAME_BATTLE_EJECT, GameState.GAME_BATTLE)
         h.on_state_change(GameState.GAME_BATTLE_MANUAL, GameState.GAME_BATTLE_EJECT)
         h.on_state_change(GameState.GAME_BATTLE, GameState.GAME_BATTLE_MANUAL)
-        assert c.new_rounds == 1
+        assert c.agreement_rounds == 1
         h.on_state_change(GameState.GAME_END_B, GameState.GAME_BATTLE)
         h.on_state_change(GameState.GAME_LOBBY, GameState.GAME_END_B)
         h.on_state_change(GameState.GAME_BATTLE, GameState.GAME_STARTING)
-        assert c.new_rounds == 2
+        assert c.agreement_rounds == 2
 
     def test_a_start_mid_battle_is_a_round(self):
         """Wingman started on a battle: GAME_UNKNOWN to GAME_BATTLE opens one."""
         h, _, c = _ammo()
         h.on_state_change(GameState.GAME_BATTLE, GameState.GAME_UNKNOWN)
-        assert c.new_rounds == 1
+        assert c.agreement_rounds == 1
 
     def test_a_failing_round_start_costs_the_state_change_nothing(self):
         h, _, c = _ammo()
-        c.new_round_error = RuntimeError("boom")
+        c.agreement_round_error = RuntimeError("boom")
         h.on_state_change(GameState.GAME_BATTLE, GameState.GAME_STARTING)
-        assert c.new_rounds == 1
+        assert c.agreement_rounds == 1
+        assert c.gun_aim_rounds == 1             # the other trials still start
         assert h.battle_started_ts > 0.0
 
 

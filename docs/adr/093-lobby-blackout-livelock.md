@@ -108,6 +108,79 @@ Ending the session is the right terminal action for an unattended run: a
 finished session with an honest summary is far more useful than a process that
 logs for eight hours and flies for one.
 
+**Revised 2026-12-01 (Draft): the guard's safe point is any state but a battle.**
+As built, the hard limit waited for the shared guard safe point, the lobby with no
+mission running. A stall is no state change for the hard limit, so a stall that
+starts outside the lobby can never reach it. On 2026-12-01 the servers went down
+for maintenance during matchmaking. The lobby under its "Server Maintenance in
+Progress" banner, with the queue's CANCEL button, read as `GAME_UNKNOWN` from
+11:13:33. The soft limit fired at 11:18:37 and the hard limit at 11:28:37, which
+logged "ending the session". The session was still running 90 s later (measured).
+
+The liveness guard now ends the session in any state outside `BATTLE_STATES`
+when no mission is running, the squadron board is down and the operator is not
+holding the lobby (SAF-001.5). The lobby-only point stays for the memory guard,
+which has no reason to stop anywhere else. No guard ends a session in a battle
+state. A stall in matchmaking that ends this way can leave a match forming with
+nobody to fly it. After 15 minutes with no state change, that is accepted.
+
+**Revised 2026-12-01 (Draft): the "Update Required" dialog ends the session at
+once.** The maintenance ended with a client update. By 12:45 the game showed "Update Required — A new update is available, please download it.
+DOWNLOAD" over its login screen, and the session sat there until the operator
+stopped it at 17:38 (measured: the 10:16 log ends at 17:38:22). The stall scan
+was already reading `STALL_*` crops on that screen and finding none.
+
+A `STALL_UPDATE_REQUIRED` crop on the dialog's title is now first in the stall
+batch, so it is read only in `GAME_UNKNOWN` or `GAME_STARTING_STALLED` after the
+15 s dwell, never in a battle. Its action clicks nothing: DOWNLOAD starts the
+update, and updating the game is the operator's. Instead the session ends, the
+game and its display close as they do for `z`, and wingman exits 0 rather than
+ADR 202's 75, so `make r` does not relaunch into the same dialog. This replaces
+the liveness guard's 15 minutes for this screen with about 15 s. The real-OCR
+check reads the title on the captured frame and stays quiet on a normal lobby
+(`tests/test_stall_crops_ocr.py`). The reference frame,
+`test_screenshots/STALL_UPDATE_REQUIRED.png`, is that capture scaled to
+1920x1200 with the Starform ID and client line blanked.
+
+**Revised 2026-12-04 (Draft): the reload prompt ends the session for a
+relaunch.** A second update dialog appeared mid-session. At 16:45 on 2026-12-04
+(the 15:51 `make r3` session, after 9 rounds), matchmaking failed
+(`CREATION_FAILED`). The FSM went `GAME_STARTING_STALLED` at 16:48:04 and then
+`GAME_UNKNOWN` at 16:48:11. The game was showing "NEW UPDATES AVAILABLE! We need
+to reload to apply the latest changes, then you can get right back to the fight!
+RELOAD NOW" over the blurred lobby
+(`test_screenshots/unknown_anomalies/unknown_20261204_165247_stuck276s.png`).
+The stall scan read every `STALL_*` crop on it and found none. The soft limit
+fired at 16:53:12. The hard limit was due at about 17:03, and it ends the session
+with exit 0. That would have left the game on the dialog, and `make r3` does not
+relaunch (measured, from the shutdown code).
+
+It did not come to that. The lobby was back at 16:56:21 and the session played
+on. The game process had run since 15:51:06 and never restarted, so the reload
+happened in place. Wingman logged no click, so the operator most likely clicked
+RELOAD NOW (inferred).
+
+A `STALL_UPDATE_RELOAD` crop on this dialog's title is now second in the stall
+batch, after `STALL_UPDATE_REQUIRED`, under the same gate. Its action clicks
+nothing either. Unlike Update Required, the prompt says a reload applies the
+update, and every ADR 202 cycle already closes and relaunches the game. So the
+session closes the game and exits 75, and `make r` relaunches it.
+
+- **When it relaunches.** Only while the cycle is on and at least one round
+  has finished since this launch, and only if no stop of the operator's own is
+  pending.
+- **Otherwise** it ends the session as for Update Required, with exit 0 and no
+  relaunch. A prompt before any round means the last relaunch did not load the
+  update, so another relaunch would loop.
+- **Tests.** `SessionCycle.relaunch_for_reload` holds the rule and
+  `tests/test_update_reload_exit.py` tests it. The real-OCR check reads the title
+  on the captured frame, `test_screenshots/STALL_UPDATE_RELOAD.png`, and stays
+  quiet on a normal lobby.
+- **Not decided here:** clicking RELOAD NOW. The 16:56 reload took the game
+  back to its lobby in place, so a click is likely quicker than a relaunch, which
+  costs ADR 202's 120 s wait plus a game launch. Clicking an update button is the
+  operator's call.
+
 ### 3. Keep the alarm alive while the fault does
 
 Decouple the warning cadence from `max_per_episode`. Captures stay capped —
