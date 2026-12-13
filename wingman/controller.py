@@ -161,6 +161,34 @@ def keys_wingman_holds() -> "tuple[str, ...]":
     """Keys wingman pressed and has not released (ADR 237 marks them in a takeover recording)."""
     return tuple(_actuator.held())
 
+
+def flight_keys_held() -> "tuple[str, ...]":
+    """The flight control keys (i, k, j, l) wingman holds down now (ADR 239)."""
+    held = _actuator.held()
+    return tuple(k for k in _keybindings.FLIGHT_CONTROL_KEYS if k in held)
+
+
+def _press_special(ctrl, key: str, label: str, until, alongside):
+    """Press `key` for a special weapon hold; return the release check to poll.
+
+    With `alongside` (ADR 239) the key goes down only while one of those keys is
+    down, and the Actuator lifts it with the last of them; the returned check then
+    names "flight keys up" once it has, so the hold's thread ends there."""
+    if ctrl._simulate_os_input:
+        ctrl._record_action_intent("key_press", key=key, action=label)
+        return until
+    if not alongside:
+        _press_key(key, owner=label)
+        return until
+    _actuator.press_alongside(key, label, alongside, focus_gate=True)
+
+    def _until():
+        if label not in _actuator.held().get(key, ()):
+            return "flight keys up"
+        return until()
+
+    return _until
+
 # A failed key RELEASE is the start of a stuck-key incident, and the key does not
 # come back when this process dies: on Linux XTest key state lives in the X
 # SERVER and survives for the whole session; on Windows the injected key stays
@@ -223,6 +251,7 @@ from .keybindings import (                                          # noqa: F401
     AUXILIARY_FEATURE_KEY,
     YAW_LEFT,
     BARREL_ROLL_KEY,
+    FLIGHT_CONTROL_KEYS,
     _WATCHED_MANEUVER_KEYS,
 )
 
@@ -4302,11 +4331,11 @@ class Controller:
                                 ignore_cancel=ignore_cancel)
 
     def hold_special_weapon(self, until, max_s: float, label: str = "special_weapon",
-                            cap_reason: str = "cap") -> bool:
-        """ADR 203: hold SPECIAL_ABILITY until `until()` names a reason to let go
-        (the fuel reads empty), or `max_s` passes. For an ability the game spends
-        only while `q` is held (the MiG-21's boost, operator 2026-11-24). A timed
-        hold (ADR 207) passes `max_s` as its length and names it in `cap_reason`.
+                            cap_reason: str = "cap", alongside=None) -> bool:
+        """ADR 203: hold SPECIAL_ABILITY until `until()` names a reason to let go or
+        `max_s` passes (a timed hold, ADR 207, names it in `cap_reason`). With
+        `alongside` (ADR 239) `q` is down only while one of those keys is: the
+        Actuator lifts it with the last of them, and the hold ends there.
 
         Let go too on manual takeover (SAF-001), on leaving battle, on exit, and on
         the flight writers' stop. Returns True when the hold started; False when
@@ -4322,13 +4351,17 @@ class Controller:
             return False
 
         def _body():
-            self._run_special_hold(until, float(max_s), label, cap_reason)
+            self._run_special_hold(until, float(max_s), label, cap_reason, alongside)
 
         return self._special_hold.start(_body, thread_name="SpecialHold")
 
     def special_hold_active(self) -> bool:
         """True while hold_special_weapon holds `q` (ADR 203)."""
         return self._special_hold.is_running()
+
+    def flight_keys_held(self) -> "tuple[str, ...]":
+        """ADR 239: the flight control keys wingman holds down now."""
+        return flight_keys_held()
 
     def _special_hold_refusal(self) -> "str | None":
         if self._manual_takeover_active():
@@ -4339,18 +4372,14 @@ class Controller:
         return None
 
     def _run_special_hold(self, until, max_s: float, label: str,
-                          cap_reason: str = "cap") -> None:
+                          cap_reason: str = "cap", alongside=None) -> None:
         """Thread body for hold_special_weapon: press, wait for a reason, release."""
         key = SPECIAL_ABILITY
         started = time.time()
         reason = cap_reason
         self._inc_programmatic_key(key)
-        release_span = 0.0
         try:
-            if self._simulate_os_input:
-                self._record_action_intent("key_press", key=key, action=label)
-            else:
-                _press_key(key, owner=label)
+            until = _press_special(self, key, label, until, alongside)
             while time.time() - started < max_s:
                 try:
                     why = until()

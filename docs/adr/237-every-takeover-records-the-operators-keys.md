@@ -1,8 +1,8 @@
 # ADR 237 — Every Takeover Records the Operator's Keys
 
-| Status | Date       | Wingman Version |
-|--------|------------|-----------------|
-| Draft  | 2026-12-13 | 1.10.0          |
+| Status   | Date       | Wingman Version |
+|----------|------------|-----------------|
+| Accepted | 2026-12-13 | 1.10.0          |
 
 The first build of [Design 022](../hldd/022-reinforcement-learning-over-wingmans-choices-hldd.md) Phase 7.
 Operator, 2026-12-13: "the goal is to bring wingman performance to better than human level". Rounds the
@@ -75,3 +75,13 @@ operator flies score 1,033 a round, and wingman alone scores 445
   a `deploy_flares` press. The one unmarked `space` press (07:44:36.372) was the operator's.
 - Validation 3: no deaf-listener line, and the takeover entered on the operator's `enter` as before.
   Read again at the session's end.
+
+**Read 2026-12-13 08:05, the whole session** (06:34:17 to the operator's `z` at 08:03:55, 14 rounds,
+two takeovers, 914 rows): all three checks are met, so the ADR is Accepted.
+
+- Validation 1: the `takeover` rows came 0.049 and 0.027 s after the log's entries, the `handback`
+  rows 0.003 and 0.014 s after its exits. All 455 `kdown` rows had their `kup`.
+- Validation 2: wingman's 18 flare presses in the takeovers were all recorded and marked; the
+  operator's 4 `space` presses were not.
+- Validation 3: no deaf-listener line in the session, and both takeovers entered on the operator's
+  `enter`.

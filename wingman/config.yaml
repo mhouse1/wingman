@@ -592,6 +592,23 @@ session_cycle:
   enabled: true
   rounds: 30                  # 2 for the 2026-11-23 trial; 30 is about 3.5 h
   wait_s: 120
+# ADR 238 (Design 022 Phase 7): the score popup right of the reticle (a running
+# total over the latest event's label: DESTROYED, CAPTURED, HOLDING, DEFENDED)
+# read on the OCR pool at most every min_interval_s in battle, and each step of
+# the total logged as SCOREPOP:. A step counts once confirm_reads reads agree; a
+# popup gone for gap_s ends the streak; a step over max_step is a misread (a
+# plus read as 4). Shadow: nothing steers on it. It gives each kill and objective
+# a time, which the scoreboard's per-round counts do not. One read a second: the
+# reads share the OCR pool with the incoming, health and ammo reads (~0.5 s each).
+score_popup:
+  enabled: true
+  min_interval_s: 1.0
+  confirm_reads: 2
+  gap_s: 2.5
+  max_step: 1000
+  # Each step's crop, kept under the capture budget, to check the crop's depth and
+  # the labels against real popups ("" saves none).
+  audit_dir: test_screenshots/score_popup
 # ADR 237 (Design 022 Phase 7, operator 2026-12-13: wingman is to beat the
 # operator's score): through each takeover on the nested display, the keys and
 # pointer buttons that go down and up are written to <dir>/<session>/input.csv,
@@ -805,7 +822,18 @@ special_weapon: {enabled: true, sectors: 16, min_lit_sectors: 14, min_lit_when_c
     # `v` screenshots of 18:18:26 and 18:19:20, 0.26 or less against every other
     # glyph (ADR 234).
     sparkle_swirl: {glyph: test_screenshots/special_weapon/glyphs/sparkle_swirl.png,
-      trigger: hold_while_incoming}},
+      trigger: hold_while_incoming},
+    # Operator, 2026-12-13 (the SU-47 Berkut, a looping arrow): it "should be only
+    # activated by holding the 'q' button when holding down any flight control key".
+    # `q` goes down only while wingman holds i, k, j or l, and the Actuator lifts it
+    # before the last of them goes up. Tapped alone under unknown_trigger (155 taps,
+    # 14:13-14:49), each tap emptied the ring. The operator's six uses that afternoon
+    # each pressed `q` with a flight key already down, for 1.6-7.5 s. The glyph scores
+    # 1.00 and 0.97 on the READY `v` screenshots of 14:36:14 and 14:37:49 and 0.24 or
+    # less against every other glyph. Of 7,146 saved icon crops, each one that does not
+    # show it lit scores 0.44 or less (the highest: a cooldown count over it) (ADR 239).
+    loop_turn: {glyph: test_screenshots/special_weapon/glyphs/loop_turn.png,
+      trigger: hold_while_steering}},
   # ADR 186: an ability fired on its lead (trigger lead_aligned). The diamond is
   # searched within search_px of the crosshair (px at 1200 high), counts from
   # min_score (the four diamonds of 2026-11-17 scored 0.79-0.83, nothing else in

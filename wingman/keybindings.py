@@ -23,6 +23,9 @@ ROLL_RIGHT_KEY = 'l'       # FLIGHT_CONTROL_KEY barrel roll
 # own axis while j/l bank it into a turn (operator, 2026-11-16; ADR 185).
 BARREL_ROLL_KEY = ';'
 YAW_LEFT = BARREL_ROLL_KEY  # ADR 070's name for the same key
+# ADR 239: the four steering keys above. A hold_while_steering ability (the SU-47's
+# loop) holds `q` only while wingman holds one of these.
+FLIGHT_CONTROL_KEYS = (NOSE_UP_KEY, NOSE_DOWN_KEY, ROLL_LEFT_KEY, ROLL_RIGHT_KEY)
 AFTERBURNER_KEY = 'e'
 AIRBRAKE_KEY = 'd'
 # The jet's auxiliary feature (was the wing sweep): on the KF-21 it sends the

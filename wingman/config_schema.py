@@ -97,7 +97,7 @@ _STR_LIST = Leaf(types=(list,), item_types=(str,))
 # tuple (tests/test_aimed_ability.py checks), kept here so the schema stays numpy-free.
 SPECIAL_WEAPON_TRIGGERS = ("incoming", "low_flares", "low_fuel", "gun_heat", "ready",
                            "lead_aligned", "charged", "hold_to_empty", "hold_for",
-                           "hold_while_incoming")
+                           "hold_while_incoming", "hold_while_steering")
 _NUM_LIST = Leaf(types=(list,), item_types=NUMBER)
 _HSV = Leaf(types=(list,), item_types=(int,), length=3)
 
@@ -1714,6 +1714,15 @@ SCHEMA = Section(
             "game_term_grace_s": SECONDS,
         }),
         # ADR 202 — end the session after N rounds; make r relaunches on exit 75.
+        # ADR 238 (Design 022 Phase 7): the score popup read as events, shadow.
+        "score_popup": Section(children={
+            "enabled": Leaf(types=(bool,), default=False),
+            "min_interval_s": Leaf(types=NUMBER, minimum=0.1, default=1.0),
+            "confirm_reads": Leaf(types=(int,), minimum=1, default=2),
+            "gap_s": Leaf(types=NUMBER, minimum=0.1, default=2.5),
+            "max_step": Leaf(types=(int,), minimum=1, default=1000),
+            "audit_dir": Leaf(types=(str,), default=""),
+        }),
         # ADR 237 (Design 022 Phase 7): the operator's keys through each takeover.
         "demonstration": Section(children={
             "enabled": Leaf(types=(bool,), default=False),

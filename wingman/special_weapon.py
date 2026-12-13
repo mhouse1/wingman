@@ -30,6 +30,8 @@ import time
 
 import numpy as np
 
+from .keybindings import FLIGHT_CONTROL_KEYS
+
 logger = logging.getLogger(__name__)
 
 # Bands as fractions of the ring's radius, measured on the 1920x1200 frames of
@@ -40,11 +42,14 @@ _INSIDE_BAND = (0.55, 0.78)
 _OUTSIDE_BAND = (1.22, 1.45)
 
 TRIGGERS = ("incoming", "low_flares", "low_fuel", "gun_heat", "ready", "lead_aligned",
-            "charged", "hold_to_empty", "hold_for", "hold_while_incoming")
+            "charged", "hold_to_empty", "hold_for", "hold_while_incoming",
+            "hold_while_steering")
 # Triggers that hold `q` down rather than tap it: hold_to_empty until the fuel reads
 # empty (ADR 203), hold_for for the row's `hold_s` seconds (ADR 207),
-# hold_while_incoming until the incoming warning has gone (ADR 234).
-HOLD_TRIGGERS = ("hold_to_empty", "hold_for", "hold_while_incoming")
+# hold_while_incoming until the incoming warning has gone (ADR 234),
+# hold_while_steering while wingman holds a flight control key (ADR 239).
+HOLD_TRIGGERS = ("hold_to_empty", "hold_for", "hold_while_incoming",
+                 "hold_while_steering")
 # Triggers the pursuit answers on its own pictures (aimed_ability.py), several
 # times a second, not the battle tick: the ability has to be aimed first (ADR 186).
 AIMED_TRIGGERS = ("lead_aligned",)
@@ -599,12 +604,16 @@ def special_hold_plan(trigger: str, sw: dict, analyzer, cfg: "dict | None",
       row's `fuel_at` (operator, 2026-11-24: "held until fuel reports 0%");
     - hold_for (ADR 207): the row's `hold_s`, named "held for 4 s";
     - hold_while_incoming (ADR 234): until the incoming warning has gone (operator,
-      2026-12-11: "held down until incoming missile is no longer detected").
+      2026-12-11: "held down until incoming missile is no longer detected");
+    - hold_while_steering (ADR 239): nothing here; the hold presses `q` alongside
+      the flight control keys (`hold_alongside`), and ends when the last goes up.
     The untimed holds stop at hold_max_s."""
     if trigger == "hold_for":
         hold_s = float(sw["hold_s"])
         return (lambda: None), hold_s, f"held for {hold_s:g} s"
     max_s = float(_setting(cfg or {}, "hold_max_s"))
+    if trigger == "hold_while_steering":
+        return (lambda: None), max_s, None
     if trigger == "hold_while_incoming":
         return (alert or MissileAlert(analyzer, cfg)).until(), max_s, None
     watch = FuelEmptyWatch(float(sw.get("fuel_at") or 0))
@@ -614,6 +623,16 @@ def special_hold_plan(trigger: str, sw: dict, analyzer, cfg: "dict | None",
         return f"fuel {pct}%" if watch.observe(pct, ts) else None
 
     return _until, max_s, None
+
+
+def hold_alongside(trigger: str) -> "tuple[str, ...] | None":
+    """ADR 239: the keys a hold trigger's `q` must go down with, or None.
+
+    hold_while_steering (operator, 2026-12-13, the SU-47's loop): "should be only
+    activated by holding the 'q' button when holding down any flight control key".
+    Their six uses that afternoon each pressed `q` with i, j, k or l already down and
+    let it go at or before that key; wingman's bare taps spent the ring every time."""
+    return FLIGHT_CONTROL_KEYS if trigger == "hold_while_steering" else None
 
 
 class SpecialWeaponPresser:

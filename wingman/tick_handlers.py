@@ -34,6 +34,7 @@ from .special_weapon import (
     HOLD_TRIGGERS,
     MissileAlert,
     SpecialWeaponPresser,
+    hold_alongside,
     resolve_profile,
     special_hold_plan,
 )
@@ -1371,6 +1372,8 @@ class AmmoEventsHandler:
         until, max_s, cap_reason = special_hold_plan(
             trigger, sw, self._analyzer, self._special_weapon_cfg, self._missile_alert)
         extra = {"cap_reason": cap_reason} if cap_reason else {}
+        if hold_alongside(trigger):
+            extra["alongside"] = hold_alongside(trigger)
         try:
             return bool(self._ctrl.hold_special_weapon(
                 until, max_s, label=f"special_weapon_{ability}", **extra))
@@ -1405,7 +1408,8 @@ class AmmoEventsHandler:
         alert; `low_flares` (the J-20's reload, operator 2026-11-02) while the flare
         count reads `flares_at` or fewer; `ready` (the JAS39's cloak) whenever the
         icon is lit; `hold_while_incoming` (ADR 234) holds `q` from an INCOMING
-        alert until its warning has gone. A jet without a `special_weapon` profile, or with the ability
+        alert until its warning has gone; `hold_while_steering` (ADR 239) holds it
+        only while wingman holds a flight control key. A jet without a `special_weapon` profile, or with the ability
         not unlocked (no icon), gets no press. Returns True when `q` went out."""
         sw = self._special_weapon_profile()
         if not sw:
@@ -1461,6 +1465,13 @@ class AmmoEventsHandler:
             # ADR 234: from an INCOMING alert, not LOCK WARNING alone (ADR 201).
             fired = self._missile_alert.inbound(
                 incoming_edge and not self._lock_warning_only())
+        elif trigger == "hold_while_steering":
+            # ADR 239: only while wingman holds a flight control key.
+            try:
+                fired = bool(self._ctrl.flight_keys_held())
+            except Exception as exc:
+                log_suppressed(logger, "flight_keys_held", exc)
+                fired = False
         else:
             fired = True
         if trigger == "charged":

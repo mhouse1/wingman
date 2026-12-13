@@ -58,6 +58,7 @@ from .round_performance import (CAPTURE_DIR as ROUND_PERFORMANCE_DIR, KDA_CROP, 
                                 save_frame as save_round_frame, unread_reason)
 from .round_trial import read_share, trial_spec
 from .takeover_record import start_takeover_recorder
+from .score_popup import start_score_popup
 from . import jet_name
 from .jet_name import JetRecheck, read_jet
 from . import squadron_ranking
@@ -1105,7 +1106,40 @@ def _start_shadow_readers(cfg, cap, analyzer, stats_tracker, *, live: bool):
         on_verdict=lambda verdict: stats_tracker.on_event(
             "death_card_" + verdict.replace(" ", "_"), time.time()))
     kill_card.start()
-    return kill_card, (start_fast_pullout(cfg, cap, analyzer) if live else None)
+    return (kill_card, start_fast_pullout(cfg, cap, analyzer) if live else None,
+            start_score_popup(cfg, cap, analyzer) if live else None)   # ADR 238
+
+
+def _rotate_previous_log(log_path: Path) -> "Path | None":
+    """Move the previous log to logs/<stem>_<last-write-time><suffix>; the
+    archive's path, or None when there was nothing to move or it failed.
+
+    Rotate, never truncate: mode="w" on a fixed filename destroyed two
+    sessions' forensic records (the 2026-07-30 log, 21,541 lines, was
+    overwritten before its review could re-verify anything). Rename is atomic,
+    and a process still holding the old fd is unaffected.
+
+    Never onto an archive that exists either. On 2026-12-13 a start refused by
+    the single-instance guard (SAF-014) rotated the running session's log at
+    08:26:40 and left a log of its own with the same last-write second. The
+    next start's rename replaced the session's 5.9 MB log with that one. A
+    name already taken gets _2, _3 and so on.
+    """
+    try:
+        if not log_path.exists() or log_path.stat().st_size == 0:
+            return None
+        stamp = datetime.fromtimestamp(log_path.stat().st_mtime).strftime("%Y%m%d_%H%M%S")
+        backup_dir = log_path.parent / "logs"
+        backup_dir.mkdir(exist_ok=True)
+        target, n = backup_dir / f"{log_path.stem}_{stamp}{log_path.suffix}", 1
+        while target.exists():
+            n += 1
+            target = backup_dir / f"{log_path.stem}_{stamp}_{n}{log_path.suffix}"
+        log_path.rename(target)
+        return target
+    except OSError as e:
+        print(f"WARNING: could not rotate previous log {log_path}: {e}", file=sys.stderr)
+        return None
 
 
 def main():
@@ -1167,22 +1201,9 @@ def main():
     handlers = [console_handler]
 
     if args.log_file:
-        # Rotate, never truncate: mode="w" on a fixed filename destroyed two
-        # sessions' forensic records (the 2026-07-30 log — 21541 lines —
-        # was overwritten before its review could re-verify anything). Rename
-        # the previous log into logs/<stem>_<last-write-time><suffix> before
-        # opening; rename is atomic and a process still holding the old fd is
-        # unaffected. mode="w" is kept for the NEW file so the ADR044/045
-        # replay validators still see only the current run's lines.
-        log_path = Path(args.log_file)
-        try:
-            if log_path.exists() and log_path.stat().st_size > 0:
-                stamp = datetime.fromtimestamp(log_path.stat().st_mtime).strftime("%Y%m%d_%H%M%S")
-                backup_dir = log_path.parent / "logs"
-                backup_dir.mkdir(exist_ok=True)
-                log_path.rename(backup_dir / f"{log_path.stem}_{stamp}{log_path.suffix}")
-        except OSError as e:
-            print(f"WARNING: could not rotate previous log {log_path}: {e}", file=sys.stderr)
+        # mode="w" is kept for the NEW file so the ADR044/045 replay
+        # validators still see only the current run's lines.
+        _rotate_previous_log(Path(args.log_file))
         file_handler = logging.FileHandler(args.log_file, mode="w", encoding="utf-8")
         file_handler.setFormatter(fmt)
         file_handler.setLevel(logging.DEBUG)
@@ -2331,7 +2352,7 @@ def main():
             (cfg.get("pursuit_mode") or {}).get("icon_steering")),
     )
     # Code Review 019 cycle 19 and ADR 230: the shadow readers on their own threads.
-    kill_card, fast_pullout = _start_shadow_readers(
+    kill_card, fast_pullout, score_popup = _start_shadow_readers(
         cfg, cap, analyzer, stats_tracker, live=not replay_mode and not capture_mode)
     respawn = RespawnHandler(
         analyzer, ctrl, mission_cfg,
@@ -3046,6 +3067,8 @@ def main():
         kill_card.stop()
         if fast_pullout is not None:
             fast_pullout.stop()
+        if score_popup is not None:
+            score_popup.stop()
         # ADR 099: a first Backspace ends the session but leaves MetalStorm up so
         # the operator can keep flying by hand. The hotkey hooks must therefore
         # survive cleanup(), or the second press has nothing listening for it.

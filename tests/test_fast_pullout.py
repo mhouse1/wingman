@@ -412,9 +412,14 @@ def test_the_shadow_readers_start_only_live(monkeypatch):
     started = []
     monkeypatch.setattr(wm, "start_fast_pullout",
                         lambda cfg, cap, analyzer: started.append(cap) or "monitor")
-    kill_card, fast = wm._start_shadow_readers(
+    # ADR 238: the score popup reader starts with them, live only.
+    monkeypatch.setattr(wm, "start_score_popup",
+                        lambda cfg, cap, analyzer: started.append("popup:" + cap) or "popup")
+    kill_card, fast, popup = wm._start_shadow_readers(
         {"kill_card": {"enabled": False}}, "cap", object(), None, live=True)
-    assert fast == "monitor" and started == ["cap"] and not kill_card.enabled
-    kill_card, fast = wm._start_shadow_readers(
+    assert (fast, popup) == ("monitor", "popup") and started == ["cap", "popup:cap"]
+    assert not kill_card.enabled
+    kill_card, fast, popup = wm._start_shadow_readers(
         {"kill_card": {"enabled": True}}, "cap", object(), None, live=False)
-    assert fast is None and started == ["cap"] and not kill_card.enabled
+    assert fast is None and popup is None and started == ["cap", "popup:cap"]
+    assert not kill_card.enabled
