@@ -38,6 +38,7 @@ import logging
 import math
 import os
 import random
+import time
 from dataclasses import dataclass
 
 import numpy as np
@@ -46,6 +47,7 @@ from .airspace import FREE, AirspaceQuery, AirspaceRecord, HeightMap, arena_keys
 from .config_schema import schema_default
 from .golden_path import GoldenArena, golden_files
 from .round_trial import RoundTrial
+from .suppressed import log_suppressed
 
 logger = logging.getLogger(__name__)
 
@@ -278,3 +280,33 @@ class TerrainEscape:
             cands.append(Candidate(name, impact, known_s, first_s))
         self.decisions += 1
         return choose(cands, fallback, self.min_known_s)
+
+
+def escape_act(ctrl, terrain, escape, map_name, reading, altitude, altitude_rate) -> "str | None":
+    """ADR 214: in an `escape` round the known-air way out replaces the map arm's own. It
+    decides on the measured warning, or wherever the map arm would act, and falls back to the
+    map arm's act. A manoeuvre holds the airframe from the chase for `hold_s`. Moved out of
+    BehaviorTreeHandler on 2026-12-11 to make ADR 229 room for ADR 232."""
+    fallback = terrain.map_act(reading)
+    if not escape.warning(reading) and fallback is None:
+        return None
+    now = time.time()
+    try:
+        decision = escape.decide(map_name, terrain.escape_paths(altitude, altitude_rate, now),
+                                 fallback)
+    except Exception as exc:
+        # CR-020-06: D1, the escape never flies less than the map arm. A scoring that fails
+        # (a record whose arrays disagree in shape) flies the map arm's act, with its hold.
+        log_suppressed(logger, "terrain_escape", exc)
+        decision = EscapeDecision(fallback, "fallback", f"scoring failed ({exc!r})")
+    act = decision.act
+    # The hold before the climb request: the pursuit's thread starts the climb on
+    # climb_wanted, and the objective hold-off reads the hold at that moment.
+    if act is not None:
+        hold = getattr(ctrl, "hold_terrain_escape", None)
+        if hold is not None:
+            hold(now + escape.hold_s)
+    terrain.note_act(act)
+    (logger.info if act is not None else logger.debug)("ESCAPE: %s (ADR 214)",
+                                                      decision.log_text())
+    return act

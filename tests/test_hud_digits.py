@@ -161,6 +161,49 @@ def test_junk_left_of_the_number_is_dropped(reader):
     assert reader.read(crop) == (379, 6161)
 
 
+def test_a_digit_fused_to_a_pixel_or_two_above_is_cut_to_the_band(reader):
+    """Live crop 224009 read 18 for 1821 (Anomaly 022): green fused 2 px above
+    the 2 made a blob 2 px taller than the band. That was too tall to take whole
+    and, while only blobs over 2 px taller were cut, too short to cut."""
+    crop = _crop("1160", "1821")
+    left = NUMBER_END - sum(_glyph(c).shape[1] for c in "1821") - 3
+    x2 = left + _glyph("1").shape[1] + 1 + _glyph("8").shape[1] + 1
+    cols = np.flatnonzero(_glyph("2")[0])
+    crop[ALT_TOP - 2:ALT_TOP, x2 + cols[0]:x2 + cols[-1] + 1] = GREEN
+    assert reader.read(crop) == (1160, 1821)
+
+
+def test_a_stray_row_above_a_digit_is_not_part_of_it(reader):
+    """Live crop 224622 read 640 for 540 (Anomaly 022): a row of green fused one
+    pixel above the 5 changed its shape. Rows above the band's top are dropped."""
+    crop = _crop("540", "7331")
+    left = NUMBER_END - sum(_glyph(c).shape[1] for c in "540") - 2
+    cols = np.flatnonzero(_glyph("5")[0])
+    crop[SPEED_TOP - 1, left + cols[0] - 3:left + cols[-1] + 1] = GREEN
+    assert reader.read(crop) == (540, 7331)
+
+
+# Live crops the reader misread on 2026-12-10 (Anomaly 022), as (speed,
+# altitude) read by eye. Each digit was fused to a pixel or two above the band
+# (cut short: 18 for 1821) or to a stray row on its top (640 for 540).
+_LIVE = {
+    "223622": (1006, 1755), "223738": (650, 1715), "224009": (1160, 1821),
+    "224308": (1170, 2111), "224450": (1310, 1192), "224622": (540, 7331),
+    "225641": (1082, 764), "225958": (1536, 2512), "230341": (1297, 1856),
+    "230404": (1343, 1291),
+}
+# Rows the reader leaves unread, as D3 allows: green terrain behind the number.
+_LIVE_UNREAD = {("224450", "speed"), ("230404", "speed")}
+
+
+@pytest.mark.parametrize("stamp", sorted(_LIVE))
+def test_live_crops_read_their_value(reader, stamp):
+    crop = cv2.imread(str(REPO / "tests" / "fixtures" / f"hud_digits_20261210_{stamp}.png"))
+    assert crop is not None
+    for row, got, truth in zip(("speed", "altitude"), reader.read(crop), _LIVE[stamp], strict=True):
+        assert got == (None if (stamp, row) in _LIVE_UNREAD else truth), row
+
+
 def test_a_blank_crop_reads_nothing(reader):
     crop = np.zeros((47, 83, 3), np.uint8)
     assert reader.read(crop) == (None, None)

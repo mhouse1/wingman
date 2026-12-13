@@ -55,7 +55,7 @@ def _rock_ctrl(monkeypatch, share=1.0, draw=True, margin=150.0, max_age=3.0):
         "bypass_holdoff_below_m": 300, "rock_share": share, "rock_margin_m": margin,
         "rock_max_age_s": max_age}})
     ctrl = _hold_ctrl(monkeypatch)
-    ctrl._pullout_rock_trial._rng = random.Random(1)
+    ctrl.pullout_rock_trial._rng = random.Random(1)
     if draw:
         ctrl.pullout_rock_new_round()
     ctrl._note_pursuit_objective("target")
@@ -84,7 +84,18 @@ def test_the_round_start_draws_logs_and_tags_the_arm(monkeypatch, caplog):
         ctrl.pullout_rock_new_round()
     assert notes == ["pullout_arm_rock"]
     assert "PULL-OUT TRIAL: round 1 — rock arm (ADR 222, share 1.00)" in _messages(caplog)
-    assert ctrl._pullout_rock_trial.arm == PULLOUT_ROCK
+    assert ctrl.pullout_rock_trial.arm == PULLOUT_ROCK
+
+
+def test_the_learned_share_main_sets_is_the_share_the_round_draws_with(monkeypatch, caplog):
+    """ADR 231: a live run's main sets the share trial-shares wrote on this trial
+    before the first round; the round line names it."""
+    ctrl = _rock_ctrl(monkeypatch, share=0.5, draw=False)
+    ctrl.pullout_rock_trial.share = 0.4
+    with caplog.at_level(logging.INFO, logger="wingman.controller"):
+        ctrl.pullout_rock_new_round()
+    assert any(m.endswith("arm (ADR 222, share 0.40)") for m in _messages(caplog))
+    assert ctrl.pullout_rock_trial.probability in (0.4, 0.6)
 
 
 def test_the_arm_tags_the_round_for_the_summary(tmp_path):
@@ -106,7 +117,7 @@ def test_with_the_trial_off_nothing_is_drawn_and_the_rock_changes_nothing(monkey
     notes = []
     ctrl.set_round_note(lambda name, ts: notes.append(name))
     ctrl.pullout_rock_new_round()
-    assert notes == [] and ctrl._pullout_rock_trial.arm is None
+    assert notes == [] and ctrl.pullout_rock_trial.arm is None
     ctrl.set_pullout_fresh_m(_LOWEST)
     ctrl.set_rock_under_m(_ROCK, time.time())
     ctrl.climb_mode(emergency=True)
@@ -136,7 +147,7 @@ def test_in_a_rock_round_a_pull_out_under_the_rock_breaks_the_hold(monkeypatch, 
 
 def test_in_a_fixed_round_the_same_reading_is_held(monkeypatch):
     ctrl = _rock_ctrl(monkeypatch, share=1e-9)
-    assert ctrl._pullout_rock_trial.arm == PULLOUT_FIXED
+    assert ctrl.pullout_rock_trial.arm == PULLOUT_FIXED
     ctrl.set_pullout_lowest_m(None)
     ctrl.set_pullout_fresh_m(_LOWEST)
     ctrl.set_rock_under_m(_ROCK, time.time())

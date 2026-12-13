@@ -17,6 +17,13 @@ flew. A live run reads it back (`read_share`). ADR 221 is the second, on score
 per round: the chance that the `first` arm scores more (`p_first_higher`, the
 same resampling, the means compared within each session).
 
+ADR 235: every per-round trial is one row of `TRIAL_SPECS`: its round tag, the
+prefix of the event that tags a round with its arm, its two arms, and, for a
+trial whose share follows its outcome, where its settings live. The stats
+tracker's tag table, `scripts/trial-shares.py` and the live run's share files
+all read it, so a trial cannot draw an arm that no round records (the turn
+brake did, from 2026-11-21 to 2026-12-12).
+
 Standard library only. `read_share` is the only I/O.
 """
 
@@ -26,10 +33,105 @@ import json
 import math
 import random
 from pathlib import Path
+from typing import NamedTuple
 
 # ADR 211: learned trial shares, one JSON file per trial. Untracked
 # (test_screenshots/ is git-ignored); only a live run reads it.
 TRIALS_DIR = Path(__file__).resolve().parent.parent / "test_screenshots" / "trials"
+
+# Design 022 Phase 5: the outcome an adaptive share follows.
+CRASHES, SCORE = "crashes", "score"
+# The settings an adaptive trial keeps in its config section, each after its prefix.
+ADAPTIVE_SETTINGS = ("share", "allocation", "floor", "max_step", "step_rounds")
+
+
+class Adaptive(NamedTuple):
+    """How a trial's share follows its outcome (Design 022 Phase 5). `adr` made it
+    adaptive. Its settings are `prefix` + ADAPTIVE_SETTINGS in the config section at
+    `section`. `outcome` is CRASHES (no-card deaths a round, fewer is better) or
+    SCORE (score a round, more is better). A live run logs the share it read as
+    `<log_label>: share ...`."""
+    adr: int
+    section: "tuple[str, ...]"
+    prefix: str
+    outcome: str
+    log_label: str
+
+    def schema_key(self, what: str) -> str:
+        """The dotted config key of one of its settings."""
+        return ".".join(self.section + (self.prefix + what,))
+
+
+class TrialSpec(NamedTuple):
+    """One per-round trial (ADR 235). `tag` is its round tag in the stats files and
+    names its share file. A round is tagged by the event `<event>_arm_<arm>`.
+    `decision` names the document that set the trial up, and `name` is how lines
+    and summaries call it. `adaptive` is None while its share is fixed."""
+    tag: str
+    event: str
+    first: str
+    second: str
+    decision: str
+    name: str
+    adaptive: "Adaptive | None" = None
+
+    @property
+    def arms(self) -> "tuple[str, str]":
+        return self.first, self.second
+
+    def event_name(self, arm: str) -> str:
+        """The event that tags a round with `arm`."""
+        return f"{self.event}_arm_{arm}"
+
+    @property
+    def share_file(self) -> Path:
+        """Where scripts/trial-shares.py writes its learned share (ADR 211)."""
+        return TRIALS_DIR / f"{self.tag}.json"
+
+
+TRIAL_SPECS = (
+    TrialSpec("mission", "mission", "j20", "acs", "ADR 171", "J-20 mission"),
+    TrialSpec("agree_resupply", "agree", "holdoff", "override", "ADR 172", "resupply holdoff",
+              Adaptive(221, ("behavior_tree", "climb", "warning_agreement"), "resupply_holdoff_",
+                       SCORE, "RESUPPLY HOLDOFF TRIAL")),
+    TrialSpec("map_warning", "map", "map", "control", "ADR 174", "map warning",
+              Adaptive(223, ("terrain_service",), "trial_", SCORE, "MAP TRIAL")),
+    TrialSpec("known_air", "escape", "escape", "control", "ADR 214", "known-air escape"),
+    TrialSpec("close_brake", "brake", "brake", "control", "ADR 179", "closing brake"),
+    TrialSpec("pullout_floor", "pullout", "rock", "fixed", "ADR 222", "pull-out rock",
+              Adaptive(231, ("behavior_tree", "climb", "pullout"), "rock_", SCORE, "PULL-OUT TRIAL")),
+    TrialSpec("hold_target", "hold", "hold", "evade", "ADR 181", "chase hold"),
+    TrialSpec("start_climb", "start", "skip", "climb", "ADR 204", "start climb",
+              Adaptive(211, ("acs_mission",), "start_skip_", CRASHES, "START CLIMB TRIAL")),
+    TrialSpec("golden_follow", "follow", "follow", "control", "ADR 205", "golden-path follower"),
+    TrialSpec("gun_aim", "gun", "ring", "marker", "Design 021 Phase 3", "gun lead ring"),
+    TrialSpec("overhang", "overhang", "way_out", "climb", "ADR 232", "overhang way out"),
+    TrialSpec("turn_brake", "turn", "brake", "control", "operator 2026-11-21", "turn brake",
+              Adaptive(236, ("pursuit_mode", "turn_brake"), "", SCORE, "TURNBRAKE TRIAL")),
+)
+
+
+def trial_spec(tag: str) -> TrialSpec:
+    """The registry's row for `tag`; KeyError names an unknown one."""
+    for spec in TRIAL_SPECS:
+        if spec.tag == tag:
+            return spec
+    raise KeyError(f"no per-round trial tagged {tag!r} in TRIAL_SPECS")
+
+
+def round_arm_events() -> "dict[str, tuple[str, str]]":
+    """Every arm event, mapped to the round tag and arm it records."""
+    return {spec.event_name(arm): (spec.tag, arm) for spec in TRIAL_SPECS for arm in spec.arms}
+
+
+# ADR 236: arms recovered from a trial's draw lines for rounds its tag never reached,
+# one JSON file per trial (scripts/trial-backfill.py writes it; trial-shares reads it).
+BACKFILL_DIR = TRIALS_DIR / "backfill"
+
+
+def round_key(position: int, mission: dict) -> str:
+    """How a backfill file names a round of a stats file: its `index`, else its place."""
+    return str(mission.get("index", position))
 
 
 def check_share(share: float, label: str) -> float:

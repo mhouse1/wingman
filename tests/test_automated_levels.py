@@ -68,6 +68,7 @@ def test_wingman_smoke_launch():
         pytest.fail(f"wingman.main failed to import: {e}")
 
 
+@pytest.mark.slow   # real EasyOCR in analyzer_cli.py (CR-021-01)
 def test_level1_static_screenshot():
     """
     Level 1: Respawn detection on saved screenshots with grid visualization.
@@ -77,6 +78,11 @@ def test_level1_static_screenshot():
     - Correctly identify respawn regions and generate grid overlays
     - Handle non-respawn screenshots (battle HUD negative case)
     - Generate output_grid.png and output_grid_highlighted.png when respawn detected
+
+    The one owner of the CLI's positive respawn case (CR-015-09: a second test ran
+    the same subprocess on the same frame with the same assertion). RESPAWNC, the
+    discoloured variant, was deleted 2026-08-13: it showed the pre-update overlay,
+    which the recalibrated crop no longer covers (ADR 072 decision 3, CR-015-04).
     """
     screenshots = [
         ("P1_050 (respawn overlay)", TEST_SCREENSHOT, True),
@@ -98,31 +104,7 @@ def test_level1_static_screenshot():
             assert detection_msg not in out, f"Respawn was incorrectly detected in {name}"
 
 
-def test_respawn_detection_positive():
-    """
-    Respawn detection positive test: Verify correct detection of RESPAWN text.
-
-    Validates that the analyzer correctly detects RESPAWN text in:
-    - P1_050_RESPAWN_VISIBLE_NO_HEALTH.png (gate corpus, normal quality)
-
-    RESPAWNC (discolored variant) was deleted 2026-08-13: it showed the
-    pre-update overlay layout, which the recalibrated respawn crop no longer
-    covers — a correct non-match, not OCR fragility. The variant set is
-    retired without recapture (ADR 072 decision 3, accepted loss CR-015-04).
-    """
-    screenshots = [
-        ("P1_050 (respawn overlay)", TEST_SCREENSHOT, "normal quality"),
-    ]
-    for name, path, description in screenshots:
-        if not path.exists():
-            pytest.skip(f"{path} not present (untracked test corpus, ADR 100 D7)")
-        cmd = f'"{sys.executable}" {SCRIPT} {path} --grid'
-        code, out, err, elapsed = run_command(cmd)
-        print(f"\n[Respawn Detection Positive - {name} ({description})]\n", out)
-        assert code == 0, f"Positive detection failed for {name}: {err}"
-        assert "[OK] Respawn detected in region(s):" in out, f"Respawn not detected in {name} ({description})"
-
-
+@pytest.mark.slow   # real EasyOCR in analyzer_cli.py (CR-021-01)
 def test_respawn_detection_negative():
     """
     Respawn detection negative test: Verify correct rejection of non-RESPAWN text.
@@ -147,6 +129,7 @@ def test_respawn_detection_negative():
         assert "[OK] Respawn detected in region(s):" not in out, f"Respawn was incorrectly detected in {name} ({description})"
 
 
+@pytest.mark.slow   # real EasyOCR in analyzer_cli.py (CR-021-01)
 def test_level2_live_capture():
     """
     Level 2: Live screen capture and real-time game state analysis.
@@ -232,6 +215,7 @@ def test_get_frame_and_analyze_frame():
     analyzer.cleanup()  # shut down OCR executor so threads don't outlive this test
 
 
+@pytest.mark.slow   # real EasyOCR in analyzer_cli.py (CR-021-01)
 def test_level3_unit_ocr():
     """
     Level 3: OCR background worker performance and accuracy test.
@@ -265,6 +249,7 @@ def test_level3_unit_ocr():
     assert "OCR runtime" in out, "OCR runtime not reported"
 
 
+@pytest.mark.slow   # real EasyOCR in-process (CR-021-01)
 @pytest.mark.parametrize(
     "image_path",
     [
@@ -305,6 +290,7 @@ def test_level4_region33_contains_lick_to_c(require_easyocr, image_path: Path):
     )
 
 
+@pytest.mark.slow   # real EasyOCR in-process (CR-021-01)
 @pytest.mark.parametrize(
     "image_path",
     [
@@ -362,89 +348,3 @@ def test_level4_region9_contains_inco(require_easyocr, image_path: Path):
         f"Expected '{target}' in incoming crop for {image_path.name}; no preprocessing variant matched. "
         f"Variant outputs: {variant_outputs}"
     )
-
-
-def test_level5_performance_validation(test_timings, strict_timing):
-    """
-    Level 5: Performance validation against baseline.
-
-    Validates that test execution times are within expected ranges.
-    - Warning mode (default): Reports deviations but doesn't fail
-    - Strict mode (--strict-timing): Fails on timing violations
-
-    This test runs last to validate all previous test timings.
-    """
-    baseline_path = Path(__file__).resolve().parent / "test_timing_baseline.yaml"
-
-    if not baseline_path.exists():
-        print("\n[Level 5] No timing baseline found - skipping performance validation")
-        print(f"  Create {baseline_path} to enable performance validation")
-        return
-
-    # Load baseline
-    with baseline_path.open('r') as f:
-        baseline_data = yaml.safe_load(f)
-
-    baseline_durations = baseline_data.get('test_durations', {})
-    tolerance = baseline_data.get('tolerance', 5)
-    strict_mode = strict_timing
-
-    print("\n" + "=" * 60)
-    print("[Level 5] Performance Validation")
-    print("=" * 60)
-    print(f"Mode: {'STRICT (fails on violations)' if strict_mode else 'WARNING (reports only)'}")
-    print(f"Tolerance: ±{tolerance}s")
-    print("-" * 60)
-
-    violations = []
-    all_ok = []
-
-    for test_name, durations in sorted(test_timings.items()):
-        if test_name == 'test_level5_performance_validation':
-            continue  # Skip self
-
-        # For parametrized tests, use average duration
-        avg_duration = sum(durations) / len(durations)
-
-        if test_name in baseline_durations:
-            expected = baseline_durations[test_name]
-            deviation = abs(avg_duration - expected)
-
-            if deviation > tolerance:
-                status = "⚠️  VIOLATION"
-                violations.append({
-                    'test': test_name,
-                    'expected': expected,
-                    'actual': avg_duration,
-                    'deviation': deviation,
-                    'tolerance': tolerance
-                })
-            else:
-                status = "✓ OK"
-                all_ok.append(test_name)
-
-            print(f"{status:12s} {test_name:45s} Expected: {expected:5.1f}s  Actual: {avg_duration:5.1f}s  Δ {deviation:+5.1f}s")
-        else:
-            print(f"{'ℹ️  NEW':12s} {test_name:45s} Duration: {avg_duration:5.1f}s (no baseline)")
-
-    print("-" * 60)
-
-    if violations:
-        print(f"\n⚠️  {len(violations)} timing violation(s) detected:")
-        for v in violations:
-            print(f"  • {v['test']}")
-            print(f"    Expected: {v['expected']:.1f}s ± {v['tolerance']}s")
-            print(f"    Actual:   {v['actual']:.1f}s")
-            print(f"    Deviation: {v['deviation']:.1f}s over tolerance")
-
-        if strict_mode:
-            print("\n❌ --strict-timing: Failing due to timing violations")
-            pytest.fail(f"{len(violations)} test(s) exceeded timing tolerance of ±{tolerance}s")
-        else:
-            print("\n💡 Tip: Use pytest --strict-timing to fail on timing violations (useful for CI)")
-    else:
-        print(f"\n✓ All {len(all_ok)} tests within expected timing ranges")
-
-    print("=" * 60)
-
-

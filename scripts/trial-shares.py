@@ -15,8 +15,10 @@ session stats file (docs/performance/current and release):
 - ADR 172's resupply holdoff (ADR 221): score per round, the end-of-round
   screen's score. The share is the chance that `holdoff` scores more a round
   (`wingman.round_trial.p_first_higher`).
+- ADR 174's map warning (ADR 223) and ADR 222's pull-out rock floor (ADR 231):
+  score per round, as ADR 221's.
 
-Both resample whole sessions and compare the arms within each session (ADR 216).
+All resample whole sessions and compare the arms within each session (ADR 216).
 The share is kept inside the trial's floor (`next_share`). It moves at most the
 trial's max_step for every step_rounds rounds in sessions newer than the last
 write counted, in proportion and never more than one step: a 4-round session
@@ -28,6 +30,9 @@ Nothing is written for a trial whose allocation is `fixed` or whose share is 0
 (off). The config is the one a live run reads: config.yaml with the untracked
 config.local.yaml over it. One trial's failure is printed and leaves the other
 trials' files.
+
+The trials are the rows of `wingman.round_trial.TRIAL_SPECS` with an adaptive share
+(ADR 235), the registry the live run and the stats tracker read.
 
 The Makefile runs it before the airspace rebuild, which the ADR 202 loop runs
 after every session. Standard library and PyYAML only.
@@ -49,14 +54,15 @@ sys.path.insert(0, str(REPO))
 
 from wingman.config_local import merge, read_overlay  # noqa: E402
 from wingman.config_schema import schema_default  # noqa: E402
-from wingman.round_trial import (TRIALS_DIR, mean_difference_within, next_share,  # noqa: E402
-                                 p_first_better, p_first_higher, rate_ratio_within)
+from wingman.round_trial import (ADAPTIVE_SETTINGS, BACKFILL_DIR, CRASHES,  # noqa: E402
+                                 SCORE, TRIAL_SPECS, TRIALS_DIR, mean_difference_within,
+                                 next_share, p_first_better, p_first_higher,
+                                 rate_ratio_within, round_key)
 
 CONFIG = REPO / "wingman" / "config.yaml"
 STATS_DIRS = (REPO / "docs" / "performance" / "current", REPO / "docs" / "performance" / "release")
 DRAWS = 4000
-CRASHES, SCORE = "crashes", "score"
-SETTINGS = ("share", "allocation", "floor", "max_step", "step_rounds")
+SETTINGS = ADAPTIVE_SETTINGS
 
 
 class Trial(NamedTuple):
@@ -81,41 +87,49 @@ class Trial(NamedTuple):
         return ".".join(self.section + (self.prefix + what,))
 
 
-START_CLIMB = Trial("start_climb", 211, "start climb", "skip", "climb", ("acs_mission",),
-                    "start_skip_")
-AGREE_RESUPPLY = Trial("agree_resupply", 221, "resupply holdoff", "holdoff", "override",
-                       ("behavior_tree", "climb", "warning_agreement"), "resupply_holdoff_", SCORE)
-MAP_WARNING = Trial("map_warning", 223, "map warning", "map", "control", ("terrain_service",),
-                    "trial_", SCORE)
-TRIALS = (START_CLIMB, AGREE_RESUPPLY, MAP_WARNING)
+def _from_spec(spec) -> Trial:
+    """A registry row with an adaptive share (ADR 235), as this script reads it."""
+    a = spec.adaptive
+    return Trial(spec.tag, a.adr, spec.name, spec.first, spec.second, a.section, a.prefix, a.outcome)
+
+
+# Every trial whose share follows its outcome, by the ADR that made it adaptive.
+TRIALS = tuple(sorted((_from_spec(s) for s in TRIAL_SPECS if s.adaptive is not None),
+                      key=lambda t: t.adr))
+_BY_TAG = {t.tag: t for t in TRIALS}
+START_CLIMB, AGREE_RESUPPLY = _BY_TAG["start_climb"], _BY_TAG["agree_resupply"]
+MAP_WARNING, PULLOUT_FLOOR = _BY_TAG["map_warning"], _BY_TAG["pullout_floor"]
 
 OUTCOME_TEXT = {CRASHES: "crashes per round (no kill card), lower is better",
                 SCORE: "score per round (end-of-round screen), higher is better"}
 
 
-def session_rows(stats: dict, trial: Trial = START_CLIMB):
-    """One session's rounds (outcome click_to) that carry the trial's tag.
+def session_rows(stats: dict, trial: Trial = START_CLIMB, backfilled: "dict | None" = None):
+    """One session's rounds (outcome click_to) that carry the trial's tag, or whose
+    arm `backfilled` gives (ADR 236: {round key: arm}, for rounds with no tag).
     CRASHES: (first rounds, first crashes, second rounds, second crashes).
     SCORE: (first scores, second scores), a list each; a round with no score read
     is left out."""
     if trial.outcome == SCORE:
         scores = {trial.first: [], trial.second: []}
-        for arm, mission in _tagged_rounds(stats, trial):
+        for arm, mission in _tagged_rounds(stats, trial, backfilled):
             score = (mission.get("performance") or {}).get("score")
             if isinstance(score, (int, float)) and not isinstance(score, bool):
                 scores[arm].append(score)
         return scores[trial.first], scores[trial.second]
     counts = {trial.first: [0, 0], trial.second: [0, 0]}
-    for arm, mission in _tagged_rounds(stats, trial):
+    for arm, mission in _tagged_rounds(stats, trial, backfilled):
         counts[arm][0] += 1
         counts[arm][1] += int(mission.get("no_card_deaths") or 0)
     first, second = counts[trial.first], counts[trial.second]
     return first[0], first[1], second[0], second[1]
 
 
-def _tagged_rounds(stats: dict, trial: Trial):
-    for mission in stats.get("missions") or []:
+def _tagged_rounds(stats: dict, trial: Trial, backfilled: "dict | None" = None):
+    for position, mission in enumerate(stats.get("missions") or []):
         arm = (mission.get("tags") or {}).get(trial.tag)
+        if arm is None and backfilled:
+            arm = backfilled.get(round_key(position, mission))
         if arm in (trial.first, trial.second) and mission.get("outcome") == "click_to":
             yield arm, mission
 
@@ -127,16 +141,19 @@ def _rounds(rows, trial: Trial) -> int:
     return int(rows[0] + rows[2])
 
 
-def read_sessions(dirs=STATS_DIRS, trial: Trial = START_CLIMB) -> "list[tuple[str, tuple]]":
+def read_sessions(dirs=STATS_DIRS, trial: Trial = START_CLIMB,
+                  backfill: "dict | None" = None) -> "list[tuple[str, tuple]]":
     """Each session with rounds in the trial, oldest first, by stats file name;
-    a name in both directories counts once."""
+    a name in both directories counts once. `backfill` maps a stats file name to
+    its rounds' recovered arms (ADR 236)."""
     seen = {}
     for d in dirs:
         for path in sorted(Path(d).glob("run_*_stats.json")):
             if path.name in seen:
                 continue
             try:
-                rows = session_rows(json.loads(path.read_text(encoding="utf-8")), trial)
+                rows = session_rows(json.loads(path.read_text(encoding="utf-8")), trial,
+                                    (backfill or {}).get(path.name))
             except (OSError, ValueError):
                 continue
             if _rounds(rows, trial):
@@ -230,6 +247,19 @@ def summary_line(data: dict, trial: Trial) -> str:
         f"{second} {data['crashes'][second]} in {data['rounds'][second]} (ADR {trial.adr})")
 
 
+def load_backfill(trial: Trial) -> "tuple[dict, dict | None]":
+    """ADR 236: the trial's recovered arms ({stats file name: {round key: arm}}) and
+    the file's summary, from BACKFILL_DIR/<tag>.json; ({}, None) with no file."""
+    path = BACKFILL_DIR / f"{trial.tag}.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        rounds = data["rounds"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}, None
+    return rounds, {"file": path.name, "rounds_listed": data.get("rounds_listed"),
+                    "written": data.get("written")}
+
+
 def live_config(path=CONFIG) -> dict:
     cfg = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
     overlay = read_overlay(path)
@@ -259,9 +289,13 @@ def run_trial(trial: Trial, cfg: dict, dry_run: bool, dirs=STATS_DIRS) -> None:
             previous = json.loads(trial.out.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             previous = None
-    data = decide(read_sessions(dirs, trial), previous, fixed_share, float(tc["floor"]),
+    backfill, backfill_note = load_backfill(trial)
+    data = decide(read_sessions(dirs, trial, backfill), previous, fixed_share, float(tc["floor"]),
                   float(tc["max_step"]), float(tc["step_rounds"]), trial=trial)
     line = summary_line(data, trial)
+    if backfill_note is not None:
+        data["backfill"] = backfill_note
+        line += f"; untagged rounds from {backfill_note['file']} ({backfill_note['rounds_listed']} listed)"
     if dry_run:
         print(line + " [dry run]")
         return

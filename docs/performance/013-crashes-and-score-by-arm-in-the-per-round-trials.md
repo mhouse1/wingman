@@ -114,6 +114,48 @@ include ADR 222's first version (01:37:58).
 - **ADR 222 cannot be read yet:** 20 rounds an arm against the 40 its Validation 3 asks for, and one of
   its two sessions flew the first version.
 
+## All sessions, read again on 2026-12-10 at 23:20: ADR 222's Validation 3
+
+The same script over 1,514 stats files, to the session that ended at 23:04:49. Each adaptive share is now at
+a bound or at its target: the start climb's at 0.95 (the ceiling), the resupply holdoff's at 0.94 (its P), and
+the map warning's at 0.05 (the floor, from 22:32).
+
+| Trial (ADR) | Arms | Sessions | Rounds | Crashes a round | Crash ratio within | P(first crashes less) | Score a round | Score difference within | P(first scores more) |
+|---|---|---|---|---|---|---|---|---|---|
+| start_climb (204) | skip / climb | 171 | 1,721 / 1,229 | 0.92 / 0.99 | 0.925 | 0.954 | 522 / 535 | +5.8 | 0.648 |
+| agree_resupply (172) | holdoff / override | 372 | 3,321 / 3,116 | 0.95 / 0.87 | 1.094 | 0.001 | 497 / 486 | +13.4 | 0.936 |
+| map_warning (174) | map / control | 341 | 2,953 / 3,090 | 0.89 / 0.93 | 0.937 | 0.985 | 486 / 504 | −19.1 | 0.019 |
+| known_air (214) | escape / control | 14 | 129 / 161 | 0.74 / 1.01 | 0.761 | 0.990 | 513 / 589 | −90.3 | 0.040 |
+| pullout_floor (222) | rock / fixed | 10 | 84 / 102 | 0.85 / 0.73 | 1.111 | 0.289 | 560 / 547 | −14.1 | 0.341 |
+
+ADR 222's Validation 3 asks for 40 rounds or more an arm. It compares, by arm, score a round within sessions,
+crash deaths a round and breaks a round. The first version flew only the 01:37:58 session, so the amended
+sessions are also read on their own:
+
+| ADR 222, sessions read | Sessions | Rounds rock / fixed | Crashes a round | Crash ratio within | P(rock crashes less) | Score a round | Score difference within | P(rock scores more) |
+|---|---|---|---|---|---|---|---|---|
+| All, from 01:37:58 | 10 | 84 / 102 | 0.85 / 0.73 | 1.111 | 0.289 | 560 / 547 | −14.1 | 0.341 |
+| Amended, from 02:44:51 | 9 | 78 / 98 | 0.87 / 0.69 | 1.207 | 0.143 | 553 / 544 | −15.1 | 0.359 |
+
+The session logs give the breaks of the chase hold in the amended sessions. Each break counts for the arm on
+its round's `PULL-OUT TRIAL` line (scratchpad script `pullout_breaks.py`, 2026-12-10 23:15):
+
+| Arm | Rounds | By the rock (ADR 222) | By the fixed floor (ADR 192) | All breaks a round |
+|---|---|---|---|---|
+| rock | 78 | 40 (0.51 a round) | 17 (0.22) | 0.73 |
+| fixed | 98 | 0 | 29 (0.30) | 0.30 |
+
+- **No arm wins.** The rock arm breaks the hold 2.4 times as often as the fixed arm. Since the amendment it
+  scores 15 a round less within sessions and crashes 1.21 times as often. Neither gap is clear of chance:
+  P(rock scores more) is 0.36, and P(rock crashes less) is 0.14.
+- **Both outcomes lean against the idea.** The rock floor was meant to cut crashes over high rock (Anomaly
+  021). Over 78 and 98 rounds it shows more crashes, not fewer: P(rock crashes more) is 0.86.
+- **Score will not settle a gap this size soon.** At an SD of about 200 a round, the difference has a
+  standard error of about 30 at these counts. A gap of 15 would need about 1,400 rounds an arm to reach two
+  standard errors (both inferred).
+- **What it leaves.** ADR 222 names no stop rule, so its share stays at 0.5 until a decision. Design 022 says
+  a fixed-share trial is made adaptive only by a later ADR.
+
 ## Live sessions under ADR 221
 
 | Session | Account | Share drawn | Rounds holdoff / override | Score within sessions | Crashes a round holdoff / override | Note |
@@ -147,6 +189,7 @@ include ADR 222's first version (01:37:58).
 | The same loop's next session, 13:18:26 to 16:24:16 | acct1 (MiG-23) | 12 / 17 | Rock 266 a round, fixed 332: rock −66 | 0.50 (6 in 12) / 0.65 (11 in 17) | – | 29 rounds; stopped by the operator's `z` in matchmaking |
 | The operator's `make r3` loop, 16:24:36 to 19:32:05, `logs/wingman_20261210_193405.log` | acct3 (F-14) | 15 / 15 | Rock 613 a round, fixed 496: rock +117 | 1.00 (15 in 15) / 0.53 (8 in 15) | – | 30 rounds. Pooled over ADR 222's eight sessions since 01:37 (read 19:36): rock +17.8 a round within sessions, P(rock scores more) 0.675; crash rate ratio 1.05, P(rock crashes less) 0.424. No verdict |
 | The same loop's next session, 19:34:13 to 22:32:11, `logs/wingman_20261210_223211.log` | acct3 (F-14) | 11 / 18 | Rock 525 a round, fixed 689: rock −164 | 1.00 (11 in 11) / 0.78 (14 in 18) | – | 29 rounds; stopped by the operator's `z`. Pooled over ADR 222's nine sessions since 01:37 (read 22:34): rock −10.4 a round within sessions, P(rock scores more) 0.391; crash rate ratio 1.09, P(rock crashes less) 0.335. No verdict |
+| The operator's `make r1` loop, 22:32:23 to 23:04:49, `logs/wingman_20261210_230513.log` | acct1 (Gripen, Lightning F.53) | 3 / 1 | Rock 1,093 a round (2 of 3 scored), fixed 1,355: rock −262 | 2.00 (6 in 3) / 1.00 (1 in 1) | 0.00 (0.00) / 0.00 | 4 rounds; the operator pressed Backspace at 23:04:48. Validation 3 was read after this session (the 23:20 reading above): no arm wins |
 
 ## Live sessions under ADR 223
 
@@ -163,3 +206,47 @@ include ADR 222's first version (01:37:58).
 | The operator's `make r3` loop, 16:24:36 to 19:32:05, `logs/wingman_20261210_193405.log` | acct3 (F-14 throughout) | 0.20, written 16:24:18 (P 0.015) | 7 / 23 | Map 691 a round, control 513: map +178 | 1.14 (8 in 7) / 0.65 (15 in 23) | The third session with ADR 223, the first on acct3. 30 rounds, no stall. The map arm scored more this session (about 2 standard errors on 7 rounds) but crashed more; the pooled estimate held: `trial-shares` then moved the share `0.200 -> 0.100 on 30 new rounds; P(map scores more) 0.019 over 337 sessions, map less control -19.2 a round within sessions`. Its XKey listener died at startup (`BadLength`, a transient seen in 8 earlier logs) and reconnected at 16:24:40 |
 | The same loop's next session, 19:34:13 to 22:32:11, `logs/wingman_20261210_223211.log` | acct3 (F-14) | 0.10, written 19:34:08 (startup line: `MAP TRIAL: share 0.10 from map_warning.json, written 2026-12-10 19:34:08, P(first better) 0.019 (ADR 223)`) | 3 / 26 | Map 637 a round, control 626: map +11 | 2.00 (6 in 3) / 0.73 (19 in 26) | The fourth session with ADR 223. 29 rounds; stopped by the operator's `z` in matchmaking. `trial-shares` then moved the share `0.100 -> 0.050 on 29 new rounds; P(map scores more) 0.021 over 338 sessions, map less control -19.1 a round within sessions`: the floor |
 | The operator's `make r1` loop, 22:32:23 to 23:04:49 | acct1 (Lightning F, Gripen, MiG-23) | 0.05, written 22:32:15 (startup line: `MAP TRIAL: share 0.05 from map_warning.json, written 2026-12-10 22:32:15, P(first better) 0.021 (ADR 223)`) | 0 / 4 | Control 1,180 a round; no map round | – / 1.75 (7 in 4) | The fifth session with ADR 223, the first at the floor. Four rounds, then the operator pressed Backspace at 23:04:48 (standby: wingman stops, MetalStorm stays up for manual flying) |
+
+## The turn brake by round, backfilled from its log lines (2026-12-12)
+
+The turn brake (operator, 2026-11-21; `turn_brake.share` 0.5) drew its arm every round, but no round
+recorded it until [ADR 235](../adr/235-every-per-round-trial-is-one-row-of-a-registry.md). Its arm was
+recovered from each `TURNBRAKE TRIAL: round N — <arm> arm` line in `logs/` and `wingman.log`, joined to
+the stats round whose `start_ts` was nearest within 120 s. The draw came 0.0 to 1.4 s after the round
+start (5th to 95th percentile, median 0.7 s), so the join is unambiguous. The logs before 2026-12-04 are
+gone.
+
+| Measure | `brake` | `control` | Within sessions |
+|---|---|---|---|
+| Draw lines | 765 | 717 | – |
+| Finished, scored rounds (90 sessions, 2026-12-04 09:56 to 2026-12-12 16:45) | 749 | 704 | – |
+| Score a round | – | – | Brake −25.2 (95% interval −59.3 to +9.2, whole sessions resampled); P(brake scores more) 0.072 |
+| No-card deaths a round | – | – | Brake −0.078 |
+
+The arm that crashes less scores less, as in ADR 172, 174 and 214. At P 0.072 it is not a verdict.
+
+## Live sessions under ADR 235
+
+[ADR 235](../adr/235-every-per-round-trial-is-one-row-of-a-registry.md): one registry of per-round trials.
+Behaviour does not change. The turn brake's arm is now in each round's `tags`.
+
+| Session | Account | Rounds tagged `turn_brake` brake / control | Startup share lines | Note |
+|---|---|---|---|---|
+| The operator's `make r` loop, 18:11:43 to 20:44:48 (wingman pid 1564895), `logs/wingman_20261212_204449.log`, `run_20261212_181145_acct1_stats.json` | acct1 (F/A-18F, Gripen, Mirage F1) | 0 of 25 (before ADR 235); its log drew 16 / 9 | `MAP TRIAL` 0.05, `RESUPPLY HOLDOFF TRIAL` 0.94, `START CLIMB TRIAL` 0.95, `PULL-OUT TRIAL` 0.32, all from files written 17:59:16 | The last session without the tag. The operator flew rounds 13 to 16 by hand (four `enter` takeovers, 19:30 to 19:48). Ended early by `z` in round 25 (pressed 20:39:41, stopped in the lobby 20:44:48) to switch to ADR 235. The after-session step then ran on the registry and printed the same four trials in the same order (Validation 3): rock `0.322 -> 0.362 on 25 new rounds; P(rock scores more) 0.362 over 32 sessions` |
+| `make r` relaunched at 20:45:09 to switch to ADR 235, 20:45:15 to 23:43:20 (wingman pid 2099194), `run_20261212_204515_acct1_stats.json` | acct1 (Mirage F1 throughout) | 30 of 30 finished rounds: 15 / 15, matching the log's 30 draw lines (Validation 1). Brake 581 a round, control 569: brake +12; crashes 14 in 15 / 16 in 15 | `MAP TRIAL` 0.05, `RESUPPLY HOLDOFF TRIAL` 0.94, `START CLIMB TRIAL` 0.95, `PULL-OUT TRIAL` 0.36, from files written 20:44:52 to 20:44:53, in the same text as before (Validation 2) | The first session with ADR 235. Gate: lint clean; the suite in a scratch worktree had no failure from the change (its only failures were the worktree's symlinks and a full `/tmp`), and the touched files passed again in the main tree (273). 30 rounds, no traceback, error, liveness guard or game-gone line. On this session alone the resampled P(brake scores more) is 1.0: a trial with one tagged session has no spread to resample, so the turn brake's share needs the backfilled rounds |
+
+## Live sessions under ADR 236
+
+[ADR 236](../adr/236-the-turn-brake-share-moves-on-score-from-its-backfilled-rounds.md): the turn brake's share follows
+score per round, compared within sessions; untagged rounds take their arm from
+`test_screenshots/trials/backfill/turn_brake.json` (1,421 rounds in 89 sessions from 1,453 draw lines, 0 ambiguous,
+written 2026-12-12 23:47:55).
+
+| Session | Account | Share, from | Rounds brake / control | Score within the session | Crashes a round brake / control | Note |
+|---|---|---|---|---|---|---|
+| Dry run, 2026-12-12 23:49 | – | 0.50 to 0.40 | 749 / 695 (88 sessions; one, 20:45 to 23:43, tagged, the rest backfilled) | Brake −26.0 a round; P(brake scores more) 0.072; pooled means 562.4 each | – | Built while the loop's 23:45 session (ADR 235 code) flew round 1 |
+| The loop's next session, 23:45:27 to 00:24:20 (2026-12-13), `logs/wingman_20261213_002420.log`, `run_20261212_234527_acct1_stats.json` | acct1 (Mirage F1) | 0.50, the fixed share (ADR 235 code, before ADR 236) | 3 / 4, all 7 tagged | Brake 400 a round, control 480: brake −80 | 1.33 (4 in 3) / 1.00 (4 in 4) | The second tagged session. Ended early by `z` in round 7 (pressed 00:21:03) to switch to ADR 236. Gate before the switch: lint clean; the full suite 5,605 passed, 1 skipped, 1 failed. The failure was `test_reward_crate.py::test_a_failed_read_is_none`, unrelated: `test_host_context` and `test_reaction_segments` call `logging.disable(CRITICAL)` on import, and the test read `caplog.text` without `at_level`. Reproduced with those two files alone, fixed with `caplog.at_level`, then 44 passed beside them. `trial-shares` then wrote the first file: `turn brake share 0.500 -> 0.400 on all new rounds; P(brake scores more) 0.064 over 89 sessions, brake less control -26.3 a round within sessions` |
+| `make r` relaunched at 00:24:36 to switch to ADR 236, 00:24:41 to 03:40:09 (wingman pid 2815042), `run_20261213_002441_acct1_stats.json` | acct1 (Mirage F1 throughout) | 0.40 from `turn_brake.json`, written 00:24:23 (startup line: `TURNBRAKE TRIAL: share 0.40 from turn_brake.json, written 2026-12-13 00:24:23, P(first better) 0.064 (ADR 236)`) | 10 / 20, all 30 tagged | Brake 508 a round, control 501: brake +7 | 0.50 (5 in 10) / 1.05 (21 in 20) | The first session with ADR 236. 30 rounds; no traceback, error, liveness guard or game-gone line. 10 brake rounds at share 0.40 (12 expected; P of 10 or fewer 0.29): Validation 1 met. `trial-shares` then moved the share `0.400 -> 0.300 on 30 new rounds; P(brake scores more) 0.068 over 90 sessions, brake less control -25.6 a round within sessions`, a full step: Validation 2 met. The same run moved ADR 231's rock share `0.400 -> 0.500` (P 0.527 over 35 sessions) |
+| The same loop's next session, 03:42:16 to 05:49:12, `run_20261213_034216_acct1_stats.json` | acct1 (Mirage F1 14, KF-21 3, one unread) | 0.30, written 03:42:12 (startup line: `TURNBRAKE TRIAL: share 0.30 from turn_brake.json, written 2026-12-13 03:42:12, P(first better) 0.068 (ADR 236)`) | 6 / 12, all 18 tagged | Brake 649 a round, control 692: brake −43 | 1.00 (6 in 6) / 1.25 (15 in 12) | 18 rounds. The operator was at the controls from 05:17: 10 untracked key presses in matchmaking queued an Enter, taken at battle entry at 05:21:46 (`source=unknown`: a queued Enter loses its source), then three more `enter` takeovers from `:3` to 05:24:46; 5 takeovers in the session. Those rounds stay in the trial (Design 022 open question 5). The operator's `z` from `:3` (`injected=False`) at 05:49:08 in `GAME_STARTING` stopped wingman, closed the game and ended the loop. `trial-shares` then moved the share `0.300 -> 0.240 on 18 new rounds` (18/30 of a step; Validation 2), P(brake scores more) 0.060 over 91 sessions, brake less control −25.8 a round within sessions. Not relaunched: the operator stopped it |
+| The operator's `make r3`, 05:50:33 to 06:13:10, `logs/wingman_20261213_061311.log`, `run_20261213_055033_acct3_stats.json` | acct3 (F-106 Delta Dart) | 0.24, written 05:49:15 | 1 / 3, all 4 tagged | Brake 455, control 455 a round: 0 | – | 4 rounds, no takeover. The operator's `z` from `:3` (`injected=False`) at 06:13:10 in `GAME_WAITING` stopped it. `trial-shares` then moved the share 0.240 to 0.227 |
+| The operator's `make r1`, 06:13:20 to 06:28:16, `logs/wingman_20261213_062818.log`, `run_20261213_061320_stats.json` | main prefix (JAS 39 Gripen) | 0.23, written 06:13:14 | 1 / 1, both tagged | Brake 800, control 1,205 (both rounds flown by the operator) | – | 2 rounds, both taken over (`enter` at 06:18:06 and 06:24:13); flown before ADR 237, so no recording. The operator's `z` from `:3` at 06:28:16 in `GAME_LOBBY` stopped it. `trial-shares` then moved the share `0.227 -> 0.220 on 2 new rounds; P(brake scores more) 0.061 over 93 sessions, brake less control -26.3 a round within sessions` |

@@ -22,6 +22,7 @@ from .crop_region import CropCoords, get_crop, load_crops, draw_crops
 from .gun_heat import GunHeatReader
 from .special_weapon import SpecialWeaponReader
 from .panel_read_watch import PanelReadWatch
+from .reward_crate import crate_mark_seen
 from .weapon_name import SelectedWeapon, WeaponNameReader, classify
 from .suppressed import log_suppressed
 from .telemetry import TelemetryProcessor, pitch_band_from_angle_deg
@@ -856,20 +857,41 @@ def _apply_health_ceiling_filter(
     window_size: int,
     spike_factor: float,
     last_accepted: "int | None",
+    recent_raw: "deque | None" = None,
 ) -> "tuple[int | None, int | None]":
     """Reject OCR health readings that are implausibly large (stray prefix digits).
 
     Returns (filtered_value, new_ceiling).
     filtered_value is last_accepted when the reading is rejected as a spike,
     or None when rejected and no prior accepted reading exists.
+
+    The ceiling is the most of the last `window_size` accepted readings, so it
+    falls as health drains and stays down. A restore (a health icon, a respawn
+    the respawn screen detector missed) then lands far above it, and every read
+    of the restored value used to be rejected until the next reset: 26 runs of 3
+    or more, 808 s in all, in 98 sessions (2026-12-03 to 12-11; Code Review 009
+    R2, ADR 233). `recent_raw` is the ADR 063 raw-read window. When it is full
+    and every read in it is over the limit too, the reads agree: the value is
+    accepted and the ceiling starts again from it.
     """
     if ceiling is None:
         window.append(value)
         new_ceiling = max(window) if len(window) == window_size else None
         return (value, new_ceiling)
-    if value <= ceiling * spike_factor:
+    limit = ceiling * spike_factor
+    if value <= limit:
         window.append(value)
         return (value, max(window))
+    # A copy: the lobby entry hook clears the deque outside the health lock.
+    raw = tuple(recent_raw) if recent_raw is not None else ()
+    if raw and len(raw) == recent_raw.maxlen and all(r > limit for r in raw):
+        logger.info(
+            "Analyzer: health %d read over the spike limit %d times in a row "
+            "(ceiling=%d) — a restore; the ceiling starts again from it (ADR 233)",
+            value, len(raw), ceiling)
+        window.clear()
+        window.append(value)
+        return (value, value)
     logger.warning(
         "Analyzer: Health OCR spike rejected: %d (ceiling=%d, factor=%.1f)",
         value, ceiling, spike_factor)
@@ -958,6 +980,27 @@ def _process_crop_region(frame, crop_coords, text_tokens):
     crop a frame they are about to discard.
     """
     return _process_text_region(get_crop(frame, *crop_coords), text_tokens)
+
+
+def _read_stall_crop(executor, crop: str, frame, scan_crop) -> "tuple[bool, str | None] | None":
+    """One stall-recovery crop's read (ADR 084): (detected, text), or None when it failed.
+
+    STALL_PARTS_CRATE looks for the crate's '?' first. It is the same on every reward
+    card, and the card's words are not: an "F-100 KILL CHAIN BLUEPRINT" card matched
+    none of them and stranded the lobby for 900 s (2026-12-11 20:32, reward_crate.py).
+    """
+    if crop == "STALL_PARTS_CRATE":
+        seen, score = crate_mark_seen(frame)
+        if seen:
+            return True, f"the crate's ? mark, score {score:.2f}"
+    try:
+        detected, _, text = executor.submit(   # ADR 103
+            _process_text_region, _crop_for_ocr(frame, scan_crop[:4]), scan_crop.text or [],
+        ).result(timeout=20)
+    except Exception as e:
+        logger.warning("Stall recovery: '%s' scan failed: %s: %s", crop, type(e).__name__, e)
+        return None
+    return detected, text
 
 
 def _read_text_lines(frame) -> "list[str]":
@@ -3037,9 +3080,9 @@ class GameStateAnalyzer:
                     health_value,
                     self._health_window,
                     self._health_ceiling,
-                    HEALTH_WINDOW_SIZE,
-                    HEALTH_SPIKE_FACTOR,
+                    HEALTH_WINDOW_SIZE, HEALTH_SPIKE_FACTOR,
                     self._health,
+                    self._health_raw_window,          # ADR 233: a restore the reads agree on
                 )
                 prev_alive = self._game_battle_alive
                 alive = health_value >= 1 if health_value is not None else False
@@ -5046,17 +5089,10 @@ class GameStateAnalyzer:
                                     logger.debug("Stall recovery: '%s' not found "
                                                  "(no red in the party column)", crop)
                                     continue
-                            try:
-                                detected, _, text = executor.submit(   # ADR 103
-                                    _process_text_region,
-                                    _crop_for_ocr(stall_frame, scan_crop[:4]),
-                                    scan_crop.text or [],
-                                ).result(timeout=20)
-                            except Exception as e:
-                                logger.warning(
-                                    "Stall recovery: '%s' scan failed: %s: %s",
-                                    crop, type(e).__name__, e)
+                            read = _read_stall_crop(executor, crop, stall_frame, scan_crop)
+                            if read is None:
                                 continue
+                            detected, text = read
                             if detected:
                                 logger.warning(
                                     "\033[93m🔧 Stall recovery: '%s' detected (text='%s', state=%s)\033[0m",

@@ -16,7 +16,9 @@ fixed place, which a template matcher can read in a millisecond.
 - **D1. A glyph-template reader.** `wingman/hud_digits.py` (`HudDigitReader`) reads the same crop
   with the OCR path's green mask:
   1. It finds the digit band: the glyphs sharing a top and height, which leaves out the shorter
-     unit letters.
+     unit letters. A glyph fused to green above the band is cut to the band's rows, however
+     little it pokes out (amended 2026-12-10,
+     [Anomaly 022](../anomaly/022-the-glyph-reader-cut-short-numbers-that-poked-above-their-band.md)).
   2. It takes the number as the largest run in the band.
   3. It names each digit by normalised correlation against ten templates.
   4. Touching digits are cut by search: of all cuts into digit-sized pieces, it keeps the one
@@ -99,6 +101,10 @@ EasyOCR's p50 is 0.62 s, about 1,700 times longer.
 1. One live session's `HUDDIGITS:` summaries show every saved disagreement in
    `test_screenshots/hud_digits/` checked by eye, with no row where the glyph reader was wrong.
    Alternatively, they show every glyph error explained and fixed with a test.
+   - 2026-12-10: not met. The 41 crops saved from 22:32 to 23:18 hold 49 disagreeing rows. EasyOCR
+     was wrong in 30 of them and the glyph reader in 15. Ten of the 15 are explained and fixed
+     with tests; the other five (glow fused to the digits) are explained but open
+     ([Anomaly 022](../anomaly/022-the-glyph-reader-cut-short-numbers-that-poked-above-their-band.md)).
 2. Agreement is at least 95% of the rows both readers read, across at least 1,000 passes.
 3. The glyph read's p99 in the summaries stays under 10 ms.
 4. `tests/test_hud_digits.py` passes in `make test`.

@@ -201,4 +201,7 @@ def test_each_written_frame_has_its_wall_clock_time(tmp_path):
     assert index == list(range(len(index)))
     assert len(index) == (served["n"] + 1) // 2  # only the frames written
     assert all(b > a for a, b in zip(stamps[:-1], stamps[1:], strict=True))
-    assert before <= stamps[0] and stamps[-1] <= after
+    # The file rounds each time to the millisecond (`{stamp:.3f}`), so a frame
+    # written in the last half-millisecond before `after` reads up to 0.5 ms past
+    # it; a float near 1.7e9 carries no finer digits to trust (CR-021-05).
+    assert before - 0.001 <= stamps[0] and stamps[-1] <= after + 0.001

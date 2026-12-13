@@ -4,6 +4,20 @@
 |--------|------------|-----------------|
 | Active | 2026-09-20 | 1.8.9           |
 
+> **Where the design went next (2026-12-11, Code Review 022).** The terrain work after 2026-10-24
+> is [Design 020](020-terrain-service-from-the-maps-own-geometry-hldd.md), the terrain service.
+> It works from a height map of each arena, built from the game's own collision meshes, and answers
+> "is this path clear?" and "what is the way out?". Later decisions build on it, for example
+> [ADR 215](../adr/215-the-terrain-service-sees-the-air-under-an-overhang.md),
+> [ADR 222](../adr/222-in-half-the-rounds-the-chase-hold-bypass-measures-the-pull-out-from-the-rock.md) and
+> [ADR 232](../adr/232-under-an-overhang-the-climb-flies-the-way-out-in-half-the-rounds.md).
+> This document stays the record of the envelope protection (parts 1 and 2, flying) and of the
+> forward-view detectors that came before. The successor named below, a height map rebuilt from
+> flight footage, was dropped. [Design 017](017-terrain-map-from-flight-footage-hldd.md) was
+> rewritten on 2026-11-15 as the free-airspace record and golden resupply paths.
+> [Code Review 019](../code-review/019-2026-10.md) CR-019-14 lists what else in this document is
+> out of date.
+
 ## Where it stands (2026-10-24, wingman 1.9.3): the ground ahead is the missing input
 
 Status: the envelope protection below is built and flying (parts 1 and 2); part 3's floor per map was measured
@@ -454,7 +468,7 @@ per-feature-subdirectory convention (`unknown_anomalies/`,
 `crash_with_missiles/`) rather than the flat `terrain_blackout_..._stuck<n>s`
 name, which was really the ad hoc naming of the one manually-saved reference
 screenshot, not a designed convention. Capped via
-`behavior_tree.climb.terrain_avoidance.capture_max` (40 in config.yaml; 0
+`behavior_tree.climb.terrain_avoidance.capture_max` (0 in config.yaml since 2026-09-21; 0
 disables) — no separate enabled flag, since capture is already a no-op
 whenever the trigger itself is disabled.
 
@@ -558,7 +572,7 @@ behavior_tree:
       shadow: true             # UN-GRADUATED 2026-09-17 — see below
       sky_min_frac: 0.55       # below this, sky is considered occluded
       confirm_reads: 2         # same debounce shape as climb.confirm_reads
-      capture_max: 40          # evidence-capture budget, this session
+      capture_max: 0           # evidence-capture budget; 0 since 2026-09-21
       capture_cooldown_s: 20.0 # bounds how much one episode can spend
 ```
 

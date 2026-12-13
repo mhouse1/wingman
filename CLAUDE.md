@@ -39,7 +39,8 @@ anything in the capture or injection path.
 
 **Tests:**
 ```bash
-make test                             # full pytest suite + HTML report
+make test                             # full pytest suite + HTML report (the gate)
+make test-fast                        # the suite less its `slow` (real-EasyOCR) tests: the edit loop
 make docker-test                      # same suite in the Dockerfile image, on its own Xvfb display
 make test1                            # single OCR check (region 33 / continue)
 make test2                            # single OCR check (region 9 / incoming)
@@ -120,7 +121,10 @@ Per-machine settings (for example `make invite`) go in the untracked `wingman/co
 A new config key declares its default once, in `wingman/config_schema.py` (`Leaf(..., default=...)`), and code reads it with `schema_default("section.key")` instead of writing its own literal in `cfg.get(key, default)` (CR-018-16). `tests/test_config_defaults.py` checks every declared default against its own leaf.
 
 **Test harness layers:**
-1. `make test` — pytest unit/integration tests (fast, no game needed).
+1. `make test` — pytest unit/integration tests, no game needed. A test that reads text with the
+   real EasyOCR models is marked `slow`: `make test-fast` deselects those, and `tests/conftest.py`
+   gives every other test an EasyOCR with no model, so one that needs real OCR fails until marked
+   (Code Review 021).
 2. `make rr-path1-gate` — runs the real `wingman.main` loop with replayed PATH1 screenshots, then validates FSM transitions against assertions.
 3. `make rr-live-path1-gate` — `live_screen_presenter.py` shows timed screenshots while the real capture path grabs them; validates round-trip timing. Layers 2 and 3 run on a private Xvfb (`scripts/gate-display.sh`, ADR 153), because GNOME 50 raises a portal dialog for every XTest client on the session display.
 4. `make ocr` — real-OCR tests on archived game screenshots in `test_screenshots/integration_test/` (slow, skipped if screenshots are all-black placeholders).

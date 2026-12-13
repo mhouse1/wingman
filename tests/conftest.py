@@ -2,7 +2,6 @@ import pytest
 import sys
 import os
 import warnings
-import re
 import select
 import shutil
 import subprocess
@@ -10,53 +9,28 @@ import time
 from pathlib import Path
 import base64
 
-_SUPPRESSED_WARNING_PATTERNS = [
-    re.compile(r"torch\\.ao\\.quantization is deprecated and will be removed in 2\\.10\\.", re.IGNORECASE),
-    re.compile(r"'pin_memory' argument is set as true but no accelerator is found", re.IGNORECASE),
-]
+# Third-party warnings (CR-021-07). pyproject.toml's filterwarnings covers a
+# warning raised inside a test. These process-wide filters cover the rest: an
+# OCR pool thread that finishes after its test, or an import at collection.
+# PYTHONWARNINGS carries the pin_memory one into subprocesses (analyzer_cli.py).
+# Until 2026-12-10 the raw strings here doubled their backslashes, so the torch
+# patterns matched nothing, and the PYTHONWARNINGS message ended in ".*", which
+# Python escapes and so matched nothing either.
+_TORCH_QUANTIZATION = r"torch\.ao\.quantization is deprecated and will be removed in 2\.10\."
+for _module in (r"easyocr\.detection", r"easyocr\.recognition",
+                r"torch\.ao\.quantization\.quantize"):
+    warnings.filterwarnings("ignore", message=_TORCH_QUANTIZATION,
+                            category=DeprecationWarning, module=_module)
+_PIN_MEMORY = "'pin_memory' argument is set as true but no accelerator is found"
+warnings.filterwarnings("ignore", message=_PIN_MEMORY, category=UserWarning)
 
-_ORIGINAL_SHOWWARNING = warnings.showwarning
-
-
-def _wingman_showwarning(message, category, filename, lineno, file=None, line=None):
-    text = str(message)
-    if any(pattern.search(text) for pattern in _SUPPRESSED_WARNING_PATTERNS):
-        return
-    _ORIGINAL_SHOWWARNING(message, category, filename, lineno, file=file, line=line)
-
-
-warnings.showwarning = _wingman_showwarning
-
-_pin_memory_filter = "ignore:'pin_memory' argument is set as true but no accelerator is found.*:UserWarning"
+# The message field of PYTHONWARNINGS is a literal prefix, not a regex.
+_pin_memory_filter = f"ignore:{_PIN_MEMORY}:UserWarning"
 existing_warning_filters = os.environ.get("PYTHONWARNINGS", "")
 if _pin_memory_filter not in existing_warning_filters:
     os.environ["PYTHONWARNINGS"] = (
         f"{existing_warning_filters},{_pin_memory_filter}" if existing_warning_filters else _pin_memory_filter
     )
-
-warnings.filterwarnings(
-    "ignore",
-    message=r"torch\\.ao\\.quantization is deprecated and will be removed in 2\\.10\\..*",
-    category=DeprecationWarning,
-    module=r"easyocr\\.detection",
-)
-warnings.filterwarnings(
-    "ignore",
-    message=r"torch\\.ao\\.quantization is deprecated and will be removed in 2\\.10\\..*",
-    category=DeprecationWarning,
-    module=r"easyocr\\.recognition",
-)
-warnings.filterwarnings(
-    "ignore",
-    message=r"torch\\.ao\\.quantization is deprecated and will be removed in 2\\.10\\..*",
-    category=DeprecationWarning,
-    module=r"torch\\.ao\\.quantization\\.quantize",
-)
-warnings.filterwarnings(
-    "ignore",
-    message=r"'pin_memory' argument is set as true but no accelerator is found.*",
-    category=UserWarning,
-)
 
 # Import WINGMAN_VERSION from main module
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
@@ -64,18 +38,6 @@ try:
     from wingman.main import WINGMAN_VERSION
 except Exception:
     WINGMAN_VERSION = "unknown"
-
-# Session-scoped dictionary to collect test timing data
-_test_timings = {}
-
-def pytest_addoption(parser):
-    """Add custom pytest options."""
-    parser.addoption(
-        "--strict-timing",
-        action="store_true",
-        default=False,
-        help="Fail tests on timing violations (default: warnings only)"
-    )
 
 # The Xvfb this pytest process started, if any (_start_private_display).
 _private_display = None
@@ -168,11 +130,6 @@ def pytest_unconfigure(config):
         except subprocess.TimeoutExpired:
             _private_display.kill()
 
-@pytest.fixture(scope='session')
-def strict_timing(request):
-    """Fixture to provide strict timing mode flag."""
-    return request.config.getoption("--strict-timing")
-
 @pytest.fixture(autouse=True)
 def _fresh_actuator_leases():
     """CR-018-09 Phase 2: the module-level Actuator records who holds which key,
@@ -192,18 +149,62 @@ def _fresh_actuator_leases():
     _controller._actuator.set_press_veto(None)
 
 
-@pytest.hookimpl(hookwrapper=True)
-def pytest_runtest_makereport(item, call):
-    """Collect test timing data for performance validation."""
-    outcome = yield
-    outcome.get_result()   # called for its side effect; the report itself is unused
+@pytest.fixture(autouse=True)
+def _fresh_capture_budget():
+    """CR-021-02: capture_budget keeps its free-space floor and folder budgets
+    in module globals, and configure() keeps the current floor when a config
+    omits min_free_gb. test_capture_budget.py sets a 10 GB floor, the shipped
+    config's value, and its own reset kept it. Every later capture test then had
+    its writes refused whenever /tmp held under 10 GB: 24 to 46 failures in full
+    runs on 2026-12-09, none when a file ran alone. Each test starts from the
+    module defaults (1 GB), which exist for exactly this."""
+    from wingman import capture_budget as budget
+    saved = (budget._min_free_bytes, budget._default_budget, dict(budget._dir_budgets),
+             set(budget._floor_warned), set(budget._pruned_dirs))
+    yield
+    budget._min_free_bytes, budget._default_budget = saved[0], saved[1]
+    for live, kept in zip((budget._dir_budgets, budget._floor_warned, budget._pruned_dirs),
+                          saved[2:], strict=True):
+        live.clear()
+        live.update(kept)
 
-    # Collect timing for the actual test call (not setup/teardown)
-    if call.when == "call":
-        test_name = item.name.split('[')[0]  # Remove parametrize suffix
-        if test_name not in _test_timings:
-            _test_timings[test_name] = []
-        _test_timings[test_name].append(call.duration)
+
+@pytest.fixture(autouse=True)
+def _no_ocr_model_outside_slow_tests(request, monkeypatch):
+    """CR-021-01/-08: only a test marked `slow` loads an EasyOCR model.
+
+    Every reader comes from wingman.analyzer._get_thread_ocr_reader, which loads
+    about 300 MB of weights per thread. The analyzer's pool pre-warms 13 of them,
+    one at a time, the first time anything touches it, so tests that never read
+    text paid for that: the lifecycle tests took 20 to 25 s each, and a test whose
+    fixture ended in cleanup() waited out the pre-warm (15 to 17 s for one-line
+    tests). Outside `slow` tests the function hands back the reader a test put on
+    its thread, or None, which is the path production takes when EasyOCR fails to
+    start. A test that needs real OCR then fails, rather than passing slowly or
+    passing because nothing was read: mark it `slow`.
+
+    easyocr.Reader itself raises, for whatever goes round that function: a test
+    that builds a Reader, or one that imported _get_thread_ocr_reader by name
+    before this patch (its init catches the error and returns None).
+
+    Only once the modules are imported, which every test file that builds an
+    analyzer has done at collection. Importing them here would load torch for
+    test files that never need it."""
+    if request.node.get_closest_marker("slow"):
+        return
+    analyzer = sys.modules.get("wingman.analyzer")
+    if analyzer is not None:
+        monkeypatch.setattr(analyzer, "_get_thread_ocr_reader",
+                            lambda: getattr(analyzer._thread_local, "reader", None))
+    easyocr = sys.modules.get("easyocr")
+    if easyocr is not None:
+        monkeypatch.setattr(easyocr, "Reader", _no_model_outside_slow_tests)
+
+
+def _no_model_outside_slow_tests(*_args, **_kwargs):
+    raise RuntimeError("this test loads an EasyOCR model, so mark it "
+                       "@pytest.mark.slow (tests/conftest.py, CR-021-01)")
+
 
 def _release_all_injectable_keys():
     """Safety net: unstick any XTest key a test may have left held.
@@ -245,12 +246,6 @@ def _release_all_injectable_keys():
 def pytest_sessionfinish(session, exitstatus):
     """Release any injected key a test left held."""
     _release_all_injectable_keys()
-
-
-@pytest.fixture(scope='session')
-def test_timings():
-    """Provide access to collected test timing data."""
-    return _test_timings
 
 
 @pytest.hookimpl(optionalhook=True)

@@ -74,8 +74,17 @@ ignore-variadic-names = true
 # optional uv-specific configuration can go here
 
 [tool.pytest.ini_options]
+# CR-021-10: a bare `pytest` collects tests/ only, not test_screenshots/ (8 GB).
+testpaths = ["tests"]
+# CR-021-10: a mistyped marker is an error, not a silent no-op that leaves a
+# slow test in the fast lane.
+addopts = "--strict-markers"
+# CR-021-10: a test still running after this many seconds prints every thread's
+# stack (pytest's built-in faulthandler; the test is not stopped). The slowest
+# real-OCR test takes about 76 s.
+faulthandler_timeout = 300
 markers = [
-	"slow: slow integration tests requiring real OCR screenshots (deselect with -m 'not slow')",
+	"slow: reads text with the real EasyOCR models, seconds per test. make test runs them and make test-fast deselects them; any other test gets an EasyOCR with no model (tests/conftest.py, CR-021-01)",
 ]
 filterwarnings = [
 	"ignore:torch\\.ao\\.quantization is deprecated and will be removed in 2\\.10\\..*:DeprecationWarning:easyocr\\.detection",

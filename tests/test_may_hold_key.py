@@ -66,3 +66,12 @@ def test_other_requesters_are_unconditional_today(requester):
 def test_unknown_requester_raises():
     with pytest.raises(ValueError):
         _ctrl()._may_hold_key(AFTERBURNER_KEY, requester="not_a_real_tactic")
+
+
+def test_afterburner_evade_yields_to_the_rearm_dive_brake():
+    """CR-022-01, ADR 128 D9: the rearm climb-out brakes the dive the emergency
+    climb would brake, and the evade's burner cancelled it (64 times in 98
+    sessions, 2026-12-03 to 12-11, with no emergency climb to settle it)."""
+    c = _ctrl()
+    c._rearm_brake_held = True
+    assert c._may_hold_key(AFTERBURNER_KEY, requester="afterburner_evade") is False

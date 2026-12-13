@@ -43,11 +43,13 @@ def require_easyocr():
     pytest.importorskip("easyocr", reason="EasyOCR not installed")
 
 
+@pytest.mark.slow   # the OCR fallback reads it when the template misses (CR-021-01)
 def test_the_shipped_crop_detects_lock_warning(require_easyocr):
     result = _evaluate(_LOCK_WARNING)
     assert result["template_hit"] or result["fallback_hit"], result.get("fallback_raw")
 
 
+@pytest.mark.slow   # as above (CR-021-01)
 def test_the_shipped_crop_still_detects_incoming(require_easyocr):
     result = _evaluate(_INCOMING)
     assert result["template_hit"] or result["fallback_hit"]

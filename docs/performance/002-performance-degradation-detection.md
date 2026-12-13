@@ -1,5 +1,12 @@
 # Performance Doc 002 — Test Timing Validation (Level 5)
 
+> **Retired 2026-12-10** by [Code Review 021](../code-review/021-2026-12.md) (CR-021-06). The Level 5
+> test was removed, together with `--strict-timing` and the timing hook in `tests/conftest.py`.
+> It ran in alphabetical order, as file 22 of 213, so it saw the 21 files before it, not "all
+> previous tests". No make target passed `--strict-timing`, so it could never
+> fail. `make test` now ends with pytest's `--durations=15` list instead. The page below
+> describes the test as it was.
+
 ## Overview
 The automated test suite includes **Level 5: Performance Validation** as the final test stage. This test validates execution times of all previous tests against baseline durations extracted from `tests/test-output/report.html`.
 

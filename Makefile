@@ -1,6 +1,7 @@
 # Makefile for wingman project
 # Usage:
-#   make test        -> run all tests
+#   make test        -> run all tests (the gate before a push or a release)
+#   make test-fast   -> run the tests that load no EasyOCR model (the edit loop)
 #   make test1       -> run region 33 continue-text OCR test
 #   make test2       -> run region 9 INCO-text OCR test
 #   make docker-test -> run make test in the Docker image (own Xvfb display, no host X needed)
@@ -45,7 +46,7 @@
 #   make p1          -> capture screenshots for PATH1 using live Wingman play
 #   make p2          -> capture screenshots for PATH2 using live Wingman play
 
-.PHONY: hooks upgrade-linux fsm hud-digits hud-digits-eval fast-pullout-lead size-ratchet session-report sr airspace-build trial-shares airspace grafana-check grafana grafana-ingest grafana-down leak-check leak-check-gate test test1 test2 docker-build docker-test docker-shell require-veda tp tp-full runtime-perf-csv-release runtime-perf-csv-preview runtime-perf-release runtime-perf-preview clean wrelease s d c t f n p squash q nb g updater r invite hud clip launch-game wait-game setup-capture capture-frame find-game move-game-window undecorate-game-window debug-crops y newpaths p1 p2 p3 rr-path1 rr-validate-path1 rr-path1-gate rr-live-path1 rr-live-validate-path1 rr-live-path1-gate calibrate recalibrate calibrate-crop add-crops screenshot ti preflight tree v frame
+.PHONY: hooks upgrade-linux test-fast fsm hud-digits hud-digits-eval fast-pullout-lead size-ratchet session-report sr airspace-build trial-shares airspace grafana-check grafana grafana-ingest grafana-down leak-check leak-check-gate test test1 test2 docker-build docker-test docker-shell require-veda tp tp-full runtime-perf-csv-release runtime-perf-csv-preview runtime-perf-release runtime-perf-preview clean wrelease s d c t f n p squash q nb g updater r invite hud clip launch-game wait-game setup-capture capture-frame find-game move-game-window undecorate-game-window debug-crops y newpaths p1 p2 p3 rr-path1 rr-validate-path1 rr-path1-gate rr-live-path1 rr-live-validate-path1 rr-live-path1-gate calibrate recalibrate calibrate-crop add-crops screenshot ti preflight tree v frame
 
 PYTHON ?= python
 HAS_UV := $(shell if command -v uv >/dev/null 2>&1; then echo 1; else echo 0; fi)
@@ -178,9 +179,20 @@ TEST_EXCLUDED_FILES := \
 # the session-end key release in tests/conftest.py injects through XTest, which
 # raises a portal dialog on the GNOME 50 session display.
 # WINGMAN_GATE_DISPLAY=real runs the suite on the session display instead.
+#
+# --durations lists the slowest tests at the end of every run (CR-021-06; it
+# replaces the Level 5 timing test, which could not fail).
 test:
 	. scripts/gate-display.sh; \
-	$(PYTEST_RUN) tests/ $(addprefix --ignore=,$(TEST_EXCLUDED_FILES)) --html=tests/test-output/report.html --self-contained-html
+	$(PYTEST_RUN) tests/ $(addprefix --ignore=,$(TEST_EXCLUDED_FILES)) --durations=15 --html=tests/test-output/report.html --self-contained-html
+
+# CR-021-01: the edit-and-run loop, for the minutes between edits. It deselects
+# the `slow` tests (real EasyOCR), and tests/conftest.py gives every other test
+# an EasyOCR with no model, so none loads one by accident. make test still runs
+# everything and stays the gate before a push or a release.
+test-fast:
+	. scripts/gate-display.sh; \
+	$(PYTEST_RUN) tests/ $(addprefix --ignore=,$(TEST_EXCLUDED_FILES)) -m "not slow" -q --durations=10
 
 # Run region 33 OCR check for "lick to C" on continue screenshots
 test1:
@@ -587,7 +599,8 @@ endif
 # dashboard (scripts/round-scores.py after-session). Silent unless the host is
 # veda, score_dashboard.enabled is on and the stack is up; a failed ingest is
 # printed and ignored, and the recipe keeps wingman's exit status. r1 to r3 run
-# this recipe too.
+# this recipe too. On exit 75 wingman has already run it, before the ADR 202
+# wait, so a stop or crash during the wait cannot lose the session's rounds.
 #
 # Design 017: after every session the free-airspace records and their 3D scenes are
 # rebuilt (`make airspace-build`), detached at low priority so the relaunch does not wait;
@@ -611,7 +624,7 @@ r: $(GAME_LAUNCH_DEPS)
 	  first=0; \
 	  $(WINGMAN_ACCOUNT_ENV) $(WINGMAN_ENV) $(WINGMAN_NESTED_ENV) $(WINGMAN_PREFIX_ENV) $(WINGMAN_NICE) $(PYTHON_RUN) -m wingman.main --log-file wingman.log $(RECORD_FLAG); \
 	  status=$$?; \
-	  $(PYTHON_RUN) scripts/round-scores.py after-session; \
+	  if [ $$status -ne 75 ]; then $(PYTHON_RUN) scripts/round-scores.py after-session; fi; \
 	  if [ -d test_screenshots/terrain ]; then ( nice -n 15 $(CYCLE_MAKE) --no-print-directory airspace-build \
 	    > test_screenshots/terrain/airspace-after-session.txt 2>&1 & ); fi; \
 	done; \

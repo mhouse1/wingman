@@ -32,9 +32,10 @@ from .config_schema import schema_default
 from .special_weapon import (
     AIMED_TRIGGERS,
     HOLD_TRIGGERS,
-    FuelEmptyWatch,
+    MissileAlert,
     SpecialWeaponPresser,
     resolve_profile,
+    special_hold_plan,
 )
 from .state import GameState, BATTLE_STATES
 from .suppressed import log_suppressed
@@ -64,7 +65,7 @@ from .behavior_tree import (
 from .engage_nav import RING_LONG, RING_MID, RING_SHORT, EngageNavigator, bin_rings
 from .golden_follow import FOLLOW, descent_ring
 from .icon_steering import find_ring_icons
-from .known_air import EscapeDecision
+from .known_air import escape_act
 from .resupply import HandRearmWatch
 
 logger = logging.getLogger(__name__)
@@ -977,6 +978,8 @@ class AmmoEventsHandler:
         self._special_pressers = {}
         self._fuel_low_streak = 0
         self._fuel_last_ts = 0.0
+        # ADR 234: the INCOMING alert a hold_while_incoming ability answers.
+        self._missile_alert = MissileAlert(analyzer, self._special_weapon_cfg)
         # Operator, 2026-11-16: the jet's auxiliary feature, once a life.
         self._aux_pressed = False
         self._aux_low_streak = 0
@@ -1360,34 +1363,17 @@ class AmmoEventsHandler:
             log_suppressed(logger, "special_hold_active", exc)
             return False
 
-    def _hold_special_weapon(self, ability: str, at: float) -> bool:
-        """ADR 203: hold `q` until two fuel readings in a row are at or under `at`
-        (operator, 2026-11-24: "held until fuel reports 0%"), or hold_max_s."""
-        watch = FuelEmptyWatch(at)
-        analyzer = self._analyzer
-
-        def _until():
-            pct, ts = analyzer.get_afterburner_fuel_reading()
-            return f"fuel {pct}%" if watch.observe(pct, ts) else None
-
-        max_s = self._special_weapon_cfg.get("hold_max_s")
-        if max_s is None:
-            max_s = schema_default("special_weapon.hold_max_s")
-        try:
-            return bool(self._ctrl.hold_special_weapon(_until, float(max_s),
-                                                       label=f"special_weapon_{ability}"))
-        except Exception as exc:
-            log_suppressed(logger, "hold_special_weapon", exc)
-            return False
-
-    def _hold_special_weapon_for(self, ability: str, hold_s: float) -> bool:
-        """ADR 207: hold `q` for `hold_s` seconds (operator, 2026-11-30, the
-        Lightning F.53: "should be held down for 4 seconds"). The controller still
-        lets go early on takeover, leaving battle, exit or the writers' stop."""
+    def _start_special_hold(self, trigger: str, sw: dict, ability: str) -> bool:
+        """Hold `q` for a hold trigger, until the release its plan names (ADR 203 fuel
+        empty, ADR 207 its length, ADR 234 the incoming warning gone) or hold_max_s.
+        The controller also lets go on takeover, leaving battle, exit or the writers'
+        stop. True when the hold started."""
+        until, max_s, cap_reason = special_hold_plan(
+            trigger, sw, self._analyzer, self._special_weapon_cfg, self._missile_alert)
+        extra = {"cap_reason": cap_reason} if cap_reason else {}
         try:
             return bool(self._ctrl.hold_special_weapon(
-                lambda: None, float(hold_s), label=f"special_weapon_{ability}",
-                cap_reason=f"held for {float(hold_s):g} s"))
+                until, max_s, label=f"special_weapon_{ability}", **extra))
         except Exception as exc:
             log_suppressed(logger, "hold_special_weapon", exc)
             return False
@@ -1418,7 +1404,8 @@ class AmmoEventsHandler:
         Triggers: `incoming` (the MiG-23's flare burst) fires on a new incoming
         alert; `low_flares` (the J-20's reload, operator 2026-11-02) while the flare
         count reads `flares_at` or fewer; `ready` (the JAS39's cloak) whenever the
-        icon is lit. A jet without a `special_weapon` profile, or with the ability
+        icon is lit; `hold_while_incoming` (ADR 234) holds `q` from an INCOMING
+        alert until its warning has gone. A jet without a `special_weapon` profile, or with the ability
         not unlocked (no icon), gets no press. Returns True when `q` went out."""
         sw = self._special_weapon_profile()
         if not sw:
@@ -1470,6 +1457,10 @@ class AmmoEventsHandler:
         elif trigger == "hold_for":
             # ADR 207: on READY, for the row's own length; a row without one holds nothing.
             fired = sw.get("hold_s") is not None
+        elif trigger == "hold_while_incoming":
+            # ADR 234: from an INCOMING alert, not LOCK WARNING alone (ADR 201).
+            fired = self._missile_alert.inbound(
+                incoming_edge and not self._lock_warning_only())
         else:
             fired = True
         if trigger == "charged":
@@ -1489,11 +1480,8 @@ class AmmoEventsHandler:
         logger.info("\033[93m✨ Special weapon %s: trigger %s, icon %s\033[0m",
                     ability, trigger,
                     "charged" if trigger == "charged" else "READY")
-        if trigger == "hold_to_empty":
-            if not self._hold_special_weapon(ability, float(sw.get("fuel_at") or 0)):
-                return False
-        elif trigger == "hold_for":
-            if not self._hold_special_weapon_for(ability, float(sw["hold_s"])):
+        if trigger in HOLD_TRIGGERS:
+            if not self._start_special_hold(trigger, sw, ability):
                 return False
         else:
             self._ctrl.activate_special_weapon()
@@ -2455,10 +2443,12 @@ class BehaviorTreeHandler:
         are noted in, and whose verdict rides on the snapshot."""
         self._warning_agreement = agreement
 
-    def set_terrain_service(self, service, round_note=None) -> None:
+    def set_terrain_service(self, service, round_note=None, overhang=None) -> None:
         """Design 020 Phase 4: the terrain service, logged each battle tick. ADR 174:
-        `round_note` (the mission stats' event intake) tags each round's arm."""
+        `round_note` (the mission stats' event intake) tags each round's arm. ADR 232:
+        `overhang`, the trial whose way out replaces a climb started under an overhang."""
         self._terrain = service if service is not None and service.enabled else None
+        self._overhang = overhang if self._terrain is not None else None
         self._terrain_round_note = round_note
         self._terrain_in_battle = False
 
@@ -2593,6 +2583,8 @@ class BehaviorTreeHandler:
                         self._terrain_round_note("escape_arm_" + esc_arm, time.time())
                     except Exception as exc:
                         log_suppressed(logger, "known_air_trial_note", exc)
+            if getattr(self, "_overhang", None) is not None:      # ADR 232
+                self._overhang.start_round(self._terrain_round_note)
         self._terrain_in_battle = in_battle
 
     def _observe_terrain(self, frame, current_game_state, altitude, altitude_rate,
@@ -2631,6 +2623,8 @@ class BehaviorTreeHandler:
                                       hud_horizontal=hud_horizontal)
             if reading is None:
                 return None
+            if getattr(self, "_overhang", None) is not None:          # ADR 232
+                self._overhang.note(reading, time.time())
             warns = terrain.warns(reading)
             # ADR 222: the rock under this fix, for a `rock` round's chase-hold bypass.
             # Guarded on its own: it must never cost the tick its terrain act.
@@ -2644,7 +2638,7 @@ class BehaviorTreeHandler:
                     log_suppressed(logger, "terrain_rock_under", exc)
             escape = self._escape
             if escape is not None and escape.flies():
-                act = self._escape_act(terrain, escape, map_name, reading, altitude, altitude_rate)
+                act = escape_act(self._ctrl, terrain, escape, map_name, reading, altitude, altitude_rate)
             else:
                 act = terrain.action(reading)
             logger.debug("TERRAIN: %s arm=%s%s act=%s ms=%.0f", reading.log_text(map_name),
@@ -2655,34 +2649,6 @@ class BehaviorTreeHandler:
         except Exception as exc:
             log_suppressed(logger, "terrain_service", exc)
             return None
-
-    def _escape_act(self, terrain, escape, map_name, reading, altitude, altitude_rate) -> "str | None":
-        """ADR 214: in an `escape` round the known-air way out replaces the map arm's own. It
-        decides on the measured warning, or wherever the map arm would act, and falls back to the
-        map arm's act. A manoeuvre holds the airframe from the chase for `hold_s`."""
-        fallback = terrain.map_act(reading)
-        if not escape.warning(reading) and fallback is None:
-            return None
-        now = time.time()
-        try:
-            decision = escape.decide(map_name, terrain.escape_paths(altitude, altitude_rate, now),
-                                     fallback)
-        except Exception as exc:
-            # CR-020-06: D1, the escape never flies less than the map arm. A scoring that fails
-            # (a record whose arrays disagree in shape) flies the map arm's act, with its hold.
-            log_suppressed(logger, "terrain_escape", exc)
-            decision = EscapeDecision(fallback, "fallback", f"scoring failed ({exc!r})")
-        act = decision.act
-        # The hold before the climb request: the pursuit's thread starts the climb on
-        # climb_wanted, and the objective hold-off reads the hold at that moment.
-        if act is not None:
-            hold = getattr(self._ctrl, "hold_terrain_escape", None)
-            if hold is not None:
-                hold(now + escape.hold_s)
-        terrain.note_act(act)
-        (logger.info if act is not None else logger.debug)("ESCAPE: %s (ADR 214)",
-                                                          decision.log_text())
-        return act
 
     def set_terrain_loom(self, loom, grab_fn) -> None:
         """Wire in the Phase 2 looming measurement (HLDD 001, shadow only).
@@ -2962,10 +2928,11 @@ class BehaviorTreeHandler:
             lat = reading[2]
         self._ctrl.boundary_turn_mode(lateral=lat)
 
-    def _start_terrain_turn(self) -> None:
+    def _start_terrain_turn(self, side: "str | None" = None) -> None:
         """TerrainTurn start_fn (ADR 174 revised): bank and pull to the side the terrain
-        service chose this tick. boundary_turn_mode rolls LEFT for a positive lateral."""
-        side = getattr(self, "_terrain_turn_side", None)
+        service chose this tick, or to `side` (ADR 232's way out). boundary_turn_mode rolls
+        LEFT for a positive lateral."""
+        side = side or getattr(self, "_terrain_turn_side", None)
         if side not in ("left", "right"):
             return
         # ADR 181: not while the chase has its target in view. ADR 214: a known-air escape
@@ -3008,6 +2975,10 @@ class BehaviorTreeHandler:
         an ordinary sustain-band climb, afterburner and all, unless a real
         dive or terrain hazard is also present.
         """
+        overhang = getattr(self, "_overhang", None)                     # ADR 232
+        if overhang is not None and overhang.replaces_climb(self._ctrl, self._start_terrain_turn,
+                                                            time.time()):
+            return
         alt = self._last_altitude
         emergency_enter = self._climb_band[0]
         is_sustain = (self._sustain_enabled

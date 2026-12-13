@@ -22,6 +22,7 @@ from wingman.keybindings import (
 )
 
 _RAW_KEY_CALLS = {"press", "release", "press_and_release", "send", "write"}
+_WINGMAN = pathlib.Path(__file__).resolve().parent.parent / "wingman"
 
 
 def _allow(_what):
@@ -39,7 +40,11 @@ def test_no_module_but_the_actuator_calls_the_keyboard_backend():
     anywhere else — called directly or picked by a conditional — is a press
     path that skips whatever the Actuator applies."""
     offenders = []
-    for path in sorted(pathlib.Path("wingman").glob("*.py")):
+    # Anchored to this file: a relative "wingman" from any other directory
+    # globbed nothing, and the guard passed (CR-021-03).
+    paths = sorted(_WINGMAN.glob("*.py"))
+    assert paths, f"no modules under {_WINGMAN}: the guard would scan nothing"
+    for path in paths:
         if path.name == "actuator.py":
             continue
         for node in ast.walk(ast.parse(path.read_text())):
@@ -53,7 +58,7 @@ def test_no_module_but_the_actuator_calls_the_keyboard_backend():
 def test_every_press_names_its_owner():
     """The owner is what Phase 2's leases and the takeover log are keyed on. A
     press without one would be the anonymous writer this review is about."""
-    tree = ast.parse(pathlib.Path("wingman/controller.py").read_text())
+    tree = ast.parse((_WINGMAN / "controller.py").read_text())
     missing = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
@@ -354,7 +359,7 @@ def test_an_emergency_lifts_the_cruise_burn_at_once(leased_ctrl):
 
 
 def test_the_climb_reevaluates_the_throttle_where_the_emergency_starts():
-    src = pathlib.Path("wingman/controller.py").read_text(encoding="utf-8")
+    src = (_WINGMAN / "controller.py").read_text(encoding="utf-8")
     hold = src[src.index("    def _run_climb_hold"):]
     hold = hold[:hold.index("\n    def ", 10)]
     # The start and the steep-dive rule in the poll loop (ADR 159 folded the mid-hold

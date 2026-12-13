@@ -927,9 +927,10 @@ flowchart TD
 - Backspace, Ctrl-C or SIGTERM.
 
 After each session, `make r` runs `scripts/round-scores.py after-session` (the
-score records, [Design 018]). It then runs `make airspace-build` detached, which
-first runs `make trial-shares` ([ADR 211], [ADR 221]) and then rebuilds the airspace record
-and the golden paths ([Design 017]).
+score records, [Design 018]). When the session cycle ended the session (exit 75), wingman
+has already run it, before the wait, and `make r` skips it. `make r` then runs
+`make airspace-build` detached, which first runs `make trial-shares` ([ADR 211],
+[ADR 221]) and then rebuilds the airspace record and the golden paths ([Design 017]).
 
 ---
 

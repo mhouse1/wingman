@@ -267,15 +267,120 @@ def test_the_share_steps_by_the_new_rounds_not_by_the_session():
 
 
 def test_the_share_files_are_read_only_inside_mains_live_block():
-    """Tests and replays must never draw at a share learned on this machine."""
+    """Tests and replays must never draw at a share learned on this machine. Since
+    ADR 235 main reads every file through `_learned_share`, once per adaptive trial."""
     src = inspect.getsource(main_module.main)
     start, end = _block(src, "if not replay_mode and not capture_mode:\n        behavior_tree.set_terrain_loom(")
-    reads = [i for i in range(len(src)) if src.startswith("read_share(", i)]
-    assert len(reads) == len(_trial_shares().TRIALS) == 3
-    assert all(start < read < end for read in reads)
-    for trial in _trial_shares().TRIALS:      # ADR 211, ADR 221 and ADR 223
-        assert f'TRIALS_DIR / "{trial.tag}.json"' in src[start:end]
+    calls = [node for node in ast.walk(ast.parse(inspect.cleandoc("\n" + src)))
+             if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "_learned_share"]
+    tags = sorted(call.args[1].value for call in calls)
+    assert tags == sorted(t.tag for t in _trial_shares().TRIALS)   # ADR 211, 221, 223, 231, 236
+    uses = [i for i in range(len(src)) if src.startswith("_learned_share(", i)]
+    assert len(uses) == len(_trial_shares().TRIALS) and all(start < use < end for use in uses)
+    module_src = inspect.getsource(main_module)
+    assert module_src.count("read_share(") == 1                        # inside _learned_share
+    assert "read_share(" in inspect.getsource(main_module._learned_share)
     assert TRIALS_DIR == REPO / "test_screenshots" / "trials"
+
+
+def test_learned_share_reads_the_file_only_for_a_thompson_trial(tmp_path, monkeypatch, caplog):
+    """ADR 235: the one helper keeps the four lines and off rules it replaced."""
+    import wingman.round_trial as rt
+    monkeypatch.setattr(rt, "TRIALS_DIR", tmp_path)
+    (tmp_path / "map_warning.json").write_text(json.dumps(
+        {"share": 0.05, "written": "2026-12-12 17:59:00", "p_first_better": 0.016}))
+    learned = main_module._learned_share
+    with caplog.at_level("INFO", logger="wingman"):
+        assert learned({"trial_allocation": "thompson"}, "map_warning", 0.5) == 0.05
+    assert caplog.messages[-1] == ("MAP TRIAL: share 0.05 from map_warning.json, written "
+                                   "2026-12-12 17:59:00, P(first better) 0.016 (ADR 223)")
+    assert learned({"trial_allocation": "fixed"}, "map_warning", 0.5) == 0.5
+    assert learned({}, "map_warning", 0.5) == 0.5                 # the schema default: fixed
+    assert learned({"trial_allocation": "thompson"}, "map_warning", 0.0) == 0.0   # off stays off
+    caplog.clear()
+    with caplog.at_level("INFO", logger="wingman"):          # no file: the fallback, a warning
+        assert learned({"rock_allocation": "thompson"}, "pullout_floor", 0.5) == 0.5
+    assert caplog.records[-1].levelname == "WARNING"
+    assert caplog.messages[-1] == "PULL-OUT TRIAL: share 0.50 from no pullout_floor.json (ADR 231)"
+    with pytest.raises(AttributeError):                           # a fixed-share row has no settings
+        learned({}, "gun_aim", 0.5)
+
+
+# -- ADR 235: one registry of per-round trials -----------------------------------
+
+import re  # noqa: E402
+
+from wingman import mission_stats  # noqa: E402
+from wingman.known_air import KnownAirTrial  # noqa: E402
+from wingman.overhang_way_out import OverhangWayOut  # noqa: E402
+from wingman.round_trial import TRIAL_SPECS, round_arm_events, trial_spec  # noqa: E402
+
+
+def _sent_arm_prefixes() -> "dict[str, list[str]]":
+    """Each `<prefix>_arm_` string the wingman package sends, and where."""
+    sent = {}
+    for path in sorted(WINGMAN.glob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if (isinstance(node, ast.Constant) and isinstance(node.value, str)
+                    and re.fullmatch(r"[a-z0-9]+_arm_", node.value)):
+                sent.setdefault(node.value[:-len("_arm_")], []).append(f"{path.name}:{node.lineno}")
+    return sent
+
+
+def test_every_arm_event_the_code_sends_tags_a_round():
+    """The turn brake drew its arm every round from 2026-11-21 and sent `turn_arm_<arm>`,
+    which the stats tracker's hand-kept table did not list: 0 of 373 rounds carried it.
+    Every arm event in the package must have its row, and every row its sender."""
+    sent = _sent_arm_prefixes()
+    events = {spec.event for spec in TRIAL_SPECS}
+    assert sorted(set(sent) - events) == [], {p: sent[p] for p in set(sent) - events}
+    assert sorted(events - set(sent)) == []
+    assert round_arm_events() == mission_stats._ROUND_ARMS
+
+
+def test_the_registry_has_one_row_per_tag_and_per_event():
+    assert len({s.tag for s in TRIAL_SPECS}) == len({s.event for s in TRIAL_SPECS}) == len(TRIAL_SPECS)
+    assert all(s.first != s.second for s in TRIAL_SPECS)
+    assert trial_spec("turn_brake").event_name("brake") == "turn_arm_brake"
+    assert trial_spec("pullout_floor").share_file == TRIALS_DIR / "pullout_floor.json"
+    with pytest.raises(KeyError, match="no per-round trial tagged 'nope'"):
+        trial_spec("nope")
+
+
+def test_each_trial_class_draws_the_arms_its_row_names(monkeypatch):
+    from test_mission_acs import _make_ctrl
+
+    rng = random.Random(0)
+    by_tag = {
+        "agree_resupply": AgreementTrial(0.5, rng=rng),
+        "start_climb": StartClimbTrial(0.5, rng=rng),
+        "hold_target": PursuitHoldTrial(0.5, rng=rng),
+        "gun_aim": RingAimTrial(0.5, rng=rng),
+        "golden_follow": GoldenFollowTrial(0.5, rng=rng),
+        "close_brake": ClosingBrake(0.5, 3.0, 100.0, 50.0, 2.0, 5.0, rng=rng),
+        "turn_brake": TurnBrake(0.5, 0.3, 0.1, 2.0, 1.0, 3.0, rng=rng),
+        "known_air": KnownAirTrial(0.5, rng=rng),
+        "overhang": OverhangWayOut(0.5, rng=rng),
+        "pullout_floor": _make_ctrl(monkeypatch).pullout_rock_trial,
+    }
+    for tag, trial in by_tag.items():
+        assert (trial.first, trial.second) == trial_spec(tag).arms, tag
+
+
+def test_a_turn_brake_round_is_tagged_with_its_arm(tmp_path):
+    from tests import test_mission_stats as ms
+
+    t = ms._tracker(tmp_path)
+    t._startup_done = True
+    ms._enter_battle(t, ts=100.0)
+    t.on_event("turn_arm_brake", 100.1)
+    ms._leave_battle(t, ts=400.0)
+    ms._enter_battle(t, ts=500.0)
+    t.on_event("turn_arm_control", 500.1)
+    ms._leave_battle(t, ts=800.0)
+    first, second = t.finalize()["missions"]
+    assert first["tags"] == {"turn_brake": "brake"}
+    assert second["tags"] == {"turn_brake": "control"}
 
 
 def test_the_script_reads_scores_in_finished_tagged_rounds():
@@ -316,7 +421,8 @@ def test_a_score_trial_heads_for_the_arm_that_scores_more():
 
 def test_every_adaptive_trial_has_its_settings_in_the_schema():
     ts = _trial_shares()
-    assert [t.tag for t in ts.TRIALS] == ["start_climb", "agree_resupply", "map_warning"]
+    assert [t.tag for t in ts.TRIALS] == ["start_climb", "agree_resupply", "map_warning",
+                                          "pullout_floor", "turn_brake"]
     for trial in ts.TRIALS:
         defaults = {what: schema_default(trial.schema_key(what)) for what in ts.SETTINGS}
         # ADR 174's map warning was drawn at 0.5 before ADR 223 moved it; its share
@@ -345,6 +451,28 @@ def test_the_map_warning_trial_heads_for_the_arm_that_scores_more():
     assert first["share"] == 0.4 and first["p_first_better"] == 0.0 and first["adr"] == 223
     assert "P(map scores more) 0.000" in ts.summary_line(first, ts.MAP_WARNING)
     shipped = ts.trial_config(ts.live_config(), ts.MAP_WARNING)
+    assert shipped["allocation"] == "thompson" and shipped["share"] == 0.5
+
+
+def test_the_pullout_rock_trial_heads_for_the_arm_that_scores_more():
+    """ADR 231: ADR 222's `rock` arm breaks the chase hold more often, scores less and
+    crashes more; its share follows the score, read from finished rounds tagged
+    `pullout_floor`, and the shipped config reads the file."""
+    ts = _trial_shares()
+    assert ts.PULLOUT_FLOOR.schema_key("allocation") == "behavior_tree.climb.pullout.rock_allocation"
+    stats = {"missions": [
+        {"tags": {"pullout_floor": "rock"}, "outcome": "click_to", "performance": {"score": 300}},
+        {"tags": {"pullout_floor": "fixed"}, "outcome": "click_to", "performance": {"score": 700}},
+        {"tags": {"pullout_floor": "rock"}, "outcome": "lobby_exit", "performance": {"score": 999}},
+        {"tags": {"map_warning": "map"}, "outcome": "click_to", "performance": {"score": 5}},
+    ]}
+    assert ts.session_rows(stats, ts.PULLOUT_FLOOR) == ([300], [700])
+    sessions = [(f"run_{i:02d}_stats.json", ([400, 450], [600, 520, 560])) for i in range(6)]
+    first = ts.decide(sessions, None, fixed_share=0.5, floor=0.05, max_step=0.10, step_rounds=30,
+                      draws=200, trial=ts.PULLOUT_FLOOR)
+    assert first["share"] == 0.4 and first["p_first_better"] == 0.0 and first["adr"] == 231
+    assert "P(rock scores more) 0.000" in ts.summary_line(first, ts.PULLOUT_FLOOR)
+    shipped = ts.trial_config(ts.live_config(), ts.PULLOUT_FLOOR)
     assert shipped["allocation"] == "thompson" and shipped["share"] == 0.5
 
 
@@ -383,7 +511,7 @@ def test_one_trials_failure_leaves_the_others(monkeypatch, capsys):
     monkeypatch.setattr(ts, "run_trial", run_trial)
     monkeypatch.setattr(ts, "live_config", lambda: {})
     assert ts.main([]) == 0
-    assert ran == ["start_climb", "agree_resupply", "map_warning"]
+    assert ran == ["start_climb", "agree_resupply", "map_warning", "pullout_floor", "turn_brake"]
     assert "start climb failed (no stats)" in capsys.readouterr().out
 
 
@@ -413,3 +541,87 @@ def _block(src: str, header: str) -> "tuple[int, int]":
             break
         pos = end + 1
     return start, pos
+
+
+# -- ADR 236: the turn brake's share follows score, with its untagged rounds backfilled --
+
+
+def _trial_backfill():
+    spec = importlib.util.spec_from_file_location("trial_backfill", REPO / "scripts" / "trial-backfill.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_backfill_joins_each_draw_line_to_its_untagged_round(tmp_path):
+    tb = _trial_backfill()
+    log = tmp_path / "wingman_x.log"
+    log.write_text(
+        "2026-12-04 10:00:01,200 [INFO] TURNBRAKE TRIAL: round 1 — brake arm (share 0.50)\n"
+        "2026-12-04 10:06:00,700 [INFO] TURNBRAKE TRIAL: round 2 — control arm (share 0.50)\n"
+        "2026-12-04 10:12:00,500 [INFO] TURNBRAKE TRIAL: round 3 — brake arm (share 0.50)\n"
+        "2026-12-04 10:20:00,000 [INFO] TURNBRAKE TRIAL: round 4 — sideways arm (share 0.50)\n"
+        "2026-12-04 10:30:00,000 [INFO] TURNBRAKE: airbrake on — not a draw line\n")
+    draws = tb.read_draws([log, tmp_path / "gone.log"], *tb.DRAW_LINES["turn_brake"], ("brake", "control"))
+    assert [arm for _ts, arm in draws] == ["brake", "control", "brake"]   # the unknown arm is skipped
+    t0 = draws[0][0] - 0.7
+    stats = {"missions": [
+        {"index": 0, "start_ts": t0},                                       # draw 0.7 s after: brake
+        {"index": 1, "start_ts": t0 + 359.0, "tags": {"turn_brake": "brake"}},   # tagged: its tag stands
+        {"index": 2, "start_ts": t0 + 1000.0},                              # no draw within 15 s
+        {"index": 3, "start_ts": t0 + 718.0},                               # round 3's draw
+        {"index": 4, "start_ts": t0 + 719.0},                               # ...claimed twice: both out
+    ]}
+    rounds, ambiguous = tb.join(draws, [("run_a_stats.json", stats)], "turn_brake")
+    assert rounds == {"run_a_stats.json": {"0": "brake"}} and ambiguous == 2
+    kept = tb.merge({"rounds": {"run_old_stats.json": {"3": "control"}}}, rounds)
+    assert kept == {"run_old_stats.json": {"3": "control"}, "run_a_stats.json": {"0": "brake"}}
+
+
+def test_trial_shares_takes_a_backfilled_arm_only_for_an_untagged_round(tmp_path, monkeypatch):
+    ts = _trial_shares()
+    turn = next(t for t in ts.TRIALS if t.tag == "turn_brake")
+    assert (turn.adr, turn.outcome, turn.first, turn.second) == (236, "score", "brake", "control")
+    assert turn.schema_key("allocation") == "pursuit_mode.turn_brake.allocation"
+    stats = {"missions": [
+        {"index": 0, "outcome": "click_to", "performance": {"score": 300}},
+        {"index": 1, "outcome": "click_to", "performance": {"score": 700}},
+        {"index": 2, "outcome": "click_to", "performance": {"score": 500},
+         "tags": {"turn_brake": "control"}},
+        {"index": 3, "outcome": "lobby_exit", "performance": {"score": 999}},
+    ]}
+    backfilled = {"0": "brake", "1": "control", "2": "brake", "3": "brake"}
+    assert ts.session_rows(stats, turn, backfilled) == ([300], [700, 500])   # the tag beats the file
+    assert ts.session_rows(stats, turn) == ([], [500])
+    monkeypatch.setattr(ts, "BACKFILL_DIR", tmp_path)
+    assert ts.load_backfill(turn) == ({}, None)
+    (tmp_path / "turn_brake.json").write_text(json.dumps(
+        {"rounds": {"run_a_stats.json": backfilled}, "rounds_listed": 4, "written": "w"}))
+    assert ts.load_backfill(turn) == ({"run_a_stats.json": backfilled},
+                                      {"file": "turn_brake.json", "rounds_listed": 4, "written": "w"})
+    stats_dir = tmp_path / "current"
+    stats_dir.mkdir()
+    (stats_dir / "run_a_stats.json").write_text(json.dumps(stats))
+    assert ts.read_sessions([stats_dir], turn, {"run_a_stats.json": backfilled}) == [
+        ("run_a_stats.json", ([300], [700, 500]))]
+
+
+def test_the_shipped_config_lets_the_turn_brake_share_follow_score():
+    ts = _trial_shares()
+    turn = next(t for t in ts.TRIALS if t.tag == "turn_brake")
+    shipped = ts.trial_config(ts.live_config(), turn)
+    assert shipped == {"share": 0.5, "allocation": "thompson", "floor": 0.05, "max_step": 0.10,
+                       "step_rounds": 30}
+
+
+def test_set_turn_brake_share_moves_an_on_trial_and_leaves_an_off_one_off(monkeypatch):
+    from test_turn_brake import _turn_ctrl
+
+    ctrl, _ = _turn_ctrl(monkeypatch)
+    ctrl._turn_brake.share = 0.5
+    ctrl.set_turn_brake_share(0.4)
+    assert ctrl._turn_brake.share == 0.4 and ctrl._turn_brake.enabled
+    ctrl._turn_brake.share = 0.0          # off: no target range at startup
+    ctrl.set_turn_brake_share(0.4)
+    assert ctrl._turn_brake.share == 0.0 and ctrl._turn_brake.new_round() is None
+    ctrl._target_range.stop()

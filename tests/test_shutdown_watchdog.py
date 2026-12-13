@@ -12,7 +12,24 @@ import threading
 import time
 import unittest.mock as mock
 
+import pytest
+
 from wingman.main import _arm_shutdown_watchdog
+
+
+@pytest.fixture(autouse=True)
+def _disarm_after_each_test():
+    """No watchdog outlives its test (CR-021-04).
+
+    Each test patches os._exit only while it runs. A timer left armed fires
+    after the patch is gone and calls the real os._exit(2), which ends the whole
+    pytest run. test_a_healthy_shutdown_is_not_forced left a 30 s one armed, and
+    only the next test's re-arm cancelled it, so `-k healthy` or `--lf` with a
+    slow test after it lost the run."""
+    yield
+    from wingman.main import _cancel_shutdown_watchdog, _cancel_signal_ack_watchdog
+    _cancel_shutdown_watchdog()
+    _cancel_signal_ack_watchdog()
 
 
 def test_a_healthy_shutdown_is_not_forced():
@@ -45,13 +62,12 @@ def test_the_stall_dumps_thread_stacks_before_exiting():
 
 def test_the_timer_is_a_daemon():
     """It must not itself keep a healthy interpreter alive."""
+    others = set(_watchdog_timers())
     with mock.patch("os._exit"):
         _arm_shutdown_watchdog(timeout_s=30.0)
-    timers = [t for t in threading.enumerate() if isinstance(t, threading.Timer)]
+    timers = _watchdog_timers(others)
     assert timers, "no watchdog timer was armed"
     assert all(t.daemon for t in timers), "a non-daemon watchdog blocks exit"
-    for t in timers:
-        t.cancel()
 
 
 def test_the_dump_goes_to_the_log_file_not_only_stderr(tmp_path):
@@ -97,22 +113,28 @@ def test_arming_replaces_a_previous_watchdog():
     """The standby path re-arms for the bounded close that follows the second
     Backspace. A second timer must not leave the first one running."""
     from wingman.main import _cancel_shutdown_watchdog
+    others = set(_watchdog_timers())
     with mock.patch("os._exit"):
         _arm_shutdown_watchdog(timeout_s=30.0)
-        first = _watchdog_timers()
+        first = _watchdog_timers(others)
         _arm_shutdown_watchdog(timeout_s=30.0)
-        second = _timers_after_replacing(first)
+        second = _timers_after_replacing(first, others)
     assert len(first) == 1 and len(second) == 1, \
         f"timers leaked: {len(first)} then {len(second)}"
     _cancel_shutdown_watchdog()
 
 
-def _watchdog_timers():
+def _watchdog_timers(others=frozenset()):
+    """Live timers, less `others`: those alive before the test armed anything.
+
+    The count is process-wide, so a timer another test left running inflated it
+    ("timers leaked: 2 then 1" in a full make test, 2026-11-28; CR-021-04).
+    """
     return [t for t in threading.enumerate()
-            if isinstance(t, threading.Timer) and t.is_alive()]
+            if isinstance(t, threading.Timer) and t.is_alive() and t not in others]
 
 
-def _timers_after_replacing(previous):
+def _timers_after_replacing(previous, others=frozenset()):
     """Live timers once the replaced ones have had time to exit.
 
     cancel() only sets the timer's event; its thread exits a moment later, so
@@ -124,7 +146,7 @@ def _timers_after_replacing(previous):
     """
     for t in previous:
         t.join(timeout=2.0)
-    return _watchdog_timers()
+    return _watchdog_timers(others)
 
 
 # ADR 121, 2026-09-11 addendum: a SIGTERM produced no break out of the main
@@ -169,9 +191,10 @@ def test_signal_ack_watchdog_dumps_thread_stacks_before_exiting():
 
 
 def test_signal_ack_watchdog_is_a_daemon():
+    others = set(_watchdog_timers())
     with mock.patch("os._exit"):
         _arm_signal_ack_watchdog("SIGTERM", timeout_s=30.0)
-    timers = _watchdog_timers()
+    timers = _watchdog_timers(others)
     assert timers, "no signal-ack watchdog timer was armed"
     assert all(t.daemon for t in timers)
     _cancel_signal_ack_watchdog()
@@ -208,11 +231,12 @@ def test_arming_signal_ack_watchdog_replaces_a_previous_one():
     watchdog: a repeat signal must not leave a first timer running
     alongside a second — found alongside the STANDBY gap below, since both
     stem from the same 'who cancels this' question."""
+    others = set(_watchdog_timers())
     with mock.patch("os._exit"):
         _arm_signal_ack_watchdog("SIGTERM", timeout_s=30.0)
-        first = _watchdog_timers()
+        first = _watchdog_timers(others)
         _arm_signal_ack_watchdog("SIGTERM", timeout_s=30.0)
-        second = _timers_after_replacing(first)
+        second = _timers_after_replacing(first, others)
     assert len(first) == 1 and len(second) == 1, \
         f"timers leaked: {len(first)} then {len(second)}"
     _cancel_signal_ack_watchdog()

@@ -40,10 +40,11 @@ _INSIDE_BAND = (0.55, 0.78)
 _OUTSIDE_BAND = (1.22, 1.45)
 
 TRIGGERS = ("incoming", "low_flares", "low_fuel", "gun_heat", "ready", "lead_aligned",
-            "charged", "hold_to_empty", "hold_for")
+            "charged", "hold_to_empty", "hold_for", "hold_while_incoming")
 # Triggers that hold `q` down rather than tap it: hold_to_empty until the fuel reads
-# empty (ADR 203), hold_for for the row's `hold_s` seconds (ADR 207).
-HOLD_TRIGGERS = ("hold_to_empty", "hold_for")
+# empty (ADR 203), hold_for for the row's `hold_s` seconds (ADR 207),
+# hold_while_incoming until the incoming warning has gone (ADR 234).
+HOLD_TRIGGERS = ("hold_to_empty", "hold_for", "hold_while_incoming")
 # Triggers the pursuit answers on its own pictures (aimed_ability.py), several
 # times a second, not the battle tick: the ability has to be aimed first (ADR 186).
 AIMED_TRIGGERS = ("lead_aligned",)
@@ -508,6 +509,111 @@ class FuelEmptyWatch:
             self._last_ts = ts
             self._streak = self._streak + 1 if pct <= self._at else 0
         return self._streak >= 2
+
+
+class IncomingClearWatch:
+    """ADR 234: when the incoming warning has gone, for a hold_while_incoming ability.
+
+    `observe(pass_ts, last_seen_ts)` with the analyzer's latest incoming pass (its
+    start time, `get_incoming_cache_timestamp`) and the warning's last sighting
+    (`incoming_last_seen_ts`). A pass that saw the warning wrote its sighting after
+    its own start, so a pass that started after the last sighting did not see it.
+    True once `passes` such passes in a row have gone by. Counted per pass, not per
+    call or by the clock: passes come about every 1.5 s, and inside an alert one now
+    and then misses the warning (2026-12-11: between two sightings, no pass missed
+    877 times and one pass missed 37 times). One miss must not let go.
+
+    The caller asks at least once a pass: the hold's thread every 0.05 s, the battle
+    tick once a pass. A pass never asked about goes uncounted, so a missed ask makes
+    the alert last longer, never shorter."""
+
+    def __init__(self, passes: int = 2):
+        self._passes = max(1, int(passes))
+        self._last_seen = None
+        self._last_pass = None
+        self._empty = 0
+
+    def observe(self, pass_ts, last_seen_ts) -> bool:
+        seen = float(last_seen_ts or 0.0)
+        if seen != self._last_seen:
+            # A new sighting: the passes before it count for nothing.
+            self._last_seen = seen
+            self._empty = 0
+        if pass_ts and pass_ts > seen and pass_ts != self._last_pass:
+            self._last_pass = pass_ts
+            self._empty += 1
+        return self._empty >= self._passes
+
+
+class MissileAlert:
+    """ADR 234: the INCOMING alert a hold_while_incoming ability answers, from its
+    edge until its warning has gone (`IncomingClearWatch`, over
+    `incoming_clear_passes` passes).
+
+    `inbound(missile_edge)` once a battle tick: True while the alert lasts, so an
+    icon that comes READY halfway through a missile's flight is still held.
+    `until()` is the hold's release check. It watches the alert's own count, so the
+    alert ends with the hold's release and no second hold starts off it. Only the
+    hold's thread asks meanwhile: the battle tick asks a hold trigger nothing while
+    a hold runs."""
+
+    def __init__(self, analyzer, cfg: "dict | None" = None):
+        self._analyzer = analyzer
+        self._passes = int(_setting(cfg or {}, "incoming_clear_passes"))
+        self._watch = None
+
+    def _gone(self, watch: IncomingClearWatch) -> bool:
+        # An unreadable analyzer is no reason to let go; hold_max_s is.
+        try:
+            pass_ts = self._analyzer.get_incoming_cache_timestamp()
+            seen = self._analyzer.incoming_last_seen_ts()
+        except Exception as exc:
+            logger.debug("Special weapon: incoming warning unread: %s", exc)
+            return False
+        return watch.observe(pass_ts, seen)
+
+    def inbound(self, missile_edge: bool) -> bool:
+        if missile_edge:
+            self._watch = IncomingClearWatch(self._passes)
+        watch = self._watch
+        if watch is None:
+            return False
+        if self._gone(watch):
+            self._watch = None
+            return False
+        return True
+
+    def until(self):
+        watch = self._watch or IncomingClearWatch(self._passes)
+        reason = f"no incoming for {self._passes} passes"
+        return lambda: reason if self._gone(watch) else None
+
+
+def special_hold_plan(trigger: str, sw: dict, analyzer, cfg: "dict | None",
+                      alert: "MissileAlert | None" = None):
+    """How long a hold trigger holds `q`: (until, max_s, cap_reason).
+
+    `until()` names a reason to let go or None; `max_s` is the cap; `cap_reason`
+    names the cap in the release line, or None for the controller's "cap".
+    - hold_to_empty (ADR 203): until two fuel readings in a row are at or under the
+      row's `fuel_at` (operator, 2026-11-24: "held until fuel reports 0%");
+    - hold_for (ADR 207): the row's `hold_s`, named "held for 4 s";
+    - hold_while_incoming (ADR 234): until the incoming warning has gone (operator,
+      2026-12-11: "held down until incoming missile is no longer detected").
+    The untimed holds stop at hold_max_s."""
+    if trigger == "hold_for":
+        hold_s = float(sw["hold_s"])
+        return (lambda: None), hold_s, f"held for {hold_s:g} s"
+    max_s = float(_setting(cfg or {}, "hold_max_s"))
+    if trigger == "hold_while_incoming":
+        return (alert or MissileAlert(analyzer, cfg)).until(), max_s, None
+    watch = FuelEmptyWatch(float(sw.get("fuel_at") or 0))
+
+    def _until():
+        pct, ts = analyzer.get_afterburner_fuel_reading()
+        return f"fuel {pct}%" if watch.observe(pct, ts) else None
+
+    return _until, max_s, None
 
 
 class SpecialWeaponPresser:

@@ -96,7 +96,8 @@ _STR_LIST = Leaf(types=(list,), item_types=(str,))
 # ADR 173/186: what spends a special weapon; special_weapon.TRIGGERS is the same
 # tuple (tests/test_aimed_ability.py checks), kept here so the schema stays numpy-free.
 SPECIAL_WEAPON_TRIGGERS = ("incoming", "low_flares", "low_fuel", "gun_heat", "ready",
-                           "lead_aligned", "charged", "hold_to_empty", "hold_for")
+                           "lead_aligned", "charged", "hold_to_empty", "hold_for",
+                           "hold_while_incoming")
 _NUM_LIST = Leaf(types=(list,), item_types=NUMBER)
 _HSV = Leaf(types=(list,), item_types=(int,), length=3)
 
@@ -365,6 +366,9 @@ SCHEMA = Section(
             # ADR 203: the longest a hold_to_empty ability holds `q` when the fuel
             # never reads empty (an unread or misread fuel gauge).
             "hold_max_s": Leaf(types=NUMBER, minimum=1, default=30.0),
+            # ADR 234: a hold_while_incoming ability lets go of `q` after this many
+            # incoming detection passes in a row have not seen the warning.
+            "incoming_clear_passes": Leaf(types=(int,), minimum=1, default=2),
             # ADR 190: what a lit glyph with no row in `abilities` does ("other"):
             # a non-aimed trigger, or "none" to leave unknown abilities unpressed.
             "unknown_trigger": Leaf(types=(str,), default="ready",
@@ -709,6 +713,16 @@ SCHEMA = Section(
                     # pull-out from the rock under the latest fix, plus rock_margin_m;
                     # a fix older than rock_max_age_s leaves the fixed floor. 0: off.
                     "rock_share": Leaf(types=NUMBER, minimum=0, maximum=1, default=0.0),
+                    # ADR 231: `thompson` draws a live run's rounds at the share
+                    # scripts/trial-shares.py wrote from score per round
+                    # (test_screenshots/trials/pullout_floor.json); `fixed`, or a
+                    # missing file, draws at rock_share. Floor, step and step rounds
+                    # as ADR 221's; rock_floor is the share's floor, not a height.
+                    "rock_allocation": Leaf(types=(str,), choices=("fixed", "thompson"),
+                                            default="fixed"),
+                    "rock_floor": Leaf(types=NUMBER, minimum=0, maximum=0.5, default=0.05),
+                    "rock_max_step": Leaf(types=NUMBER, minimum=0, maximum=1, default=0.10),
+                    "rock_step_rounds": Leaf(types=NUMBER, minimum=1, default=30),
                     "rock_margin_m": Leaf(types=NUMBER, minimum=0, maximum=2000, default=150.0),
                     "rock_max_age_s": Leaf(types=NUMBER, minimum=0, maximum=30, default=3.0),
                     # ADR 230: the same check on each new picture, read by glyph
@@ -1218,6 +1232,14 @@ SCHEMA = Section(
                 "burner_below_kph": Leaf(types=NUMBER, minimum=0, maximum=3000, default=600.0),
                 # The measure: the aim point counts as on target within this.
                 "on_target_err": Leaf(types=NUMBER, minimum=0, maximum=1, default=0.1),
+                # ADR 236 (Design 022 Phase 5): `thompson` draws at the share
+                # scripts/trial-shares.py writes from score per round; share is the
+                # fallback. Kept inside floor .. 1 - floor, moved at most max_step
+                # per step_rounds rounds.
+                "allocation": Leaf(types=(str,), choices=("fixed", "thompson"), default="fixed"),
+                "floor": Leaf(types=NUMBER, minimum=0, maximum=0.5, default=0.05),
+                "max_step": Leaf(types=NUMBER, minimum=0, maximum=1, default=0.10),
+                "step_rounds": Leaf(types=NUMBER, minimum=1, default=30),
             }),
             # Design 021 Phase 5 (shadow): where the tracked target is going,
             # logged and drawn on the HUD. Nothing flies on it.
@@ -1534,6 +1556,13 @@ SCHEMA = Section(
             "trial_floor": Leaf(types=NUMBER, minimum=0, maximum=0.5, default=0.05),
             "trial_max_step": Leaf(types=NUMBER, minimum=0, maximum=1, default=0.10),
             "trial_step_rounds": Leaf(types=NUMBER, minimum=1, default=30),
+            # ADR 232: in `share` of rounds (tag `overhang`), a climb asked for while the latest
+            # reading with a fix, no older than max_age_s, puts the aircraft in an overhang's gap
+            # flies the way out instead. 0: off.
+            "overhang_way_out": Section(children={
+                "share": Leaf(types=NUMBER, minimum=0, maximum=1, default=0.0),
+                "max_age_s": Leaf(types=NUMBER, minimum=0.1, maximum=10, default=2.0),
+            }),
             # Design 020 way_out (shadow): how far each candidate manoeuvre is projected
             # on a warning tick (the offline check over 93 crashes used 5 s).
             "way_out_horizon_s": Leaf(types=NUMBER, minimum=1, maximum=10, default=5.0),
@@ -1685,6 +1714,12 @@ SCHEMA = Section(
             "game_term_grace_s": SECONDS,
         }),
         # ADR 202 — end the session after N rounds; make r relaunches on exit 75.
+        # ADR 237 (Design 022 Phase 7): the operator's keys through each takeover.
+        "demonstration": Section(children={
+            "enabled": Leaf(types=(bool,), default=False),
+            "dir": Leaf(types=(str,), default="test_screenshots/demonstrations"),
+            "poll_s": Leaf(types=NUMBER, minimum=0.005, default=0.02),
+        }),
         "session_cycle": Section(children={
             "enabled": Leaf(types=(bool,), default=False),
             "rounds": Leaf(types=(int,), minimum=1, default=2),

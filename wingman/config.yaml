@@ -502,6 +502,10 @@ crops:
   # limit on 2026-12-10 09:00 (acct1). The taller crop reads it as
   # 'LIGHTNINGREADYTOUPGRADEI+75', still reads the four earlier cards, and fired on
   # no other archived lobby, invite, end-of-round or blackout frame.
+  # An "F-100 KILL CHAIN BLUEPRINT" card matched none of these words and
+  # stranded the lobby until the 900 s limit on 2026-12-11 20:32 (acct2). The
+  # crate's glowing '?' (reward_crate.py) now finds the screen whatever the card
+  # says; these words stay as a second way in.
   STALL_PARTS_CRATE:
     coords:
     - [0.0901, 0.325]
@@ -588,6 +592,17 @@ session_cycle:
   enabled: true
   rounds: 30                  # 2 for the 2026-11-23 trial; 30 is about 3.5 h
   wait_s: 120
+# ADR 237 (Design 022 Phase 7, operator 2026-12-13: wingman is to beat the
+# operator's score): through each takeover on the nested display, the keys and
+# pointer buttons that go down and up are written to <dir>/<session>/input.csv,
+# so every round the operator flies is a demonstration (Research 020, Next 1).
+# Nothing is written outside a takeover; the capture budget never prunes <dir>.
+# poll_s: how often the key table is read during a takeover; a shorter tap can
+# be missed.
+demonstration:
+  enabled: true
+  dir: test_screenshots/demonstrations
+  poll_s: 0.02
 # ADR 092: leak gate thresholds. `make leak-check` measures post-warm-up growth
 # from the archived RESOURCE lines. INSUFFICIENT is never a pass — short
 # sessions underread an accumulating defect roughly tenfold.
@@ -711,6 +726,10 @@ special_weapon: {enabled: true, sectors: 16, min_lit_sectors: 14, min_lit_when_c
   # session: the 2026-11-07 run had 8 one-read drops with no press (cause unseen).
   capture_dir: test_screenshots/special_weapon/live, capture_max: 40,
   glyph_min_iou: 0.85, refuel_fuel_at: 50, gun_heat_at: 0.8, hold_max_s: 30.0,
+  # ADR 234: a hold_while_incoming ability lets go after this many incoming passes
+  # (one a tick, about 1.5 s) in a row without the warning: one empty pass inside an
+  # alert happened 37 times on 2026-12-11, against 877 with none.
+  incoming_clear_passes: 2,
   # ADR 190 (operator, 2026-11-18): "anytime an undefined special weapon appears
   # activate it automatically". A lit ring round a glyph no row below knows reads
   # 'other' and gets this trigger: ready presses `q` whenever the icon is lit.
@@ -776,7 +795,17 @@ special_weapon: {enabled: true, sectors: 16, min_lit_sectors: 14, min_lit_when_c
     # tap, not on the next read. The glyph scores 1.00 on the `v` screenshot of 19:36:30, 0.24 or less
     # against every other glyph (ADR 207).
     vertical_boost: {glyph: test_screenshots/special_weapon/glyphs/vertical_boost.png,
-      trigger: hold_for, hold_s: 4.0}},
+      trigger: hold_for, hold_s: 4.0},
+    # Operator, 2026-12-11 (the Mirage 2000, a crescent with three sparkles): "should
+    # only activate when incoming missile is detected and it should be held down until
+    # incoming missile is no longer detected". Held from an INCOMING alert (not LOCK
+    # WARNING alone) with the icon READY, let go once incoming_clear_passes passes in
+    # a row miss the warning, or after hold_max_s. Tapped on READY under
+    # unknown_trigger, 20 times in 3.5 min. The glyph scores 1.00 and 0.99 on the READY
+    # `v` screenshots of 18:18:26 and 18:19:20, 0.26 or less against every other
+    # glyph (ADR 234).
+    sparkle_swirl: {glyph: test_screenshots/special_weapon/glyphs/sparkle_swirl.png,
+      trigger: hold_while_incoming}},
   # ADR 186: an ability fired on its lead (trigger lead_aligned). The diamond is
   # searched within search_px of the crosshair (px at 1200 high), counts from
   # min_score (the four diamonds of 2026-11-17 scored 0.79-0.83, nothing else in
@@ -1319,11 +1348,16 @@ behavior_tree:
     # held. In rock_share of the rounds it also breaks the hold when the tree's lowest
     # point lies under the rock under the latest fix plus rock_margin_m (39% of them,
     # at 4.0 episodes a round against 1.8). Judged on score within sessions.
+    # ADR 231 (2026-12-11): rock_share follows score per round, compared within sessions
+    # (scripts/trial-shares.py writes test_screenshots/trials/pullout_floor.json after each
+    # session; rock_share is the fallback). Over 10 sessions (84 rock rounds, 102 fixed) the
+    # rock arm scored 14 a round less (P(rock scores more) 0.341) and crashed 1.11 times as often.
     # ADR 230: fast_shadow runs the same check on every new picture, read by glyph
     # (ADR 225) a few times a second, with fast_reaction_s for the reaction. It is in
     # shadow: it logs FASTPULLOUT lines, and scripts/fast-pullout-lead.py scores them.
     pullout: {enabled: true, shadow: false, floor_m: 600, reaction_s: 2.0,
-      bypass_holdoff_below_m: 300, rock_share: 0.5, rock_margin_m: 150, rock_max_age_s: 3.0,
+      bypass_holdoff_below_m: 300, rock_share: 0.5, rock_allocation: thompson,
+      rock_margin_m: 150, rock_max_age_s: 3.0,
       fast_shadow: true, fast_reaction_s: 0.75}
   # HLDD 013 Phase 1: wires the existing, already-selected TACTIC_ATTACK_SUPPORT
   # fallback slot to the existing boundary reading — roll away from the nearest
@@ -2366,8 +2400,18 @@ pursuit_mode:
   # afterburner under burner_below_kph, neither between. Rev 1 (14:53 to 17:30,
   # 24 rounds): 13 airbrake holds; near pictures on target, by the marker,
   # brake arm 43% of 248, control 55% of 172 (noise at this size).
+  # ADR 236 (2026-12-12, Design 022 Phase 5): the share follows score per round,
+  # compared within sessions (scripts/trial-shares.py writes
+  # test_screenshots/trials/turn_brake.json after each session; share is the
+  # fallback). Rounds before ADR 235 carry no tag, so their arms come from the
+  # TURNBRAKE TRIAL lines (test_screenshots/trials/backfill/turn_brake.json).
+  # Over 90 sessions the brake arm scored 25 a round less (P 0.072).
   turn_brake:
     share: 0.5
+    allocation: thompson
+    floor: 0.05
+    max_step: 0.10
+    step_rounds: 30
     on_err: 0.25
     off_err: 0.12
     max_km: 1.5
@@ -2736,6 +2780,11 @@ terrain_service:
   # trial_share is the fallback). Over 331 sessions the map arm scored 19.6 a round less than control
   # within sessions (P(map scores more) 0.021) and crashed 6.6% less (P 0.992).
   trial_allocation: thompson
+  # ADR 232 (2026-12-11): in half the rounds (tag `overhang`), a climb asked for while the latest
+  # fix puts the aircraft in an overhang's gap flies the way out (the turn, or holding course)
+  # instead of the nose-up climb. In December 22 of 52 emergency climbs started under an overhang
+  # were followed by a crash within 10 s, against 370 of 3,182 in open air; 44 were on Crucible.
+  overhang_way_out: {share: 0.5}
   # Design 020 Phase 7 (ADR 176, shadow): the chase's own pitch and roll command projected
   # through the height map on every steering tick, logged as STEERGUARD:. Flies nothing yet.
   steer_guard: {enabled: true, pitch_deg_s: 10, turn_deg_s: 12, decide_s: 3.0, max_fix_age_s: 2.0}

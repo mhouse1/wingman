@@ -13,8 +13,9 @@ How a crop is read (`HudDigitReader.read`):
    row (bottom half) by their vertical centre.
 3. In each row, the digit band is the leftmost group of glyphs that share a top
    and a height. The unit's letters are shorter and start lower, so they fall
-   outside it. A blob taller than the band that crosses it is cut to the band's
-   rows: a digit merged with terrain above or below.
+   outside it. A blob taller than the band that crosses it, by even a pixel,
+   is cut to the band's rows: a digit merged with terrain above or below. A
+   glyph's stray rows above the band's top are dropped (Anomaly 022).
 4. The number is the largest run of band glyphs with no gap of half a digit's
    height; the junk of a merged blob beside it falls away. If anything touches
    the run's last digit the number may go on under it, and the row is not read.
@@ -165,15 +166,23 @@ def _digit_band(row) -> "tuple[int, int] | None":
 
 
 def _band_pieces(labels, row, top, digit_h):
-    """(x, mask) of every glyph in the band, left to right. A component taller
-    than the band that crosses it is cut to the band's rows and split into the
-    components it leaves there: a digit merged with terrain above or below."""
+    """(x, mask) of every glyph in the band, left to right.
+
+    A glyph at the band's top and height is taken without any row above the
+    band's top: a stray row fused there made a 5 a 6 (live crop 224622 read 640
+    for 540, Anomaly 022). A component taller than the band that crosses it, by
+    even a pixel, is cut to the band's rows and split into the components it
+    leaves there: a digit merged with terrain above or below. Only blobs over
+    2 px taller were cut before, and 1821 read 18 (live crop 224009)."""
     pieces = []
     for (i, x, y, w, h, _a) in row:
         if abs(y - top) <= 1 and _HEIGHT_MATCH * digit_h <= h <= digit_h + 2:
-            pieces.append((x, (labels[y:y + h, x:x + w] == i).astype(np.uint8)))
+            glyph = (labels[max(y, top):y + h, x:x + w] == i).astype(np.uint8)
+            cols = np.flatnonzero(glyph.any(axis=0))
+            if cols.size:
+                pieces.append((x + int(cols[0]), _trim(glyph)))
             continue
-        if h > digit_h + 2 and y <= top + 1 and y + h >= top + digit_h - 1:
+        if h > digit_h and y <= top + 1 and y + h >= top + digit_h - 1:
             band = (labels[top:top + digit_h, x:x + w] == i).astype(np.uint8)
             sub_labels, sub = _components(band)
             for (j, sx, sy, sw, sh, _sa) in sub:

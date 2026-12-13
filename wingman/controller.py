@@ -156,6 +156,11 @@ _actuator = Actuator(lambda: keyboard_module, lambda what: _may_inject(what),
                                   # ADR 185: the flare roll and the evade both hold `;`.
                                   _keybindings.BARREL_ROLL_KEY))
 
+
+def keys_wingman_holds() -> "tuple[str, ...]":
+    """Keys wingman pressed and has not released (ADR 237 marks them in a takeover recording)."""
+    return tuple(_actuator.held())
+
 # A failed key RELEASE is the start of a stuck-key incident, and the key does not
 # come back when this process dies: on Linux XTest key state lives in the X
 # SERVER and survives for the whole session; on Windows the injected key stays
@@ -1648,9 +1653,9 @@ class Controller:
         self._pullout_lowest_m: "float | None" = None
         # ADR 222 (Anomaly 021): the HUD altitude is mesh y, so over high rock that
         # fixed floor lies under the ground. In a `rock` round the bypass also measures
-        # the tree's lowest point on this tick from the rock under the latest fix.
+        # the tree's lowest point from the rock under the latest fix. ADR 231: main sets the share.
         _po_cfg = _cl_cfg.get("pullout") or {}
-        self._pullout_rock_trial = RoundTrial(
+        self.pullout_rock_trial = RoundTrial(
             float(_po_cfg.get("rock_share",
                               schema_default("behavior_tree.climb.pullout.rock_share"))),
             PULLOUT_ROCK, PULLOUT_FIXED, label="pullout rock_share")
@@ -2578,8 +2583,7 @@ class Controller:
             return None
 
     def turn_brake_new_round(self) -> None:
-        """A round has started: draw the turn brake's arm for it, log it, and
-        tag the round for the summary."""
+        """A round has started: draw the turn brake's arm, log it and tag the round."""
         brake = getattr(self, "_turn_brake", None)
         arm = brake.new_round() if brake is not None else None
         if arm is None:
@@ -3630,8 +3634,9 @@ class Controller:
         to a takeover and to the emergency climb)."""
         if hold and self._may_hold_key(AIRBRAKE_KEY, requester="rearm_climb"):
             if not self._rearm_brake_held:
+                self._rearm_brake_held = True     # the evade's burner yields first (ADR 128 D9)
+                _actuator.reevaluate(AFTERBURNER_KEY)
                 self._climb_key(AIRBRAKE_KEY, press=True, action="rearm_climb")
-                self._rearm_brake_held = True
                 logger.info("RESUPPLY: rearm climb-out in a steep or fast dive: airbrake "
                             "on, afterburner off (ADR 159)")
         elif self._rearm_brake_held:
@@ -4843,14 +4848,15 @@ class Controller:
     # -- ADR 205: the golden-path follower ------------------------------------------
 
     def set_start_climb_share(self, share: float) -> None:
-        """ADR 211: the share this session's start-climb trial draws with. Main
-        calls it before the first round, live only; otherwise the trial draws at
-        acs_mission.start_skip_share."""
+        """ADR 211: this session's learned start-climb share; main sets it live only."""
         self._start_climb_trial = StartClimbTrial(share)
 
+    def set_turn_brake_share(self, share: float) -> None:
+        """ADR 236: this session's learned turn-brake share, live only; an off trial stays off."""
+        self._turn_brake.share = share if self._turn_brake.enabled else 0.0
+
     def configure_golden_follow(self, cfg: "dict | None") -> None:
-        """The follower's trial and roll tap (`terrain_service.golden_paths.follow`). Main calls
-        it with the golden paths, live only; without it the trial is off."""
+        """ADR 205: the follower's trial and roll tap; main calls it live only, else it is off."""
         cfg = cfg or {}
 
         def num(key):
@@ -8795,7 +8801,7 @@ class Controller:
     def pullout_rock_new_round(self) -> None:
         """A round has started: draw ADR 222's arm for it, log it, and tag the
         round for the summary."""
-        trial = getattr(self, "_pullout_rock_trial", None)
+        trial = getattr(self, "pullout_rock_trial", None)
         arm = trial.new_round() if trial is not None else None
         if arm is None:
             return
@@ -8841,7 +8847,7 @@ class Controller:
         """ADR 222: in a `rock` round with a rock read within `rock_max_age_s`, the
         higher of `bypass_holdoff_below_m` and the rock plus `rock_margin_m`; else
         None."""
-        trial = getattr(self, "_pullout_rock_trial", None)
+        trial = getattr(self, "pullout_rock_trial", None)
         if trial is None or trial.arm != PULLOUT_ROCK or self._pullout_bypass_below_m is None:
             return None
         rock = self._rock_under_m
@@ -8878,11 +8884,10 @@ class Controller:
         would just be a throttle nobody could release.
 
         SAF-001 (CR-018-07): it neither starts nor keeps holding while the
-        operator has the aircraft, and `_ab_evade_stop` ends it from takeover
-        and cleanup. CR-018-08: nor during an emergency climb, whose airbrake it
-        would cancel (ADR 137). Background OCR keeps reporting incoming in
-        GAME_BATTLE_MANUAL, so without both the hold re-pressed the throttle
-        over the operator's release for as long as the alert lasted.
+        operator has the aircraft (OCR keeps reporting incoming in manual), and
+        `_ab_evade_stop` ends it from takeover and cleanup. Nor under an airbrake
+        holding a dive, which it would cancel (ADR 137): the emergency climb's
+        (CR-018-08, D8) or the rearm climb-out's (CR-022-01, D9).
         """
         if self._ab_evade.is_running():
             return
@@ -8911,12 +8916,8 @@ class Controller:
                         logger.info("Controller: afterburner evade ended — %s",
                                     self._afterburner_evade_refusal())
                         break
-                    # RE-PRESS periodically. climb_mode drives the same key and
-                    # releases it on its own schedule, so a climb ending mid
-                    # evade would otherwise cut the burn silently — the feature
-                    # would be off exactly when a missile is inbound, with
-                    # nothing in the log to say so. Pressing a held key again
-                    # is harmless.
+                    # RE-PRESS once a second: harmless on a held key, and a backstop to
+                    # the lease (ADR 151), which keeps a climb's release off the burn.
                     if now - last_press >= 1.0:
                         self._climb_key(AFTERBURNER_KEY, press=True,
                                         action="evade")
@@ -8949,6 +8950,8 @@ class Controller:
         """Why `_may_hold_key` refused the evade, for its log line only."""
         if self._manual_takeover_active():
             return "manual takeover"
+        if getattr(self, "_rearm_brake_held", False) and not self._climb_emergency_active:
+            return "rearm climb-out airbrake (ADR 128 D9)"
         return "emergency climb airbrake (ADR 137)"
 
     def is_afterburner_evading(self) -> bool:
@@ -9173,7 +9176,7 @@ class Controller:
         # another pause (operator, 2026-11-02).
         "cruise": ("manual_takeover", "climb_emergency", "approach_brake",
                    "climb_burner_cut"),
-        "evade": ("manual_takeover", "climb_emergency"),     # ADR 128 D7, D8
+        "evade": ("manual_takeover", "climb_emergency", "rearm_brake"),  # ADR 128 D7 to D9
         "climb": (),                  # stops on its own stop event (registry)
         "missile_evade": (),          # own fuel gate; yields to eject by entry guard
         "eject_and_dive": (),         # its descent control cuts the burner itself
@@ -9202,6 +9205,8 @@ class Controller:
             return bool(getattr(self, "_approach_brake_held", False))
         if name == "climb_burner_cut":
             return bool(getattr(self, "_climb_burner_cut", False))
+        if name == "rearm_brake":
+            return bool(getattr(self, "_rearm_brake_held", False))
         raise ValueError(f"unknown yield condition {name!r}")
 
     def _owner_may_hold(self, key: str, owner: str) -> bool:
@@ -11816,7 +11821,7 @@ class Controller:
                                     time.time() - gl_start, good_luck_wait)
                                 bypassed = True
                                 break
-                            time.sleep(0.1)
+                            self._mission_cancel.wait(timeout=0.1)   # clear here: _in_starting() checked it
                         if not bypassed:
                             logger.info(
                                 "Controller: Good-Luck wait ran the full %ds without a "

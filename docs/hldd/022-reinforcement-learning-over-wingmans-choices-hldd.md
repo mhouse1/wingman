@@ -8,6 +8,78 @@ Operator, 2026-11-29: "create an HLDD doc for implementing RL". This came after 
 [Design 017](017-terrain-map-from-flight-footage-hldd.md) had become reinforcement learning, and whether RL
 should come after Design 017's refinement.
 
+## Revision (2026-12-13, version 1.10.0): the target is the operator's score
+
+Operator, 2026-12-13: "the grafana dashboard shows flights with 'manual takeover' averages about 1000
+score per round while wingman is at around 500, the goal is to bring wingman performance to better than
+human level". Measured in [Performance 014](../performance/014-rounds-the-operator-flies-score-twice-wingmans.md):
+
+- **The gap is real** (measured). Rounds with a takeover score 1,033 a round, and wingman alone scores 445.
+  Since 2026-12-01 the figures are 982 and 548. Within the 171 sessions that had both kinds of round,
+  the operator's rounds scored 529 more, and more in 154 of them. The gap holds in every jet. The
+  operator flies a median 96% of a taken-over round, so the Grafana takeover line is close to a
+  human-only line.
+- **It is kills and objectives, not survival** (measured). The operator dies as often as wingman (3.28
+  deaths a round against 3.50) and kills twice as often (4.54 against 2.30). By a fit of score on kills,
+  assists and deaths (R² 0.85), kills are 351 points of the 588 gap. Another 192 points lie outside kills,
+  deaths and assists (inferred: objective points).
+- **The operator fires as often, hits more, uses the gun more, and flies faster and lower** (measured,
+  2026-12-04 on). Both fire 3.3 missiles a minute, but the operator kills 0.99 a minute against 0.52.
+  The operator raises gun heat three times as often, and flies at a median 967 KPH and 898 m against
+  wingman's 685 KPH and 1,770 m, with the same afterburner use.
+- **Today's trials cannot close it** (inferred). Every per-round trial measured so far moves score by
+  tens of points a round, and the five adaptive ones gain about 20 together (revision of 2026-12-12).
+  The gap is about 550. Choosing better between the arms wingman already has does not reach the
+  operator.
+
+What changes in this design:
+
+1. **A goal above the others** (Goals, item 0): wingman's score per round, within sessions, above that of
+   the rounds the operator flies.
+2. **The arms must reach how the jet is flown.** Each measured difference from the operator becomes a
+   per-round trial whose new arm copies the operator, judged on score within sessions with Phase 5's
+   machinery: one ADR per trial. The arms stay discrete, such as a launch rule, a cruise height band,
+   a speed band or a gun rule. This needs no learned stick inputs, so the "no learning to fly" non-goal
+   stands for now (open question 7).
+3. **Measure the operator before copying them** (Phase 7). [Research 020](../research/020-the-operators-flying-as-the-terrain-reference.md)
+   recommended recording every takeover as a demonstration. It was never built. Wingman logs the target
+   through a takeover but not the operator's keys, so it cannot yet say what the operator fires at. The
+   first build records the operator's keys and buttons with the FSM state during each takeover, into a
+   folder the capture budget does not prune. The first analysis sets the operator's launch conditions
+   (range, aim error, aspect) against wingman's, since kills are the largest part of the gap.
+4. **Order by size of the gap.** First missile launches (kills, 351 points). Then low flight and
+   objectives (192). Then the gun.
+
+
+Operator, 2026-12-12: "develop hldd22, make architectural changes if necessary".
+
+- **The architecture had three copies of the trial list** (measured). They were the stats tracker's tag
+  table, `trial-shares.py`'s `TRIALS`, and four hand-written share blocks in `main`. The turn brake
+  (operator, 2026-11-21, share 0.5) was missing from the tag table. It drew its arm every round, and none
+  of the 373 rounds in the last 30 stats files recorded it.
+  [ADR 235](../adr/235-every-per-round-trial-is-one-row-of-a-registry.md) makes `TRIAL_SPECS` in
+  `wingman/round_trial.py` the one list. Every consumer reads it, and a test fails on an arm event with no
+  row. Behaviour does not change.
+- **The turn brake, backfilled from its log lines** (measured,
+  [Performance 013](../performance/013-crashes-and-score-by-arm-in-the-per-round-trials.md)): over 1,461
+  rounds in 90 sessions, `brake` scored 25.2 a round less than `control` within sessions (95% interval
+  −59.3 to +9.2, P(brake scores more) 0.072). It had 0.078 fewer no-card deaths a round. It is the fourth
+  trial where the arm that crashes less scores less. It is Phase 5's fifth trial,
+  [ADR 236](../adr/236-the-turn-brake-share-moves-on-score-from-its-backfilled-rounds.md), from 23:49, after
+  the first tagged session (30 of 30 rounds tagged). A trial adaptive from one tagged session would have
+  P exactly 0 or 1, so ADR 236 counts the earlier rounds by their draw lines.
+- **Context by jet does not help the per-round trials** (measured over 485 sessions, 7,925 scored rounds).
+  - The jet changes within 159 of 455 sessions. Within sessions and jets, the score's SD is 318, against
+    334 within sessions alone: a 9% cut in variance.
+  - No trial's effect differs by jet. Heterogeneity p is 0.14 (ADR 172, 25 jets), 0.73 (ADR 174, 26
+    jets), 0.30 (ADR 204, 17 jets) and 0.85 (ADR 205, 11 jets).
+  - Shares by jet would split the data for no measured gain. Phase 6 stays a golden-path phase only.
+- **What Phase 5 has gained so far** (inferred from the within-session estimates, all 485 sessions). At the
+  shares written 2026-12-12 17:59, the four adaptive trials score about 20.6 a round more than all four at
+  0.5 would (95% interval −2.4 to +43.5, sessions resampled jointly). The map warning gives 8.6 of that,
+  the holdoff 6.1, the rock floor 3.0 and the start climb 2.9. The figure leans high, because the shares
+  moved toward the arms these same estimates favour.
+
 ## Revision (2026-12-10, version 1.10.0): ADR 214's verdict is in, so ADR 174 is next
 
 - **ADR 214's escape is off, by its Validation 5** (Performance 012). Over 13 sessions (276 rounds) it
@@ -105,9 +177,12 @@ that loop for **choices**, not for flying:
 | Shadow draws (Phase 2) | Blocked |
 | Flown bandit (Phase 3) | Blocked |
 | Shared round-trial class (Phase 4) | Built 2026-12-08: `wingman/round_trial.py`. The eight classes inherit `RoundTrial`, the two inline draws call its `draw`, and each trial reports its arm's `probability`. `tests/test_round_trial.py` checks each trial draws the same sequence as before and fails on a new copied draw. No log line changed |
-| Adaptive trial shares (Phase 5) | Built 2026-12-08 for one trial: [ADR 211](../adr/211-the-start-climb-trial-moves-its-own-share.md), ADR 204's start climb on crashes per round (`scripts/trial-shares.py` after each session; `round_trial.p_first_better`, `next_share`, `read_share`; read only by a live run). First flown from the next session of the operator's 2026-12-08 02:02 loop. Second trial, on score per round: [ADR 221](../adr/221-the-resupply-holdoff-trial-moves-its-share-on-score.md), ADR 172's resupply holdoff (`round_trial.p_first_higher`; the script keeps a table of trials). Its share was first read at 18:13:36 on 2026-12-09, by a session that flew no rounds. The first rounds at the adaptive share are in the operator's `make r3` session from 18:27:27. After its 30 rounds, `trial-shares` moved the share from 0.60 to 0.70 (P 0.936 over 358 sessions), and the session from 21:47:31 flies at 0.70. After that one, 0.70 to 0.80 (P 0.933 over 359 sessions), read at 00:46:08 on 2026-12-10. Override scored more within both sessions (by 47 and 27 a round, each under one standard error) |
-| Per-round trials on the shared class, fixed share | [ADR 222](../adr/222-in-half-the-rounds-the-chase-hold-bypass-measures-the-pull-out-from-the-rock.md) (2026-12-10): the chase-hold bypass measures the pull-out from the rock in `rock` rounds (share 0.5, `pullout_floor` tag), judged on score within sessions with crash deaths beside it. It is built on `RoundTrial` with a fixed share; it gets an adaptive share only by its own ADR, after its verdict. First flown 2026-12-10 from 01:37:58, when the operator's `make r3` loop was switched to it with `z`. In that session's fourth round a fix inside the rock gave a rock above the aircraft. Such fixes were 23% of the readings that met the rock floor, so ADR 222 D2 was amended the same night: such a fix gives no rock |
-| Context by jet (Phase 6) | Blocked: it splits Phase 3's posteriors |
+| Adaptive trial shares (Phase 5) | Four trials, each by its own ADR. `scripts/trial-shares.py` runs after each session and writes `test_screenshots/trials/<trial>.json`, which only a live run reads (`round_trial.p_first_better`, `p_first_higher`, `next_share`, `read_share`). Shares as of 2026-12-10 23:05:<br>- [ADR 211](../adr/211-the-start-climb-trial-moves-its-own-share.md), ADR 204's start climb, on crashes per round, from 2026-12-08: `skip` at 0.95, the ceiling (P 0.954 over 171 sessions).<br>- [ADR 221](../adr/221-the-resupply-holdoff-trial-moves-its-share-on-score.md), ADR 172's resupply holdoff, on score per round, from 2026-12-09 18:27: `holdoff` at 0.94, its target, since the share equals P (0.936 over 370 sessions).<br>- [ADR 223](../adr/223-the-map-warning-trial-moves-its-share-on-score.md), ADR 174's map warning, on score per round, from 2026-12-10 08:53: `map` at 0.05, the floor, from 22:32 (P 0.019 over 339 sessions).<br>- [ADR 231](../adr/231-the-pull-out-rock-trial-moves-its-share-on-score.md), ADR 222's rock floor, on score per round, from the first session after 2026-12-11: `rock` at 0.5, and the dry run moves it to 0.40 (P 0.215 over 11 sessions).<br>The first three shares had stopped moving, so ADR 231's is the one that moves.<br>- [ADR 236](../adr/236-the-turn-brake-share-moves-on-score-from-its-backfilled-rounds.md) (2026-12-12), the turn brake, on score per round, from the first session after 23:49. Its rounds before ADR 235 count by their draw lines (`scripts/trial-backfill.py`); the dry run moves `brake` 0.50 to 0.40 (P 0.072 over 88 sessions). ADR 231's rock share had reached its target (0.362, P 0.362). Session-by-session history: [Performance 013](../performance/013-crashes-and-score-by-arm-in-the-per-round-trials.md) |
+| Per-round trials on the shared class, fixed share | [ADR 222](../adr/222-in-half-the-rounds-the-chase-hold-bypass-measures-the-pull-out-from-the-rock.md) (2026-12-10): in `rock` rounds the chase-hold bypass measures the pull-out from the rock (share 0.5, `pullout_floor` tag). First flown from 01:37:58. D2 was amended from 02:44:51 so that a fix inside the rock gives no rock. **Validation 3 read on 2026-12-10 at 23:20** (Performance 013): over the amended sessions (78 `rock` rounds, 98 `fixed`), `rock` breaks the hold 0.73 times a round against 0.30. It scores 15 a round less within sessions (P(rock scores more) 0.36) and crashes 1.21 times as often (P(rock crashes less) 0.14). No arm wins. Both outcomes lean against the rock floor. Its share follows score from [ADR 231](../adr/231-the-pull-out-rock-trial-moves-its-share-on-score.md) (2026-12-11) |
+| Trial registry | Built 2026-12-12 ([ADR 235](../adr/235-every-per-round-trial-is-one-row-of-a-registry.md)): `TRIAL_SPECS` in `wingman/round_trial.py`, one row per per-round trial (12, the turn brake's added). The stats tracker's tag table, `trial-shares.py` and the live run's share files read it. `tests/test_round_trial.py` fails on an arm event with no row |
+| Context by jet (Phase 6) | Blocked: it splits Phase 3's posteriors. For the per-round trials, measured not to help (revision of 2026-12-12) |
+| Operator benchmark (Goal 0) | Measured 2026-12-13 ([Performance 014](../performance/014-rounds-the-operator-flies-score-twice-wingmans.md)): takeover rounds 1,033 a round, wingman 445; within sessions 529 below |
+| Operator demonstrations (Phase 7) | Recording built 2026-12-13 ([ADR 237](../adr/237-every-takeover-records-the-operators-keys.md)): `wingman/takeover_record.py` writes the operator's keys and buttons through each takeover to `test_screenshots/demonstrations/<session>/input.csv`. On from the operator's `make r2` session (acct2) started 06:34:19. Next: the operator's missile launches against wingman's, once 30 operator rounds are recorded |
 
 ## Why
 
@@ -132,6 +207,10 @@ that loop for **choices**, not for flying:
 
 ## Goals
 
+0. Wingman scores more per round than the operator (operator, 2026-12-13). Measured as the within-session
+   difference between wingman's own rounds and the rounds with a takeover: 529 below on 2026-12-13
+   ([Performance 014](../performance/014-rounds-the-operator-flies-score-twice-wingmans.md)). The Grafana
+   Score per round panel draws both lines. The goals below serve this one.
 1. At each decision point with arms, wingman picks by Thompson sampling, from posteriors built on that
    point's own past outcomes.
 2. Every randomized decision logs the probability it was taken with. Any arm's value, and any fixed
@@ -352,7 +431,7 @@ is not a model.
 | Decisions per arm in the round record, in place of the per-round `golden_follow` tag (`_tag_round`) | `wingman/mission_stats.py` | Extended |
 | Reading the `arms` block | `wingman/golden_path.py` | Extended |
 | The evaluation table | `scripts/airspace-shadow.py` | Extended |
-| The shared trial class | `wingman/round_trial.py` | New |
+| The shared trial class and the trial registry (ADR 235) | `wingman/round_trial.py` | Built |
 | `terrain_service.golden_paths.bandit`: `enabled` (false), `floor`, `max_arms`, `half_life_days`, `crash_margin` | `wingman/config_schema.py` | New leaves, defaults declared once |
 
 ## Sample budget
@@ -381,6 +460,7 @@ The bandit learns slowly. That is the main reason to keep the arms few.
 ```mermaid
 graph TD
     P4[Phase 4 shared round trial] --> P5[Phase 5 adaptive trial shares]
+    P7[Phase 7 operator demonstrations] --> P5
     G[A golden path follower passes its trial] --> P1[Phase 1 offline probabilities]
     P1 --> P2[Phase 2 shadow draws]
     P2 --> P3[Phase 3 flown bandit]
@@ -398,6 +478,7 @@ Phases 4 and 5 come first. Phases 1, 2, 3 and 6 wait for a golden-path follower 
 | 2 | Shadow. Wingman draws and logs `GOLDENBANDIT:`. The follower still flies ADR 205's arm | 1 | Over 100 or more draws, each arm's share of draws matches its probability within sampling error. Counts the runs with decisions at more than one ring |
 | 3 | Flown. The draw replaces the follower's per-round follow or control | 2 | Crashes per decision under the bandit no higher than the weighted estimate for `seek`. Then clean outcomes per decision against `seek` and greedy |
 | 6 | Posteriors by jet | 3 has decisions on more than one jet | Per-jet probabilities differ from the pooled ones only where a jet has 10 or more decisions at a ring |
+| 7 | Operator demonstrations. Every takeover records the operator's keys and buttons with the FSM state; offline tools set what the operator does against what wingman does in the same situation; each difference becomes a Phase 5 trial with an arm that copies the operator | Now (revision of 2026-12-13) | Every takeover round in a session has its recording. The first analysis names the operator's missile launch conditions against wingman's, from at least 30 operator rounds |
 
 **The gate failed.** ADR 205's follower first moved nothing, then cost re-arms once it moved the jet. ADR
 206's did too. Phases 1 to 3 and 6 do not happen until a follower passes its own trial. Phases 4 and 5
@@ -422,6 +503,10 @@ stand without them.
    choosing.
 6. **Discount or build key.** Whether a 14-day half-life adds anything once the counts already restart at
    each content build.
+7. **Learning to fly from the operator.** If copying the operator one discrete rule at a time stalls
+   below Goal 0, the next step is a model from the picture and telemetry to the operator's keys, trained
+   on Phase 7's recordings (imitation, not reward). That would end two non-goals, "no learning to fly"
+   and "no neural networks", and would need its own design. Not before Phase 7 has recordings.
 
 ## Relationship to other documents
 
@@ -441,8 +526,18 @@ stand without them.
   per-round trial on the shared class with a fixed share, judged the same way (Performance 013).
 - [ADR 223](../adr/223-the-map-warning-trial-moves-its-share-on-score.md): Phase 5's third trial, ADR 174's
   map warning on score (Performance 013).
+- [ADR 231](../adr/231-the-pull-out-rock-trial-moves-its-share-on-score.md): Phase 5's fourth trial, ADR
+  222's rock floor on score, after ADR 222's Validation 3 (Performance 013).
+- [ADR 235](../adr/235-every-per-round-trial-is-one-row-of-a-registry.md): one registry of per-round trials,
+  read by the stats tracker, `trial-shares.py` and the live run; it tags the turn brake's rounds.
+- [ADR 236](../adr/236-the-turn-brake-share-moves-on-score-from-its-backfilled-rounds.md): Phase 5's fifth trial,
+  the turn brake on score, with its rounds from before ADR 235 recovered from their draw lines.
 - [Design 020](020-terrain-service-from-the-maps-own-geometry-hldd.md): the position fix every decision rests
   on.
 - [Design 018](018-score-per-round-in-grafana-hldd.md): score per round. It is a report, and since the
   2026-12-09 revision it is also a per-round trial's outcome, compared within sessions. It is never a
   reward for decisions inside a round.
+- [Performance 014](../performance/014-rounds-the-operator-flies-score-twice-wingmans.md): the operator's rounds
+  against wingman's, Goal 0's benchmark, and how the operator flies differently.
+- [Research 020](../research/020-the-operators-flying-as-the-terrain-reference.md): the 2026-11-04 recording of
+  the operator's keys and its recorder, which Phase 7 builds into every takeover.

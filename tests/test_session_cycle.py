@@ -101,22 +101,40 @@ def test_shipped_config_cycles_after_thirty_rounds_and_two_minutes():
 
 # --- the wait in main -------------------------------------------------------
 
-def test_wait_runs_out_and_rearms_the_watchdog(monkeypatch):
+@pytest.fixture
+def no_ingest(monkeypatch):
+    """The real ingest loads VEDA's dashboard when the stack is up: never from a test."""
     calls = []
+    monkeypatch.setattr(wingman_main, "ingest_scores",
+                        lambda _log: calls.append("ingest") or False)
+    return calls
+
+
+def test_wait_runs_out_and_rearms_the_watchdog(monkeypatch, no_ingest):
+    calls = no_ingest
     monkeypatch.setattr(wingman_main, "_cancel_shutdown_watchdog", lambda: calls.append("cancel"))
     monkeypatch.setattr(wingman_main, "_arm_shutdown_watchdog", lambda: calls.append("arm"))
     c = SessionCycle(enabled=True, rounds=1, wait_s=0.01)
     assert wingman_main._cycle_wait(c, threading.Event(), LOG) is True
-    assert calls == ["cancel", "arm"]
+    assert calls == ["cancel", "ingest", "arm"]       # the ingest comes before the wait
 
 
-def test_a_signal_during_the_wait_ends_the_loop(monkeypatch):
+def test_a_signal_during_the_wait_ends_the_loop(monkeypatch, no_ingest):
     monkeypatch.setattr(wingman_main, "_cancel_shutdown_watchdog", lambda: None)
     monkeypatch.setattr(wingman_main, "_arm_shutdown_watchdog", lambda: None)
     ev = threading.Event()
     ev.set()
     c = SessionCycle(enabled=True, rounds=1, wait_s=60)
     assert wingman_main._cycle_wait(c, ev, LOG) is False
+    assert no_ingest == ["ingest"]                    # the rounds were loaded anyway
+
+
+def test_ctrl_c_during_the_ingest_skips_the_wait(monkeypatch):
+    monkeypatch.setattr(wingman_main, "_cancel_shutdown_watchdog", lambda: None)
+    monkeypatch.setattr(wingman_main, "_arm_shutdown_watchdog", lambda: None)
+    monkeypatch.setattr(wingman_main, "ingest_scores", lambda _log: True)
+    c = SessionCycle(enabled=True, rounds=1, wait_s=60)  # a wait would time the test out
+    assert wingman_main._cycle_wait(c, threading.Event(), LOG) is False
 
 
 def test_main_exits_with_the_cycle_code():
@@ -141,3 +159,6 @@ def test_make_r_loops_on_75_and_dry_run_starts_nothing():
     recipe = Path("Makefile").read_text().split("\nr: $(GAME_LAUNCH_DEPS)\n", 1)[1]
     recipe = recipe.split("\n\n", 1)[0]
     assert "$(MAKE)" not in recipe and "$(CYCLE_MAKE)" in recipe
+    # Wingman ran the ingest before the wait on exit 75; make runs it on any other exit.
+    assert ("if [ $$status -ne 75 ]; then $(PYTHON_RUN) scripts/round-scores.py "
+            "after-session; fi;") in recipe

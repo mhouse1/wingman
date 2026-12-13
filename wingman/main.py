@@ -37,6 +37,7 @@ from .config_local import (local_path as local_config_path, merge as merge_confi
                            overlay_keys, read_overlay)
 from .suppressed import log_suppressed, suppressed_counts
 from .transition_queue import TransitionQueue
+from .starting_backstop import StartingBackstop
 from .hud import HudRenderer
 from .clear_path import PathPerception
 from .depth_view import DepthPerception
@@ -47,13 +48,16 @@ from .agreement_trial import AgreementTrial
 from .terrain_loom import TerrainLoom
 from .golden_follow import GoldenFollower
 from .known_air import TerrainEscape
+from .overhang_way_out import OverhangWayOut
+from .score_ingest import ingest_scores
 from .golden_path import GoldenPaths
 from .terrain_service import TerrainService
 from .mission_stats import MissionStatsTracker
 from .round_performance import (CAPTURE_DIR as ROUND_PERFORMANCE_DIR, KDA_CROP, SCORE_CROP,
                                 describe_read, frame_tag, read_panel, read_round,
                                 save_frame as save_round_frame, unread_reason)
-from .round_trial import TRIALS_DIR, read_share
+from .round_trial import read_share, trial_spec
+from .takeover_record import start_takeover_recorder
 from . import jet_name
 from .jet_name import JetRecheck, read_jet
 from . import squadron_ranking
@@ -131,6 +135,24 @@ def _terrain_service_config(cfg, hostname):
     if hostname != "veda":
         service_cfg["enabled"] = False
     return service_cfg
+
+
+def _learned_share(section, tag: str, share: float) -> float:
+    """Design 022 Phase 5 (ADR 211, 221, 223, 231; one helper since ADR 235): the share a
+    trial whose `allocation` is `thompson` draws with, from the file scripts/trial-shares.py
+    wrote after the last session, else `share`. `section` is the trial's config section and
+    `tag` its row in TRIAL_SPECS. A share of 0 keeps the trial off. Live only: tests and
+    replays draw at the configured share."""
+    adaptive = trial_spec(tag).adaptive
+    allocation = (section or {}).get(adaptive.prefix + "allocation",
+                                     schema_default(adaptive.schema_key("allocation")))
+    if share <= 0.0 or allocation != "thompson":
+        return share
+    share, from_file, note = read_share(trial_spec(tag).share_file, share)
+    logger = logging.getLogger("wingman")       # main's own logger, as the lines it replaced
+    (logger.info if from_file else logger.warning)(
+        "%s: share %.2f from %s (ADR %d)", adaptive.log_label, share, note, adaptive.adr)
+    return share
 
 
 # ADR 094 revision: hold this long after the final continue click before a
@@ -1278,6 +1300,7 @@ def main():
     window_frame_guard = None
     present_copy_guard = None
     nested_size_guard = None
+    takeover_recorder = None   # ADR 237
     if _nested_on and sys.platform != "win32":
         nested_display = str(_nested.get("display") or ":3").strip()
         from .input_linux import (set_injection_display, set_injected_keys,
@@ -1350,6 +1373,9 @@ def main():
             from .window_frame_guard import WindowFrameGuard
             window_frame_guard = WindowFrameGuard(nested_display)
             window_frame_guard.start()
+        # ADR 237 (Design 022 Phase 7): the operator's keys through each takeover.
+        takeover_recorder = start_takeover_recorder(
+            cfg, nested_display, lambda: analyzer.game_state == GameState.GAME_BATTLE_MANUAL)
         # ADR 099 V3: the game falls to one frame a second while its window on
         # the desktop is not shown (measured 2026-10-04). Off by default.
         if bool(_nested.get("block_page_flips", schema_default("nested.block_page_flips"))):
@@ -2223,17 +2249,11 @@ def main():
             logger.info("Terrain mapping disabled on %s; map data is VEDA-only",
                         terrain_hostname)
         terrain = TerrainService(terrain_cfg)
-        # ADR 223: with allocation `thompson`, ADR 174's map warning draws at the share
-        # scripts/trial-shares.py wrote from score per round after the last session, as
-        # ADR 221 does for the resupply holdoff. A share of 0 keeps the trial off.
-        if terrain.enabled and terrain.trial_share > 0.0 and (terrain_cfg or {}).get(
-                "trial_allocation", schema_default("terrain_service.trial_allocation")) == "thompson":
-            terrain.trial_share, _from_file, _note = read_share(
-                TRIALS_DIR / "map_warning.json", terrain.trial_share)
-            (logger.info if _from_file else logger.warning)(
-                "MAP TRIAL: share %.2f from %s (ADR 223)", terrain.trial_share, _note)
+        # ADR 223: ADR 174's map warning draws at its learned share (_learned_share).
+        if terrain.enabled:
+            terrain.trial_share = _learned_share(terrain_cfg, "map_warning", terrain.trial_share)
         terrain.start_preload()     # ADR 219: identify's maps load off the main loop
-        behavior_tree.set_terrain_service(terrain, round_note=stats_tracker.on_event)  # ADR 174
+        behavior_tree.set_terrain_service(terrain, stats_tracker.on_event, OverhangWayOut.from_cfg(terrain_cfg))  # ADR 174, 232
         # Code Review 019 step 3a: the same measurement on the pursuit's own
         # frames, with its own detector instances. Live only, for the reason
         # above: the pursuit's grabs are scripted screenshots in those lanes.
@@ -2256,22 +2276,13 @@ def main():
             path_perception.agreement = warning_agreement
             behavior_tree.set_warning_agreement(warning_agreement)
             ctrl.set_warning_agreement(warning_agreement)
-            # ADR 172: in a share of rounds the agreement leaves the resupply alone.
-            # ADR 221: with allocation `thompson`, at the share scripts/trial-shares.py
-            # wrote from score per round after the last session, as ADR 211 does for
-            # the start climb. A share of 0 keeps the trial off.
+            # ADR 172: in a share of rounds the agreement leaves the resupply alone,
+            # at its learned share (ADR 221, _learned_share).
             _holdoff_share = float(_agree_cfg.get(
                 "resupply_holdoff_share", schema_default(
                     "behavior_tree.climb.warning_agreement.resupply_holdoff_share")))
-            if _holdoff_share > 0.0 and _agree_cfg.get(
-                    "resupply_holdoff_allocation", schema_default(
-                        "behavior_tree.climb.warning_agreement.resupply_holdoff_allocation")
-                    ) == "thompson":
-                _holdoff_share, _from_file, _note = read_share(
-                    TRIALS_DIR / "agree_resupply.json", _holdoff_share)
-                (logger.info if _from_file else logger.warning)(
-                    "RESUPPLY HOLDOFF TRIAL: share %.2f from %s (ADR 221)", _holdoff_share, _note)
-            ctrl.set_agreement_trial(AgreementTrial(_holdoff_share))
+            ctrl.set_agreement_trial(AgreementTrial(
+                _learned_share(_agree_cfg, "agree_resupply", _holdoff_share)))
         # ADR 174 revision 2: the map's climb is not refused on a climbing path.
         ctrl.set_terrain_service(terrain)
         # Cycle 11: relative depth from a monocular model, in a worker process
@@ -2294,18 +2305,25 @@ def main():
         # ADR 214: in the rounds its trial draws, a terrain warning flies the way out that stays
         # in known-good air (the free-airspace record and the golden paths). share 0 is off.
         behavior_tree.set_terrain_escape(TerrainEscape(_ts_cfg.get("known_air"), _ts_cfg.get("maps")))
-        # ADR 211: with allocation `thompson`, the start-climb trial draws at the share
-        # scripts/trial-shares.py wrote after the last session. Live only: tests and
-        # replays draw at start_skip_share. A share of 0 keeps the trial off.
+        # ADR 211: the start-climb trial draws at its learned share (_learned_share);
+        # the controller built it at start_skip_share.
         _acs_cfg = cfg.get("acs_mission") or {}
         _skip_share = float(_acs_cfg.get(
             "start_skip_share", schema_default("acs_mission.start_skip_share")))
-        if _skip_share > 0.0 and _acs_cfg.get("start_skip_allocation", schema_default(
-                "acs_mission.start_skip_allocation")) == "thompson":
-            _share, _from_file, _note = read_share(TRIALS_DIR / "start_climb.json", _skip_share)
+        _share = _learned_share(_acs_cfg, "start_climb", _skip_share)
+        if _share != _skip_share:
             ctrl.set_start_climb_share(_share)
-            (logger.info if _from_file else logger.warning)(
-                "START CLIMB TRIAL: share %.2f from %s (ADR 211)", _share, _note)
+        # ADR 231: ADR 222's rock floor draws at its learned share, likewise.
+        _rock = ctrl.pullout_rock_trial
+        _rock.share = _learned_share(
+            ((cfg.get("behavior_tree") or {}).get("climb") or {}).get("pullout"), "pullout_floor",
+            _rock.share)
+        # ADR 236: the turn brake draws at its learned share, likewise; off stays off.
+        _tb_cfg = (cfg.get("pursuit_mode") or {}).get("turn_brake") or {}
+        _tb_share = float(_tb_cfg.get("share", schema_default("pursuit_mode.turn_brake.share")))
+        _tb_learned = _learned_share(_tb_cfg, "turn_brake", _tb_share)
+        if _tb_learned != _tb_share:
+            ctrl.set_turn_brake_share(_tb_learned)
     tracking_hud = TrackingHudHandler(
         target_tracker, hud_renderer, analyzer, ctrl, cfg.get("tracking", {}),
         nav_source=behavior_tree,
@@ -2395,6 +2413,7 @@ def main():
     # the loop. Created last before the loop, as the first comparison used to run
     # on the first tick; the state at this moment arrives as (None, state).
     state_changes = TransitionQueue(analyzer)
+    starting_backstop = StartingBackstop.from_config(analyzer, cfg)   # CR-006 DESIGN-3
 
     def _stop_lobby_escape_loop():
         nonlocal lobby_escape_stop, lobby_escape_thread
@@ -2687,9 +2706,7 @@ def main():
                     # ADR 195: the battle HUD is gone; nothing flies until
                     # GAME_UNKNOWN has read the screen again.
                     ctrl.cancel_mission()
-                if new_game_state == GameState.GAME_LOBBY:
-                    if prev_game_state is not None:
-                        ctrl.cancel_mission()
+                if new_game_state == GameState.GAME_LOBBY:   # the FSM cancels the mission (CR-006 DESIGN-1)
                     try:
                         tracker.on_enter_game_lobby()
                     except Exception as e:
@@ -2818,6 +2835,7 @@ def main():
                                 "running, so the stall guard waits for it, up to %.0fs (ADR 217)",
                                 waited, GAME_END_B_HARD_LIMIT_S)
 
+            starting_backstop.tick()   # GAME_STARTING past the starting loop's own limit
             # GAME_STARTING_STALLED guard: re-enter GAME_UNKNOWN after a short hold so
             # the unknown-state classifier can route to lobby or battle from live screen state.
             if (current_game_state == GameState.GAME_STARTING_STALLED
@@ -3069,6 +3087,8 @@ def main():
             stuck_modifier_guard.stop()
         if window_frame_guard is not None:
             window_frame_guard.stop()
+        if takeover_recorder is not None:
+            takeover_recorder.stop()
         if present_copy_guard is not None:
             present_copy_guard.stop()
         if nested_size_guard is not None:
@@ -3310,16 +3330,20 @@ def _cycle_wait(cycle, exit_requested, logger) -> bool:
     True when it ran out, so the session exits for the relaunch. A SIGTERM or
     Ctrl-C during it means stop, and the make loop ends on exit 0. The shutdown
     watchdog bounds a stalled cleanup and cannot tell this wait from one, so it
-    is stood down for the wait and armed again for the exit that follows.
+    is stood down for the wait and armed again for the exit that follows. The
+    score ingest runs first, so the session's rounds are loaded even if the
+    wait is cut short (Design 018 Phase 2).
     """
     _cancel_shutdown_watchdog()
-    logger.info("\033[93m🔁 SESSION CYCLE: MetalStorm closed after %d rounds — "
-                "relaunching in %.0f s (ADR 202). Ctrl-C or SIGTERM now ends the "
-                "loop.\033[0m", cycle.finished, cycle.wait_s)
-    try:
-        interrupted = exit_requested.wait(timeout=cycle.wait_s)
-    except KeyboardInterrupt:
-        interrupted = True
+    interrupted = ingest_scores(logger)
+    if not interrupted:
+        logger.info("\033[93m🔁 SESSION CYCLE: MetalStorm closed after %d rounds — "
+                    "relaunching in %.0f s (ADR 202). Ctrl-C or SIGTERM now ends the "
+                    "loop.\033[0m", cycle.finished, cycle.wait_s)
+        try:
+            interrupted = exit_requested.wait(timeout=cycle.wait_s)
+        except KeyboardInterrupt:
+            interrupted = True
     _arm_shutdown_watchdog()
     if interrupted:
         logger.info("SESSION CYCLE: stop requested during the wait — not relaunching")

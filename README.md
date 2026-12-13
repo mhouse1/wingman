@@ -221,6 +221,7 @@ Note: automated replay/capture test lanes disable hotkeys to avoid accidental in
 Layered lanes from fast unit checks to runtime-realistic gates:
 
 ```bash
+make test-fast          # the suite less its real-EasyOCR (`slow`) tests: the edit-and-run loop
 make test               # core pytest suite and HTML report — portable, runs on any clone
 make tp                 # fast preview bundle: test + ADR044/ADR045 gates + runtime metrics
 make tp-full            # full preview bundle: tp + ADR037 PATH1/PATH2 real-OCR lane

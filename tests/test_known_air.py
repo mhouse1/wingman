@@ -16,7 +16,7 @@ from constants import CONFIG_PATH
 from wingman.airspace import AirspaceRecord
 from wingman.controller import Controller
 from wingman.known_air import (CONTROL, ESCAPE, HOLD, Candidate, KnownAir, KnownAirTrial,
-                               TerrainEscape, choose, corridor_mask)
+                               TerrainEscape, choose, corridor_mask, escape_act)
 from wingman.terrain_service import WAY_OUT_CANDIDATES, fly_candidate, fly_path, way_out_act
 from wingman.tick_handlers import BehaviorTreeHandler
 
@@ -261,14 +261,13 @@ def test_the_escape_arm_flies_its_own_choice_and_holds_the_airframe(tmp_path, ca
     esc = TerrainEscape({"share": 1.0, "golden_halfwidth_m": 0.0, "hold_s": 4.0, "min_known_s": 0.1}, maps)
     esc.new_round()
     ctrl = MagicMock()
-    handler = _handler(ctrl)
     terrain = _Terrain(map_act="climb",
                        paths={HOLD: (2.0, _pts((0.0, 0.0, 100.0))),
                               "right": (None, _pts((300.0, 0.0, 200.0), (300.0, 0.0, 200.0)))})
     reading = SimpleNamespace(ttc_y=2.0, ttc_m=1.5, inside_ground=False)
-    with caplog.at_level(logging.INFO, logger="wingman.tick_handlers"):
+    with caplog.at_level(logging.INFO, logger="wingman.known_air"):
         before = time.time()
-        assert handler._escape_act(terrain, esc, "M", reading, 1000.0, -10.0) == "right"
+        assert escape_act(ctrl, terrain, esc, "M", reading, 1000.0, -10.0) == "right"
     assert terrain.noted == ["right"]
     until = ctrl.hold_terrain_escape.call_args[0][0]
     assert before + 4.0 <= until <= time.time() + 4.0
@@ -279,10 +278,9 @@ def test_the_escape_stays_quiet_with_no_warning_and_no_map_act():
     esc = TerrainEscape({"share": 1.0}, {})
     esc.new_round()
     ctrl = MagicMock()
-    handler = _handler(ctrl)
     terrain = _Terrain(map_act=None, paths={HOLD: (None, _pts((0.0, 0.0, 100.0)))})
     reading = SimpleNamespace(ttc_y=None, ttc_m=4.0, inside_ground=False)
-    assert handler._escape_act(terrain, esc, "M", reading, 1000.0, 0.0) is None
+    assert escape_act(ctrl, terrain, esc, "M", reading, 1000.0, 0.0) is None
     assert terrain.noted == [] and not ctrl.hold_terrain_escape.called
 
 
@@ -290,11 +288,10 @@ def test_a_fallback_climb_is_noted_for_the_controller():
     esc = TerrainEscape({"share": 1.0}, {})          # no record: nothing is known
     esc.new_round()
     ctrl = MagicMock()
-    handler = _handler(ctrl)
     terrain = _Terrain(map_act="climb", paths={HOLD: (1.5, _pts((0.0, 0.0, 100.0))),
                                                "climb": (None, _pts((0.0, 0.0, 150.0)))})
     reading = SimpleNamespace(ttc_y=1.5, ttc_m=1.0, inside_ground=False)
-    assert handler._escape_act(terrain, esc, "M", reading, 1000.0, 0.0) == "climb"
+    assert escape_act(ctrl, terrain, esc, "M", reading, 1000.0, 0.0) == "climb"
     assert terrain.noted == ["climb"] and ctrl.hold_terrain_escape.called
 
 
@@ -306,11 +303,10 @@ def test_a_scoring_that_fails_flies_the_map_arms_act(caplog):
     esc.new_round()
     esc.decide = MagicMock(side_effect=ValueError("operands could not be broadcast"))
     ctrl = MagicMock()
-    handler = _handler(ctrl)
     terrain = _Terrain(map_act="left", paths={HOLD: (1.5, _pts((0.0, 0.0, 100.0)))})
     reading = SimpleNamespace(ttc_y=1.5, ttc_m=1.0, inside_ground=False)
-    with caplog.at_level(logging.INFO, logger="wingman.tick_handlers"):
-        assert handler._escape_act(terrain, esc, "M", reading, 1000.0, 0.0) == "left"
+    with caplog.at_level(logging.INFO, logger="wingman.known_air"):
+        assert escape_act(ctrl, terrain, esc, "M", reading, 1000.0, 0.0) == "left"
     assert terrain.noted == ["left"] and ctrl.hold_terrain_escape.called
     assert any("choice=fallback why=scoring failed" in r.getMessage() for r in caplog.records)
 

@@ -6,6 +6,8 @@ import threading
 import time
 from pathlib import Path
 
+from .round_trial import round_arm_events
+
 logger = logging.getLogger(__name__)
 
 # GAME_BATTLE_EJECT is a mid-mission excursion (missiles empty -> dive), not a
@@ -52,6 +54,11 @@ _OBJECTIVE_ROWS = (
     ("resupply", "resupply"),
     ("priority_target", "priority target"),
 )
+
+# Per-round trials: the event each one sends when it draws a round's arm, and the round tag and
+# arm it sets in the stats file. One table (ADR 229), built from the trial registry (ADR 235), so
+# a new trial adds a row to TRIAL_SPECS and every consumer sees it.
+_ROUND_ARMS = round_arm_events()
 
 def objectives_flown_lines(objectives: dict) -> "list[str]":
     """The objectives block: the total, then a row for each kind, at zero too.
@@ -305,54 +312,10 @@ class MissionStatsTracker:
                 self._current["missile_evade_count"] += 1
             self._mark_engagement_evaded(ts)
 
-        elif event_name in ("mission_arm_j20", "mission_arm_acs"):
-            # ADR 171 mission trial: the round's mission. Drawn at battle entry, just
-            # after the round opens; one drawn before it waits for the round.
-            self._tag_round("mission", event_name.rsplit("_", 1)[1], ts)
-
-        elif event_name in ("agree_arm_holdoff", "agree_arm_override"):
-            # ADR 172 terrain trial: whether the agreement may break off this
-            # round's resupply approaches. Drawn at the same round start.
-            self._tag_round("agree_resupply", event_name.rsplit("_", 1)[1], ts)
-
-        elif event_name in ("map_arm_map", "map_arm_control"):
-            # ADR 174 map trial: whether the terrain service's warning starts the
-            # emergency climb this round. Drawn at the same round start.
-            self._tag_round("map_warning", event_name.rsplit("_", 1)[1], ts)
-
-        elif event_name in ("escape_arm_escape", "escape_arm_control"):
-            # ADR 214: whether a terrain warning flies the way out into known-good air
-            # this round. Drawn at the same round start.
-            self._tag_round("known_air", event_name.rsplit("_", 1)[1], ts)
-
-        elif event_name in ("brake_arm_brake", "brake_arm_control"):
-            # ADR 179: whether the chase brakes on a fast closure this round.
-            self._tag_round("close_brake", event_name.rsplit("_", 1)[1], ts)
-
-        elif event_name in ("pullout_arm_rock", "pullout_arm_fixed"):
-            # ADR 222: whether the chase-hold bypass measures the pull-out from the
-            # rock this round. Drawn at the same round start.
-            self._tag_round("pullout_floor", event_name.rsplit("_", 1)[1], ts)
-
-        elif event_name in ("hold_arm_hold", "hold_arm_evade"):
-            # ADR 181: whether the chase stays on its target through missile and
-            # terrain warnings this round. Drawn at the same round start.
-            self._tag_round("hold_target", event_name.rsplit("_", 1)[1], ts)
-
-        elif event_name in ("start_arm_skip", "start_arm_climb"):
-            # ADR 204: whether this round's lives may skip the start climb when the
-            # map's level path is clear. Drawn at the same round start.
-            self._tag_round("start_climb", event_name.rsplit("_", 1)[1], ts)
-
-        elif event_name in ("follow_arm_follow", "follow_arm_control"):
-            # ADR 205: whether the golden-path follower flies this round's resupply runs.
-            # Drawn at the same round start.
-            self._tag_round("golden_follow", event_name.rsplit("_", 1)[1], ts)
-
-        elif event_name in ("gun_arm_ring", "gun_arm_marker"):
-            # Design 021 Phase 3: whether the chase steers on the lead ring this
-            # round. Drawn at the same round start.
-            self._tag_round("gun_aim", event_name.rsplit("_", 1)[1], ts)
+        elif event_name in _ROUND_ARMS:
+            # A per-round trial's arm, drawn at the round start (one drawn before the round
+            # opens waits for it): the round's tag and arm, from the table above.
+            self._tag_round(*_ROUND_ARMS[event_name], ts)
 
         elif event_name == "death_card_no_card":
             # ADR 172: the kill card's verdict per round, the trial's crash count.

@@ -846,6 +846,13 @@ Everything in this table is tracked, except `grafana/.env`. The switch is turned
   and prints a failed ingest without failing; the recipe kept a failing and a passing command's
   exit status. V4 waits for the first session started after it: a running `make` keeps the recipe
   it began with.
+  Revised 2026-12-12 (1.10.0): when the ADR 202 session cycle ends a session, wingman runs the
+  ingest itself, after the game closes and before the 120 s wait (`wingman/score_ingest.py`,
+  called from `_cycle_wait` in `wingman/main.py`), and `r` skips its own run on exit 75.
+  Before, the ingest ran only after the wait, so a crash, kill or closed terminal during the
+  wait left the session out until the next ingest. Wingman runs the script in its own session,
+  so a Ctrl-C does not cut it short, and kills it after 120 s. Any other exit (z, Ctrl-C, a
+  crash) still gets the ingest from `r`.
 - **Phase 3, the squadron ranking.** Live 2026-10-31, V5 met (10 of 10 readings correct): the navigation is
   [ADR 166](../adr/166-read-the-squadron-leaderboard-from-the-lobby.md). Wingman reads the rank and
   the trophies and records them, the ingest loads them into `squadron_rankings` (which gains a

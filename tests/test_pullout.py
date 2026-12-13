@@ -136,13 +136,15 @@ def test_disabled_it_changes_nothing():
 
 def test_the_shipped_config_flies_it():
     """Cycle 34: live after the MiG-31 shadow baseline of cycle 32. ADR 230: the
-    check on every new picture runs beside it, in shadow."""
+    check on every new picture runs beside it, in shadow. ADR 231: ADR 222's rock
+    share follows score."""
     import pathlib
     cfg = yaml.safe_load((pathlib.Path(__file__).resolve().parents[1] / "wingman" / "config.yaml")
                          .read_text(encoding="utf-8"))
     pullout = cfg["behavior_tree"]["climb"]["pullout"]
     assert pullout == {"enabled": True, "shadow": False, "floor_m": 600, "reaction_s": 2.0,
-                       "bypass_holdoff_below_m": 300, "rock_share": 0.5, "rock_margin_m": 150,
+                       "bypass_holdoff_below_m": 300, "rock_share": 0.5,
+                       "rock_allocation": "thompson", "rock_margin_m": 150,
                        "rock_max_age_s": 3.0, "fast_shadow": True, "fast_reaction_s": 0.75}
 
 

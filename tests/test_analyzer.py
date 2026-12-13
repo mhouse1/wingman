@@ -99,6 +99,7 @@ def _load_image(image_path: Path):
 
 
 
+@pytest.mark.slow   # reads with the real EasyOCR (CR-021-01)
 @pytest.mark.parametrize(
     "image_path, description",
     [
@@ -117,6 +118,7 @@ def test_respawn_detection_positive(analyzer: GameStateAnalyzer, require_analyze
     assert state["respawn_confidence"] > 0.0
 
 
+@pytest.mark.slow   # reads with the real EasyOCR; without it a negative passes on nothing read (CR-021-01)
 @pytest.mark.parametrize(
     "image_path",
     [

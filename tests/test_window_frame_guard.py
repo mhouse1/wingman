@@ -207,17 +207,18 @@ def test_alt_is_released_even_when_return_fails(xtest):
     assert sent == [(_KEY_PRESS, _ALT_L), (_KEY_RELEASE, _ALT_L)]
 
 
-def test_the_repair_enter_is_not_a_takeover_but_the_operators_is():
+def test_the_repair_enter_is_not_a_takeover_but_the_operators_is(monkeypatch):
     """The repair's Return carries Alt in its state; the operator's Enter that
     framed the window logged `mods=none` (Anomaly 010, 2026-12-09)."""
     from wingman.controller import INJECTABLE_KEYS
     from wingman.keybindings import MANUAL_TAKEOVER_KEY
+    # monkeypatch restores both module globals; the old finally reset only the
+    # display and left every later test with wingman's injected keys (CR-021-09).
+    monkeypatch.setattr(input_linux, "_injection_display", input_linux._injection_display)
+    monkeypatch.setattr(input_linux, "_injected_keys", input_linux._injected_keys)
     input_linux.set_injection_display(":3")
     input_linux.set_injected_keys(INJECTABLE_KEYS)
-    try:
-        assert input_linux.should_deliver_hotkey(":3", MANUAL_TAKEOVER_KEY, 0) is True
-        assert input_linux.should_deliver_hotkey(":3", MANUAL_TAKEOVER_KEY, 0x10) is True  # NumLock
-        assert input_linux.should_deliver_hotkey(":3", MANUAL_TAKEOVER_KEY, _MOD1) is False
-        assert input_linux.should_deliver_hotkey(":3", MANUAL_TAKEOVER_KEY, _MOD1 | 0x10) is False
-    finally:
-        input_linux.set_injection_display(None)
+    assert input_linux.should_deliver_hotkey(":3", MANUAL_TAKEOVER_KEY, 0) is True
+    assert input_linux.should_deliver_hotkey(":3", MANUAL_TAKEOVER_KEY, 0x10) is True  # NumLock
+    assert input_linux.should_deliver_hotkey(":3", MANUAL_TAKEOVER_KEY, _MOD1) is False
+    assert input_linux.should_deliver_hotkey(":3", MANUAL_TAKEOVER_KEY, _MOD1 | 0x10) is False
