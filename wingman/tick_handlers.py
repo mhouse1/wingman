@@ -35,6 +35,7 @@ from .special_weapon import (
     MissileAlert,
     SpecialWeaponPresser,
     hold_alongside,
+    pursuit_in_range,
     resolve_profile,
     special_hold_plan,
 )
@@ -66,7 +67,7 @@ from .behavior_tree import (
 from .engage_nav import RING_LONG, RING_MID, RING_SHORT, EngageNavigator, bin_rings
 from .golden_follow import FOLLOW, descent_ring
 from .icon_steering import find_ring_icons
-from .known_air import escape_act
+from .known_air import escape_act, log_low_air
 from .resupply import HandRearmWatch
 
 logger = logging.getLogger(__name__)
@@ -1409,8 +1410,9 @@ class AmmoEventsHandler:
         count reads `flares_at` or fewer; `ready` (the JAS39's cloak) whenever the
         icon is lit; `hold_while_incoming` (ADR 234) holds `q` from an INCOMING
         alert until its warning has gone; `hold_while_steering` (ADR 239) holds it
-        only while wingman holds a flight control key. A jet without a `special_weapon` profile, or with the ability
-        not unlocked (no icon), gets no press. Returns True when `q` went out."""
+        only while wingman holds a flight control key; `pursuit_in_range` (ADR 243)
+        taps it while a pursuit's target reads under `max_range_km`. No profile, or no
+        icon, gets no press. Returns True when `q` went out."""
         sw = self._special_weapon_profile()
         if not sw:
             return False
@@ -1423,7 +1425,7 @@ class AmmoEventsHandler:
         if trigger in AIMED_TRIGGERS:
             # ADR 186: aimed on the pursuit's own pictures (Controller), not here.
             return False
-        ability = sw.get("ability") or "special_weapon"
+        ability, detail = sw.get("ability") or "special_weapon", ""   # detail: ADR 243's range
         if trigger in HOLD_TRIGGERS and self._special_hold_active():
             # ADR 203/207: `q` is down already; the controller lets it go.
             return False
@@ -1472,6 +1474,8 @@ class AmmoEventsHandler:
             except Exception as exc:
                 log_suppressed(logger, "flight_keys_held", exc)
                 fired = False
+        elif trigger == "pursuit_in_range":   # ADR 243
+            fired, detail = pursuit_in_range(sw, self._ctrl)
         else:
             fired = True
         if trigger == "charged":
@@ -1488,8 +1492,8 @@ class AmmoEventsHandler:
                 self._stats.on_event("special_weapon_skipped", time.time())
         if not press:
             return False
-        logger.info("\033[93m✨ Special weapon %s: trigger %s, icon %s\033[0m",
-                    ability, trigger,
+        logger.info("\033[93m✨ Special weapon %s: trigger %s%s, icon %s\033[0m",
+                    ability, trigger, detail,
                     "charged" if trigger == "charged" else "READY")
         if trigger in HOLD_TRIGGERS:
             if not self._start_special_hold(trigger, sw, ability):
@@ -2467,6 +2471,7 @@ class BehaviorTreeHandler:
         """ADR 214: the known-air way out, drawn per round at the terrain service's round edge.
         Live only, as the terrain service is."""
         self._escape = escape if escape is not None and escape.enabled else None
+        self._low_air = escape if escape is not None and escape.shadow_hold else None   # ADR 242
 
     def set_golden_paths(self, golden) -> None:
         """Design 017 phase 5b (shadow): the golden paths, logged as GOLDENPATH: on the ticks of
@@ -2648,13 +2653,12 @@ class BehaviorTreeHandler:
                 except Exception as exc:
                     log_suppressed(logger, "terrain_rock_under", exc)
             escape = self._escape
-            if escape is not None and escape.flies():
-                act = escape_act(self._ctrl, terrain, escape, map_name, reading, altitude, altitude_rate)
-            else:
-                act = terrain.action(reading)
+            act = (escape_act(self._ctrl, terrain, escape, map_name, reading, altitude, altitude_rate)
+                   if escape is not None and escape.flies() else terrain.action(reading))
             logger.debug("TERRAIN: %s arm=%s%s act=%s ms=%.0f", reading.log_text(map_name),
                          terrain.arm or "off", " WARN" if warns else "", act or "-",
                          (time.monotonic() - started) * 1000.0)
+            log_low_air(terrain, getattr(self, "_low_air", None), map_name, altitude, altitude_rate)  # ADR 242
             self._observe_golden(map_name, reading, altitude, heading)
             return act
         except Exception as exc:

@@ -486,7 +486,8 @@ _SAMPLE_1 = ("RESOURCE elapsed=900s rss_mb=2542 d_rss=+1864 anon_mb=2199 d_anon=
              "mi_use_mb=1543 d_mi_use=+1403 mi_free_mb=272 d_mi_free=+272 shmem_mb=n/a "
              "d_shmem=n/a peak_rss_mb=3032 swap_mb=0 threads=31 d_threads=+22 fds=17 d_fds=+3 "
              "gc=(134,2,8) ocr_med=0.34 ocr_p95=0.50 n_ocr=894 pool_depth=0 game_rss_mb=1404 "
-             "d_game_rss=+901 game_swap_mb=0 sys_swap_mb=5039 load=18.19/11.16/4.89")
+             "d_game_rss=+901 game_swap_mb=0 sys_swap_mb=5039 sys_used_mb=13863 "
+             "vscode_anon_mb=2511 load=18.19/11.16/4.89")
 _SESSION_START = datetime(2026, 10, 29, 4, 0, 0, tzinfo=rs.TZ)
 # The session-end block as the logger writes it: one stamped line, then the rest
 # of the message on lines of its own.
@@ -515,6 +516,9 @@ def test_each_resource_line_is_a_sample_at_its_time_with_its_figures():
     assert (second["mi_use_mb"], second["mi_free_mb"], second["ocr_p95"]) == (1543, 272, 0.5)
     assert (second["load1"], second["load5"], second["load15"]) == (18.19, 11.16, 4.89)
     assert set(first) == set(rs.RESOURCE_FIGURES)
+    # 2026-12-19: logged from then on; a line from before is NULL, not 0.
+    assert (second["sys_used_mb"], second["vscode_anon_mb"]) == (13863, 2511)
+    assert first["sys_used_mb"] is None and first["vscode_anon_mb"] is None
 
 
 def test_the_summary_line_is_not_a_sample():
@@ -573,7 +577,8 @@ def test_the_resource_rows_are_upserted_and_never_deleted():
 def test_the_schema_has_every_resource_column():
     schema = Path("grafana/schema.sql").read_text(encoding="utf-8")
     for column in rs.RESOURCE_COLUMNS + rs.SESSION_COLUMNS:
-        assert re.search(rf"^\s+{column}\s", schema, re.M), column
+        assert re.search(rf"^(?:\s+|ALTER TABLE \w+ ADD COLUMN IF NOT EXISTS ){column}\s",
+                         schema, re.M), column
 
 
 def test_the_resource_panels_sit_under_the_score_panels_and_ignore_the_tags_box():
@@ -589,6 +594,19 @@ def test_the_resource_panels_sit_under_the_score_panels_and_ignore_the_tags_box(
     assert min(p["gridPos"]["y"] for p in rest) == max(
         p["gridPos"]["y"] + p["gridPos"]["h"] for p in others + panels[:1])
     assert not any("tags @>" in t["rawSql"] for p in panels for t in p["targets"])
+
+
+def test_memory_per_sample_plots_the_machine_and_vs_code_on_its_one_axis():
+    """2026-12-19 (operator, ADR 244): the machine's memory in use and VS Code's
+    share beside wingman's and the game's, so a session without VS Code, and a
+    later regression, show on the same panel."""
+    dashboard = json.loads(Path("grafana/dashboards/score-per-round.json").read_text(encoding="utf-8"))
+    (panel,) = [p for p in dashboard["panels"] if p["title"] == "Memory per sample (MB)"]
+    sql = panel["targets"][0]["rawSql"]
+    for column, series in (("sys_used_mb", "system used"), ("vscode_anon_mb", "vs code")):
+        assert f'{column} AS "{series}"' in sql
+    overrides = panel["fieldConfig"]["overrides"]
+    assert not any(p["id"] == "custom.axisPlacement" for o in overrides for p in o["properties"])
 
 
 def test_the_session_rates_start_after_the_summarys_warm_up():

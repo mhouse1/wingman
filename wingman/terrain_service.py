@@ -786,16 +786,10 @@ class TerrainService:
         """ADR 214: holding course and each way-out candidate, projected from the last fix with a
         ground speed carried forward to `now`: name -> (seconds to impact or None, rows s, x, z,
         height). None with no such fix within `max_fix_age_s`, no altitude or no map data."""
-        if altitude is None or self._steer_state is None:
+        start = projection_start(self, altitude, now, max_fix_age_s)
+        if start is None:
             return None
-        map_name, t, x, z, vx, vz = self._steer_state
-        age = now - t
-        if age < 0 or age > max_fix_age_s:
-            return None
-        data = self._data(map_name)
-        if data is None:
-            return None
-        x, z = x + vx * age, z + vz * age
+        data, x, z, vx, vz = start
         rate = float(altitude_rate or 0.0)
         out = {"hold": fly_path(data, x, z, vx, vz, float(altitude), rate, 0.0, 0.0, self._way_out_h)}
         for name, turn, pull, level, react in WAY_OUT_CANDIDATES:
@@ -865,6 +859,34 @@ IDENT_SCALE = 1.0 / 3.0
 # seventh and the eighth. A try costs about 25 ms once the maps are loaded (start_preload): forty
 # cost about a second, and only in a battle with a run of weak matches.
 REIDENT_MAX_TRIES = 40
+
+
+def projection_start(svc: "TerrainService", altitude: "float | None", now: float, max_fix_age_s: float):
+    """(map data, x, z, vx, vz) carried from the service's last fix to `now`, or None with no
+    altitude, no fix within `max_fix_age_s` or no map data. Shared by `escape_paths` and
+    `hold_path`, outside the class for the size ratchet (ADR 229)."""
+    if altitude is None or svc._steer_state is None:
+        return None
+    map_name, t, x, z, vx, vz = svc._steer_state
+    age = now - t
+    if age < 0 or age > max_fix_age_s:
+        return None
+    data = svc._data(map_name)
+    if data is None:
+        return None
+    return data, x + vx * age, z + vz * age, vx, vz
+
+
+def hold_path(svc: "TerrainService", altitude: "float | None", altitude_rate: "float | None", now: float,
+              max_fix_age_s: float = 2.0) -> "tuple[float | None, np.ndarray] | None":
+    """ADR 242: `escape_paths`'s holding course alone, (seconds to impact or None, rows s, x, z,
+    height), for the low-air shadow on every fix. None as `escape_paths`."""
+    start = projection_start(svc, altitude, now, max_fix_age_s)
+    if start is None:
+        return None
+    data, x, z, vx, vz = start
+    return fly_path(data, x, z, vx, vz, float(altitude), float(altitude_rate or 0.0), 0.0, 0.0,
+                    svc._way_out_h)
 
 
 def _meets_ground(data):

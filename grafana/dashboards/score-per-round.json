@@ -1216,7 +1216,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "wingman-pg"
       },
-      "description": "Wingman's resident memory, the game's (summed over its processes, so read it as a trend, not a footprint), and glibc's split of wingman's heap: malloc live is memory wingman is using, malloc retained is memory it freed that the allocator kept. Live climbing means something holds objects; retained climbing means fragmentation. From the RESOURCE line wingman logs every 5 minutes (wingman/resource_monitor.py, Performance 008), read from the session logs by the ingest. The figures are the machine's, not an account's, so the tags box does not apply.",
+      "description": "System used is the whole machine's memory in use (MemTotal less MemAvailable, as free counts it): it climbing while the lines under it stay flat means something else on the machine grew. Wingman's resident memory, the game's (summed over its processes, so read it as a trend, not a footprint), and VS Code's anonymous memory, which closing it gives back to the machine: 0 means the session ran without it (ADR 244), no line means the sample predates 2026-12-19. Glibc's split of wingman's heap: malloc live is memory wingman is using, malloc retained is memory it freed that the allocator kept. Live climbing means something holds objects; retained climbing means fragmentation. Click a name in the legend to show that line alone; the axis then fits it. From the RESOURCE line wingman logs every 5 minutes (wingman/resource_monitor.py, Performance 008), read from the session logs by the ingest. The figures are the machine's, not an account's, so the tags box does not apply.",
       "gridPos": {
         "x": 0,
         "y": 13,
@@ -1233,7 +1233,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "time_series",
-          "rawSql": "SELECT at AS time,\n       rss_mb AS \"wingman rss\",\n       game_rss_mb AS \"game rss\",\n       mi_use_mb AS \"malloc live\",\n       mi_free_mb AS \"malloc retained\"\nFROM resource_samples\nWHERE $__timeFilter(at)\nORDER BY 1"
+          "rawSql": "SELECT at AS time,\n       sys_used_mb AS \"system used\",\n       rss_mb AS \"wingman rss\",\n       game_rss_mb AS \"game rss\",\n       vscode_anon_mb AS \"vs code\",\n       mi_use_mb AS \"malloc live\",\n       mi_free_mb AS \"malloc retained\"\nFROM resource_samples\nWHERE $__timeFilter(at)\nORDER BY 1"
         }
       ],
       "fieldConfig": {
@@ -1316,6 +1316,36 @@
                     10,
                     10
                   ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "vs code"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#FADE2A"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "system used"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#C8C8C8"
                 }
               }
             ]

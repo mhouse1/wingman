@@ -8,6 +8,302 @@ Operator, 2026-11-29: "create an HLDD doc for implementing RL". This came after 
 [Design 017](017-terrain-map-from-flight-footage-hldd.md) had become reinforcement learning, and whether RL
 should come after Design 017's refinement.
 
+## Revision (2026-12-13, evening, version 1.10.0): the launch gap is in every missile, and needs the picture
+
+Operator, 2026-12-13: "develope hldd22, make architectural changes if necessary". Item 4 of the revision
+below puts missile launches first (kills, 351 points of the gap). Measured on the logs of 2026-12-05 to
+2026-12-13 (`Ammo missiles:` falls as launches, the scoreboard's kills, gun kills included):
+
+- **The operator's launches kill twice as often in every guidance class.** Kills a launch: active radar
+  0.38 against wingman's 0.19, heat-seeking 0.31 against 0.19, semi-active radar 0.33 against 0.21. So it
+  is not semi-active missiles losing the lock that wingman fails to hold (`MAINTAIN LOCK`).
+- **Wingman launches as soon as the game lets it.** The chase presses `f` every engage cycle while it has
+  missiles, and a press with no lock launches nothing (ADR 144). Its launches went out at a median 4.4 km
+  (p90 8.3). Where ADR 238's popup reader ran, a kill followed within 15 s of 27 to 32% of those under
+  6 km, 20% at 6 to 8 km and 15% beyond.
+- **What wingman records cannot give the operator's range at a launch.** The pursuit, and with it
+  `TARGETPROJ` and `GUNRANGE`, does not run in a takeover. The 2026-11-04 recording's 960 x 600 JPEG
+  frames lose the nameplate: wingman's tracker finds no target on them, and none on a quality-95 JPEG of a
+  full-size frame it reads at 1.3 km.
+
+What changes: [ADR 241](../adr/241-the-picture-at-each-operator-fire-press-is-kept.md) extends ADR 237's
+recorder. At the operator's first `f` press of each burst it keeps the whole picture, lossless. The
+offline analysis runs wingman's `TargetTracker` and `TargetRangeReader` on those pictures and sets the
+operator's range and aim against wingman's `TARGETPROJ` at its launches. A difference becomes Design 022's
+first launch-rule trial, an arm that holds `f` until the operator's conditions are met, judged on score
+within sessions. The score popup reader stays in shadow at 73% of kills named (ADR 238): it times a kill
+after a launch, which the analysis needs, and a burst of kills counts once there whatever its size.
+
+**First pictures, split by weapon (2026-12-14, measured; ADR 241's sections from "Early look").** Ten
+takeovers produced 156 pictures, with none missed. Pooled over all missiles, the operator seemed to launch
+closer (median 1.9 km against 3.3). That difference was the missile mix. With the same missile the range is
+about the same: R-77 at 4.7 km for the operator and 4.2 km for wingman, R-73 about 1.2 km against 1.6.
+The same missile still hits more often for the operator: in one Su-30 session, 13 of 20 R-77 launches were
+followed by a kill within 15 s, against 44 of 99 of wingman's.
+
+The logs of 2026-12-10 to 2026-12-14 compare the two pilots on the same terms (`TRACKPICK`). Wingman keeps
+the target nearer the centre after a radar launch than the operator does: 62% of ticks against 42%. It also
+refires a second sooner. Neither pilot fires pairs. So range, pace and centring do not explain the gap
+for active-radar and heat-seeking missiles, and for those the trial "hold `f` until the operator's range" is dropped. Two leads remain:
+
+- **Target choice:** the target's aspect, whether it is turning, whether another player is engaging it.
+  These are in the pictures, not the log.
+- **Wingman's semi-active launches:** 0 of 24 were followed by a kill within 15 s, against 13 of 47 for the
+  operator. That is far from chance, but it is the smallest sample.
+  All 24 are Super 530D launches from one Mirage session, at a median 5.2 km. In that session the
+  operator's 530D launches under 2.5 km were followed by a kill 3 times in 10, and those from 2.5 km
+  only once in 9. For semi-active missiles, the range at launch is still a candidate.
+
+**Decision (operator, 2026-12-14 01:10): shot selection is parked, and the pursuit path comes next.** The
+operator: "we are trying to determine if theres an optimal distance the missiles should fire at? improving
+this is dependent on determining from visuals if an enemy is going to fly into cover and if we should save
+missiles when … target is moving off screen too quickly … i'd think this is a more difficult problem to
+solve than improving flight paths to pursuit while avoiding crashes". The logs of 2026-12-10 to 2026-12-14
+agree (measured):
+
+- Saving missiles can change few lives. Wingman ran out of missiles in 469 of 2,930 lives (16%). In the
+  other 84% it died with missiles left. Fast-crossing shots, with the marker moving above 150 px/s, are 6%
+  of its active-radar launches.
+- Wingman launches at the first lock, so the pursuit decides the shot. The operator launches lower: a
+  median 935 m above the ground (HUD altitude minus the terrain service's ground) against wingman's
+  1,659 m, and 31% of launches under 600 m against 10%. Height alone does not make a missile hit, though:
+  wingman's kill rate within 15 s is 31% to 38% at every height. What matters is where the low path puts
+  the jet relative to the target.
+- Crashes are the same share of deaths for both (24%: 53 of 225 of the operator's lives, 544 of 2,269 of
+  wingman's), even though the operator flies much lower. Research 020 measured 6.3 crashes a low hour for
+  the operator against 47.2 for wingman.
+
+**Golden paths as the way to fly low (operator, 2026-12-14 01:15).** The operator asked: "wouldnt it make
+more sense to follow the golden paths? following a path can help wingman avoid terrain". Three trials have
+flown the record already, and all three lost on their own measure:
+
+- ADR 205 and ADR 206 flew golden paths as routes into the re-arm rings. They cost re-arms (49 against 79,
+  p 0.012), and 35% of resupply runs crashed against 24% in control.
+- ADR 214 flew into known-good air on a terrain warning. That pulled the jet off its target and cost 88
+  points a round (p 0.022). A kill is worth about 143 points; a death costs about 41.
+
+ADR 214's query (`KnownAir.known`, the free-airspace record and the golden corridors) was run over the logs
+of 2026-12-10 to 2026-12-14 (`low_known_air.py`, measured, in-sample: the record was built from these
+logs). Low means under 600 m above the terrain service's ground.
+
+| Ticks with a fix | Low | High |
+|---|---|---|
+| Operator's takeovers | 3,275, 33% in known-good air | 4,160, 68% |
+| Wingman, target tracked | 2,905, 68% | 21,040, 90% |
+| Wingman's last fix before a crash | 36, 28% | 53, 60% |
+
+- The record vouches for the air wingman already flies. It covers only a third of the air the operator
+  flies low, because one pass makes no FREE cell and few passes go that low. The takeovers do feed it.
+- Most of wingman's low crashes (72%) come outside known-good air.
+
+So the record works as permission, not as a route. The chase keeps steering at its target. Inside
+known-good air it may follow the target below today's floor; outside it, the floor stays as it is. The
+record grows as more passes fly low, the operator's included.
+
+**What a chase climb costs, and why "in known-good air now" is not enough** (`chase_climbs.py`, the same
+logs, measured). An emergency climb counts as starting in a chase when the tracker held a target in the 3 s
+before it:
+
+- There were 1,672 emergency climbs in chases, about 40 an hour of pursuit. They had four starts: the
+  pull-out alarm (306), two terrain warnings agreeing (142), the hard emergency (25), and other emergency
+  starts (1,199).
+- After 82% to 100% of them, the target was out of the tracker for 5 s or more within 10 s.
+- A crash followed within 20 s more often when the jet was in known-good air at the climb's start: after
+  21% of pull-out alarms there, against 13% outside it. That held even though the climb was flown.
+
+So the jet's present position says little about the low point that the alarm projects. A rule that lets
+the chase go low must check the projected path against known-good air, as ADR 214 scored its way-outs, not
+the jet's current position. [ADR 242](../adr/242-the-held-path-is-scored-against-known-good-air-in-shadow.md)
+logs that check on every fix in shadow, to be joined to the chase climbs before anything flies.
+
+So the work moves to the low-flight item: a pursuit that follows a target low without crashing. It builds
+on ADR 240's flight state and the terrain service (Design 020). ADR 241's pictures keep accumulating at no
+cost. The semi-active range lead stays a note until more Mirage sessions have run.
+
+**Where the pursuit work stands at the pause (2026-12-14 noon; resumes the week after).** Measured unless
+marked.
+
+- **Chase climbs are too few to close the gap.** ADR 242's shadow joined to 147 chase-breaking climbs over
+  59 rounds: 2.5 a round, about 1.4 with a path clear on the mesh. A held path that leaves known-good air
+  does so by going below the two-pass floor (26 of 26 rebuilt paths, a median 322 m below). Known-good air
+  cannot cover a chase that dives until flights that low have survived. ADR 242's "Where this stands at the
+  pause" has the tables. Its Validation 2 is not met (12% against 15%, 6% against under 5%).
+- **The larger gap is time on target.** Over the logs of 2026-12-12 to 14, a target was held (`TRACKPICK`
+  pass or keep within the last 2 s) on 39% of the operator's battle HUD reads and 15% of wingman's.
+  The operator's holds were fewer and longer: 433 holds with a mean of 9.4 s, against wingman's 587 holds
+  with a mean of 5.9 s. The jets differ between the operator's sessions and wingman's (`make r1` and `make r`
+  carry other jets than `make r3`), so this is not yet like for like. In wingman's own sessions a target is
+  held on 16% to 20% of HUD reads, and its median height while not chasing is 1,392 to 1,480 m.
+- **Speed is not yet a measured gap.** The operator's 08:32 session flew at a median 1,120 KPH, but in the
+  Lightning F.53. Wingman's F-111 session flew at 626 to 654 KPH. The jet confounds the comparison.
+- **First step next week: what ends wingman's target holds**, by jet and within sessions that have both kinds
+  of round. Candidate causes are a kill, a death, an emergency climb, a resupply run, an evade, and the target
+  leaving the view. The first cut (`test_screenshots/demonstrations/tools/hold_ends.py`) is void: its incoming-missile pattern matched
+  the analyzer's `incoming_template` debug line on every tick, so it blamed 76% to 95% of the hold ends on
+  incoming missiles. Match only the `INCOMING` state change and the evade start. The biggest cause found is
+  the next trial's target, judged on score within sessions as Phase 5 does.
+
+**Resumed (2026-12-18): the chase through a missile warning.** Measured over the 101 logs of 2026-12-12 to 18
+(1,079 rounds read) with the tools in `test_screenshots/demonstrations/tools/`. A hold is a run of `TRACKPICK`
+pass or keep ticks, ended by 5 s or more without a target.
+
+**Two measurement traps, both fixed in the tools.** Every figure here was first computed wrong and is withdrawn
+in its earlier form:
+
+1. **Wingman's pursuit runs in `GAME_BATTLE_EJECT`** (HLDD 015 D1: `_scripted_activate_pursuit` fires
+   `eject_started`). Over these logs wingman spent 63.1 h in that state against 12.1 h in `GAME_BATTLE`, and the
+   operator 6.0 h in `GAME_BATTLE_MANUAL`. Tools that took only `GAME_BATTLE` as wingman's flying counted the
+   sixth of it outside the pursuit. That gave "a target on screen 15% of the time against the operator's
+   39%", "wingman's holds end in a death 22%", "86 warnings in a chase" and a nose-down asymmetry. None of
+   these holds.
+2. **A death is timed by `death_time.py`.** It takes the last real HUD reading (`alt=<digits>`) before the HUD
+   goes dark for 3 s or more ahead of the `DEATH CARD`. `alt=None` lines go on after a death, and the kill
+   camera shows real readings before the card. Both had timed deaths late.
+
+| Over 2026-12-12 to 18 | Operator | Wingman |
+|---|---|---|
+| Battle HUD reads with a target held in the 2 s before (`target_share.py`) | 40% | 51% |
+| Holds, mean length (`hold_ends.py`) | 723, 10.0 s | 7,408, 14.6 s |
+| Incoming warnings with a target held in the 2 s before (`reaction_to_incoming.py`) | 313 | 4,198 |
+| Target still held 2 s after the warning | 53% | 76% |
+| Target still held 8 s after the warning | 17% | 31% |
+| A death within 10 s of the warning | 29% | 52% |
+| Shot-down deaths with a target held in the 3 s before (`deaths_while_chasing.py`) | 44% of 153 | 65% of 2,404 |
+| Missile deaths with a warning in the 10 s before (`chase_death_weapons.py`) | 93% to 97% | 97% in a chase |
+
+- **Wingman holds targets as long as the operator, and longer.** Time on target is not the gap.
+- **The gap is what follows a missile warning in a chase** (measured). Wingman keeps the chase, as ADR 181
+  orders: it still holds the target 2 s later in 76% against the operator's 53%. A death follows within 10 s
+  after 52% of those warnings, against 29%. The commonest killer in wingman's chases is the AIM-54 Phoenix
+  (330 of 1,554 missile deaths in a chase).
+- **The operator's reaction is not one manoeuvre** (ADR 237 key records, 313 warnings). In the 4 s after the
+  warning they held the afterburner 1.45 s, the bank keys 0.92 s (j) and 0.84 s (l), nose down 0.49 s and
+  nose up 0.37 s, and kept firing (f 0.53 s, gun 0.60 s). They rolled in 65%, toward the target's side in
+  half of those.
+- **ADR 163's evade is the precedent.** Breaking the chase to fly ADR 070's evade lost in 2026-10: 61% survival
+  against 85% with ADR 164's flare roll in both arms. A new arm must differ from it. The operator's keys
+  suggest a hard afterburner turn that keeps shooting, not a fixed evade (inferred).
+- **What ended the holds** (`hold_ends.py`): the target left the view 61% for the operator and 55% for
+  wingman, an incoming warning 34% and 30%, an emergency climb 0% and 7%, a death 2% and 3%, a kill 3% and 3%.
+- **Lost targets leave by the screen's edge more for wingman** (`hold_exit_side.py`): 32% at the edge, 44% of
+  those at the bottom, against the operator's 18% and 23%. Nose-down and nose-up steer alike for targets far
+  below or above (0.45 s and 0.34 s of key a second, `pitch_duty_by_target.py`).
+- `mission=` on the `BT[active]` line is the ACS mission's lock. It is False through a normal pursuit.
+
+**Next:**
+1. Set wingman's reaction to a warning in a chase against the operator's, warning by warning: the flare roll
+   and the afterburner hold (ADR 184, ADR 128), the turn, and whether it keeps firing.
+2. Split the 52% by weapon and range, if the log has them.
+3. If the operator's turn is consistent, write a per-round trial arm, unlike ADR 163's evade, judged on score
+   within sessions.
+
+**Step 1 done (2026-12-18, 02:30): the reaction, warning by warning** (measured, the same 102 logs). Wingman's
+actions come from its own lines (`FLARE ROLL`, `INCOMING — afterburner held`, a drop in `Ammo missiles:`); the
+operator's from ADR 237's key records. A key counts when held over 0.2 s in the 4 s after the warning. The
+operator's baseline is 811 moments of their chases with no warning within 10 s.
+
+| In the 4 s after | Operator, warning in a chase (313) | Operator, chase, no warning (811) | Wingman, warning in a chase (4,126) |
+|---|---|---|---|
+| Barrel roll `;` | 33%, about 1.4 s when used | 7% | 77%: the flare roll, held a median 4.9 s |
+| Bank `j` or `l` | 53% and 49%, median 2.7 s when banked | 50% and 52%, median 1.9 s | the chase's own steering (ADR 193) |
+| Afterburner `e` | 59% | 60% | 73% (`INCOMING` hold) |
+| Missile launched | 56% (an ammo drop) | 36% (`f` held) | 45% (an ammo drop) |
+| Gun `a` | 37% | 21% | not in the log |
+
+- **The operator does not evade.** A warning hardly changes their flying: they bank, burn and fire about as
+  often as in any chase. What changes is a short barrel roll in a third of warnings and more gun.
+- **Wingman's flare roll is long** (`flare roll released (…, N s)`, 5,396 rolls over these logs): p25 2.8 s,
+  median 4.9 s, p75 7.3 s, p90 9.2 s. It holds until 2 s after the last flare and 2 s after the warning was
+  last seen (operator, 2026-11-16, ADR 184), so a volley keeps it held. 1,177 rolls (22%) ended in an
+  emergency climb.
+- **Within wingman, rolled and unrolled warnings do not separate the cause.** A death within 10 s followed 50%
+  with the roll and 59% without, but the roll is refused in an emergency climb and in a takeover, so the
+  unrolled warnings are not a control (inferred).
+- **Step 3's candidate arm** is a flare roll capped near the operator's length (about 1.5 s) in a chase, with
+  the chase steering through it as now. It is unlike ADR 163, which held the chase's axes for an evade until
+  the alert was quiet. It changes the operator's 2026-11-16 order for half the rounds, so it waits for the
+  operator.
+- **Step 2 done (02:35): range does not split the 52%; the AIM-54 Phoenix does** (measured, the same logs).
+  By the target's range at the warning (`GUNRANGE: km=` within 3 s before): under 1.5 km 52% (748
+  warnings), 1.5 to 3 km 52% (892), 3 to 6 km 53% (1,406), 6 km and over 53% (903). The reader runs only in
+  wingman's pursuit, so the operator's warnings have no range. Of the deaths within 10 s, the Phoenix killed
+  wingman in 18% and the operator in under 3% (not in their ten commonest killers); a crash ended 14% of
+  wingman's and 25% of the operator's. Whether the Phoenix gap is wingman's flying or the opponents its
+  sessions met is not separated (inferred: the operator's 313 warnings come from fewer sessions).
+
+## Revision (2026-12-13, afternoon, version 1.10.0): low flight needs a path, not a warning
+
+Operator, 2026-12-13: "manual flights mostly fly low to the ground, but currently wingman mainly avoids
+terrain by keeping altitude high; for achieving low altitude flight without crashes how can we get to this
+point?"
+
+**Height above the ground, measured.** Below, clearance is the HUD altitude minus the terrain service's
+ground under the fix; both are mesh y. It covers 106 logs, 2026-12-05 to 12-13: 4.9 h of the operator's
+takeovers and 68.2 h of wingman's own flying with a fix. Scripts: `clearance.py` and `crash_warned.py` in
+`test_screenshots/demonstrations/tools/` (untracked, beside Research 020's). A crash is a `DEATH CARD: no kill card` line, placed in
+the band of the last fix before it. That fix can come seconds before the impact, so a dive from height
+counts high.
+
+| Clearance | Operator's time | Wingman's time | Operator's crashes an hour | Wingman's crashes an hour |
+|-----------|-----------------|----------------|----------------------------|---------------------------|
+| Below 400 m | 22% | 6% | 13 (14 in 1.1 h) | 67 (268 in 4.0 h) |
+| 400 to 700 m | 19% | 8% | 20 | 33 |
+| 700 to 1,500 m | 36% | 33% | 24 | 22 |
+| Above 1,500 m | 23% | 53% | 16 | 7 |
+
+The median clearance is 840 m for the operator and 1,578 m for wingman. Overall both crash about 18 times
+an hour, and both are shot down about 47 times an hour. Wingman crashes five times as often an hour below
+400 m, so it stays high, and its crashes come at the same rate as the operator's.
+
+**The service sees the ground, and warning is not the use for it** (measured, `crash_warned.py`). A
+warning here is a time to impact on the straight-line path (`ttc_y` or `ttc_m`) of 3 s or less, or
+`inside_ground`, at any fix in the 6 s before the last one:
+
+| Clearance | Wingman's crashes it warned before | Wingman's ticks warned | Operator's ticks warned |
+|-----------|------------------------------------|------------------------|-------------------------|
+| Below 400 m | 74% (198 of 268) | 55% | 70% |
+| 400 to 700 m | 58% | 26% | 45% |
+| Above 700 m | 16 to 23% | 2 to 8% | 15 to 25% |
+
+Down low, terrain is always somewhere ahead on a straight line. The operator flies through a warning on
+70% of low ticks and does not crash: they steer along the ground. Every terrain trial so far used the
+service as a warning that starts an escape. ADR 174's map warning has sat at its share floor since
+2026-12-10, and ADR 214's escape is off. Both crashed less and scored less, because the escape leaves
+the fight. On warned ticks the service's `way_out` offers `climb` 45% of the time in the operator's
+flying and 58% in wingman's, `hold` 44% and 36%, and a turn 8% and 6%. It chooses among a few fixed
+5 s manoeuvres, and none of them follows a valley.
+
+**What wingman needs: a path through the terrain, chosen at every picture** (recommended). It replaces
+"warn, then escape" with steering that keeps the clearance in a band while heading for the goal (the
+target, a control point, the ring), along the ground as the operator does. In order, each its own ADR:
+
+1. **State at picture rate** (Design 020 Phase 2, not started). At the operator's 967 KPH, telemetry
+   every 1.5 to 3 s leaves 400 to 800 m flown blind. ADR 230's glyph reads already give altitude and its
+   rate on every picture. Still missing: the position carried between minimap fixes, and the bank from
+   the picture. [ADR 240](../adr/240-the-flight-state-is-carried-forward-on-every-picture-in-shadow.md)
+   (2026-12-13, shadow) carries the position on every picture. The first live hour showed that the compass
+   is the nose, which leads the track flown by about 16 deg in a turn. So the carry takes the fixes' track,
+   turned by the compass, and four carries are scored live on the same fixes. The bank is measured on
+   recorded frames before it is built.
+2. **A path planner over the height map, scored offline.** Over the next 3 to 5 s it samples bank and
+   pitch sequences, not five fixed manoeuvres, and scores each on staying in the clearance band,
+   progress toward the goal and the turn it costs. Pass marks:
+   - on the operator's low flying (ADR 237's keys), it finds a clear path on nearly every tick and
+     steers the way the operator did;
+   - on wingman's low crashes, it finds a clear path where the flown one hit, in most of them.
+3. **Shadow live.** The planner logs its choice every picture against what wingman flew.
+4. **It flies as a per-round trial** (Phase 5's machinery). The arm holds a clearance band from the
+   operator's (p25 438 m, median 840 m) through cruise and objective approaches. The chase keeps ADR
+   181's hold until a later trial. The arm is judged on score within sessions, with crashes an hour
+   below 400 m as its safety check (operator 13, wingman 67).
+5. **The fixed HUD floors go where the service knows the ground.** The 600 m alarm and the 300 m bypass
+   are mesh heights, not clearance. ADR 222 and 231 already put the rock floor in place of the bypass in
+   their trial rounds.
+
+The 192 objective points are why this comes second after launches: control points sit low among the
+terrain (Research 020). ADR 238's `CAPTURED`, `HOLDING` and `DEFENDED` steps now count those points by
+round, so the trial in step 4 can be judged on them as well as on score.
+
 ## Revision (2026-12-13, version 1.10.0): the target is the operator's score
 
 Operator, 2026-12-13: "the grafana dashboard shows flights with 'manual takeover' averages about 1000
@@ -182,7 +478,8 @@ that loop for **choices**, not for flying:
 | Trial registry | Built 2026-12-12 ([ADR 235](../adr/235-every-per-round-trial-is-one-row-of-a-registry.md)): `TRIAL_SPECS` in `wingman/round_trial.py`, one row per per-round trial (12, the turn brake's added). The stats tracker's tag table, `trial-shares.py` and the live run's share files read it. `tests/test_round_trial.py` fails on an arm event with no row |
 | Context by jet (Phase 6) | Blocked: it splits Phase 3's posteriors. For the per-round trials, measured not to help (revision of 2026-12-12) |
 | Operator benchmark (Goal 0) | Measured 2026-12-13 ([Performance 014](../performance/014-rounds-the-operator-flies-score-twice-wingmans.md)): takeover rounds 1,033 a round, wingman 445; within sessions 529 below |
-| Operator demonstrations (Phase 7) | Recording built 2026-12-13 ([ADR 237](../adr/237-every-takeover-records-the-operators-keys.md)): `wingman/takeover_record.py` writes the operator's keys and buttons through each takeover to `test_screenshots/demonstrations/<session>/input.csv`. On from the operator's `make r2` session (acct2) started 06:34:19. Wingman logs no kill as it happens, only the scoreboard's count a round, so [ADR 238](../adr/238-the-score-popup-is-read-as-events-in-shadow.md) (2026-12-13, shadow) reads the game's score popup as time-stamped events (`SCOREPOP:` steps: `DESTROYED`, `CAPTURED`, `HOLDING`, `DEFENDED`). Its first version read only the line under the total. A kill's popup stacks bonus lines (`KILL STREAK x2`, `Savior`) over `DESTROYED`, so it named 2 of a round's 7 kills (08:26 session). The second reads the whole stack and saves each step's crop. Its first live round (09:01) read an enemy's `F-14` label and the end-of-round scoreboard as steps, so the third takes the total and its lines only where the popup puts them, and reads all six of those crops right. Next: once its kills match the scoreboard, the launches before each `DESTROYED`, the operator's against wingman's |
+| Low flight (Phase 7, second gap) | Measured 2026-12-13 (revision of that afternoon): below 400 m above the ground the operator flies 22% of the time and crashes 13 times an hour, wingman 6% and 67. The terrain service warned before 74% of wingman's low crashes, but also on 70% of the operator's low ticks, so a warning cannot gate low flight. Step 1, state at picture rate (Design 020 Phase 2), built 2026-12-13 in shadow: [ADR 240](../adr/240-the-flight-state-is-carried-forward-on-every-picture-in-shadow.md), `wingman/flight_state.py`, `STATE:` and `FLIGHTSTATE:` lines. Next: its live Validation, then a path planner over the height map scored offline on ADR 237's demonstrations |
+| Operator demonstrations (Phase 7) | Recording built 2026-12-13 ([ADR 237](../adr/237-every-takeover-records-the-operators-keys.md)): `wingman/takeover_record.py` writes the operator's keys and buttons through each takeover to `test_screenshots/demonstrations/<session>/input.csv`. On from the operator's `make r2` session (acct2) started 06:34:19. Wingman logs no kill as it happens, only the scoreboard's count a round, so [ADR 238](../adr/238-the-score-popup-is-read-as-events-in-shadow.md) (2026-12-13, shadow) reads the game's score popup as time-stamped events (`SCOREPOP:` steps: `DESTROYED`, `CAPTURED`, `HOLDING`, `DEFENDED`). Its first version read only the line under the total. A kill's popup stacks bonus lines (`KILL STREAK x2`, `Savior`) over `DESTROYED`, so it named 2 of a round's 7 kills (08:26 session). The second reads the whole stack and saves each step's crop. Its first live round (09:01) read an enemy's `F-14` label and the end-of-round scoreboard as steps, so the third takes the total and its lines only where the popup puts them, and reads all six of those crops right. Next: once its kills match the scoreboard, the launches before each `DESTROYED`, the operator's against wingman's The fourth version (live from 15:44) named 38 of 52 kills over 25 rounds (73%); its total is the life's running score, and a burst of kills reads as one step. Launch analysis, first part (revision of the evening): kills a launch trail by half in every guidance class, and the operator's launch range is not recorded. [ADR 241](../adr/241-the-picture-at-each-operator-fire-press-is-kept.md) (2026-12-13) keeps the picture at each of the operator's `f` bursts, lossless, under `<session>/shots/`. Next: 100 bursts read with wingman's tracker and range reader, against its launches |
 
 ## Why
 

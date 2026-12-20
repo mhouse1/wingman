@@ -46,7 +46,7 @@
 #   make p1          -> capture screenshots for PATH1 using live Wingman play
 #   make p2          -> capture screenshots for PATH2 using live Wingman play
 
-.PHONY: hooks upgrade-linux test-fast fsm hud-digits hud-digits-eval fast-pullout-lead size-ratchet session-report sr airspace-build trial-shares airspace grafana-check grafana grafana-ingest grafana-down leak-check leak-check-gate test test1 test2 docker-build docker-test docker-shell require-veda tp tp-full runtime-perf-csv-release runtime-perf-csv-preview runtime-perf-release runtime-perf-preview clean wrelease s d c t f n p squash q nb g updater r invite hud clip launch-game wait-game setup-capture capture-frame find-game move-game-window undecorate-game-window debug-crops y newpaths p1 p2 p3 rr-path1 rr-validate-path1 rr-path1-gate rr-live-path1 rr-live-validate-path1 rr-live-path1-gate calibrate recalibrate calibrate-crop add-crops screenshot ti preflight tree v frame
+.PHONY: hooks upgrade-linux test-fast fsm hud-digits hud-digits-eval fast-pullout-lead size-ratchet session-report sr airspace-build trial-shares airspace grafana-check grafana grafana-ingest grafana-down leak-check leak-check-gate test test1 test2 docker-build docker-test docker-shell require-veda tp tp-full runtime-perf-csv-release runtime-perf-csv-preview runtime-perf-release runtime-perf-preview clean wrelease s d c t f n p squash q nb g updater r invite hud clip launch-game wait-game setup-capture capture-frame find-game move-game-window undecorate-game-window debug-crops y newpaths p1 p2 p3 rr-path1 rr-validate-path1 rr-path1-gate rr-live-path1 rr-live-validate-path1 rr-live-path1-gate calibrate recalibrate calibrate-crop add-crops screenshot ti preflight tree v frame install-launchers uninstall-launchers
 
 PYTHON ?= python
 HAS_UV := $(shell if command -v uv >/dev/null 2>&1; then echo 1; else echo 0; fi)
@@ -550,7 +550,7 @@ UNAME_S := $(shell uname -s 2>/dev/null || echo Windows)
 ifeq ($(UNAME_S),Linux)
 GAME_LAUNCH_DEPS := nested-setup launch-game wait-game nested-focus
 # The tag of the prefix `make r` flies. It goes ahead of WINGMAN_ENV in r's recipe,
-# so the WINGMAN_ACCOUNT that r2 and r3 add wins; r1 clears it.
+# so the WINGMAN_ACCOUNT that r2 to r4 add wins; r1 clears it.
 WINGMAN_ACCOUNT_ENV := WINGMAN_ACCOUNT=acct1
 else
 GAME_LAUNCH_DEPS :=
@@ -657,17 +657,13 @@ clip:
 # WINGMAN_ACCOUNT tags run_*.json / run_*_stats.json so accounts at different
 # progression never silently share a performance baseline.
 #
-# ONE-TIME BOOTSTRAP per account, before its first `make rN`:
-#   1. cp -a $(HOME)/Games/Heroic/Prefixes/Metalstorm \
-#            $(HOME)/Games/Heroic/Prefixes/Metalstorm-acct1
-#   2. make g1          # launches from that prefix — comes up LOGGED OUT
-#   3. Log in as the intended account, quit cleanly.
-#   4. make g1 again — the login persists.
-#
-# VERIFIED 2026-08-21 (Research 005 Q1). The copy carries the Proton first-run
-# setup but NOT the session, so each prefix is an independent account rather
-# than a clone of one login — no risk of two targets sharing a session. The
-# duplicated generatedDeviceIdentifier did not prevent a fresh login.
+# ONE-TIME BOOTSTRAP per account, before its first `make rN`: Job Aid 014.
+#   1. make g WINE_PREFIX=$(HOME)/Games/Heroic/Prefixes/Metalstorm-acctN
+#      Proton builds the prefix fresh. Quit from inside the game, no login.
+#   2. make gN — virtual desktop and settings copy, then log in and quit.
+#   3. make rN.
+# Never cp -a another prefix: a real copy carries that account's login and
+# device id (checked 2026-10-11; Research 005's cp -a recipe is wrong).
 #
 # The target's number is the call sign's number (operator, 2026-10-31). The login
 # and the tag belong to the prefix, so a tag keeps naming one pilot in the history:
@@ -675,10 +671,12 @@ clip:
 #   r1, g1  MOBIUS1  Metalstorm        no tag
 #   r2, g2  MOBIUS2  Metalstorm-acct2  tag acct2
 #   r3, g3  MOBIUS3  Metalstorm-acct3  tag acct3
+#   r4, g4  MOBIUS4  Metalstorm-acct4  tag acct4
 MAIN_PREFIX  ?= $(HOME)/Games/Heroic/Prefixes/Metalstorm
 ACCT1_PREFIX ?= $(HOME)/Games/Heroic/Prefixes/Metalstorm-acct1
 ACCT2_PREFIX ?= $(HOME)/Games/Heroic/Prefixes/Metalstorm-acct2
 ACCT3_PREFIX ?= $(HOME)/Games/Heroic/Prefixes/Metalstorm-acct3
+ACCT4_PREFIX ?= $(HOME)/Games/Heroic/Prefixes/Metalstorm-acct4
 
 # Proton's prefix update (wineboot) on first launch of a COPIED prefix resets
 # Wine-owned registry keys while leaving app keys intact, so a cp -a prefix
@@ -715,6 +713,10 @@ sync-settings-2:
 sync-settings-3:
 	@$(PYTHON_RUN) scripts/sync-metalstorm-settings.py \
 	  "$(SETTINGS_SRC_PREFIX)" "$(ACCT3_PREFIX)" $(DRY)
+
+sync-settings-4:
+	@$(PYTHON_RUN) scripts/sync-metalstorm-settings.py \
+	  "$(SETTINGS_SRC_PREFIX)" "$(ACCT4_PREFIX)" $(DRY)
 
 # Keybindings under version control (scripts/metalstorm-keybindings.reg), so a
 # second PC flies VEDA's bindings. Controls only — no volumes, resolution or
@@ -783,6 +785,8 @@ g2: WINE_PREFIX := $(ACCT2_PREFIX)
 g2: ensure-virtual-desktop g
 g3: WINE_PREFIX := $(ACCT3_PREFIX)
 g3: ensure-virtual-desktop g
+g4: WINE_PREFIX := $(ACCT4_PREFIX)
+g4: ensure-virtual-desktop g
 
 r1: WINE_PREFIX := $(MAIN_PREFIX)
 r1: WINGMAN_ACCOUNT_ENV :=
@@ -793,6 +797,15 @@ r2: ensure-virtual-desktop r
 r3: WINE_PREFIX := $(ACCT3_PREFIX)
 r3: WINGMAN_ENV += WINGMAN_ACCOUNT=acct3
 r3: ensure-virtual-desktop r
+r4: WINE_PREFIX := $(ACCT4_PREFIX)
+r4: WINGMAN_ENV += WINGMAN_ACCOUNT=acct4
+r4: ensure-virtual-desktop r
+
+install-launchers:
+	@scripts/install-launchers.sh install --desktop --pin
+
+uninstall-launchers:
+	@scripts/install-launchers.sh uninstall
 
 # --- ADR 099 nested display lane --------------------------------------------
 # nested-setup and nested-focus are unconditional prerequisites of every run
@@ -815,7 +828,7 @@ nested-status:
 nested-stop:
 	@$(PYTHON_RUN) scripts/nested-display.py stop
 
-.PHONY: g1 g2 g3 r1 r2 r3 ensure-virtual-desktop sync-settings-1 sync-settings-2 sync-settings-3 sync-account-settings export-keybindings deploy-keybindingsstop-game nested-setup nested-focus nested-status nested-stop
+.PHONY: g1 g2 g3 g4 r1 r2 r3 r4 ensure-virtual-desktop sync-settings-1 sync-settings-2 sync-settings-3 sync-settings-4 sync-account-settings export-keybindings deploy-keybindingsstop-game nested-setup nested-focus nested-status nested-stop
 
 # Launch MetalStorm via umu-run + GE-Proton (no Heroic UI click needed).
 # Always kills any stale instance and relaunches fresh so the window comes to front.

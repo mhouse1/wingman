@@ -700,12 +700,24 @@ dashboard, under the score panels.
   line, its account from the start line or the run-file line, the summary's verdict, and what STANDBY's `malloc_trim` released. A session is
   complete once its log is rotated or names its run file, and its log is not read again. The first
   load read 87 logs in about 4 seconds.
-- **Panels.** Memory per sample (wingman RSS, game RSS, malloc live and retained), Threads and open
+- **Panels.** Memory per sample (system used, wingman RSS, game RSS, VS Code, malloc live and
+  retained), Threads and open
   files per sample, OCR time per sample (median and p95), and Resources per session. The session
   table's MB/h is measured as the summary measures it, from the first sample past the 10-minute
   warm-up to the last. On 2026-11-15 the 22:41 session's row read +148 and +319 MB/h, peak
   3,737 MB, the same as its logged summary. The figures belong to the machine, not an account, so
   the tags box does not apply to these panels.
+- **System and VS Code memory** (added 2026-12-19 at the operator's request, with
+  [ADR 244](../adr/244-gnome-launchers-start-wingman-without-a-terminal.md)). The RESOURCE line
+  carries `sys_used_mb`, MemTotal less MemAvailable, and `vscode_anon_mb`, the anonymous memory of
+  every process running a binary from VS Code's install or extensions folder: what closing VS Code
+  gives back, and 0 for a session run without it. Anonymous memory, not PSS, because reading
+  `smaps_rollup` for VS Code's 32 processes took 113-154 ms on the tick loop, against 2-4 ms for
+  `/proc/<pid>/status`. Both lines share the panel's one MB axis. Samples from before 2026-12-19
+  have neither figure: the only system-wide figure in older samples is `sys_swap_mb`, which the
+  panel does not plot. At the first measurement, on 2026-12-19 with three VS Code windows open,
+  VS Code held 2,511 MB anonymous (3,260 MB PSS) of 13.9 GB in use on a 30 GB machine, about as
+  much as wingman's own 3,250 MB.
 
 ### Make targets
 

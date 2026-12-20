@@ -24,6 +24,12 @@ It reads the server's key table (``query_keymap``) the way ADR 157's
 ``StuckModifierGuard`` does, on a connection of its own, and leaves the
 SAF-001 takeover listener (XRecord) alone. A tap shorter than one poll
 (``poll_s``) can be missed.
+
+ADR 241: at the operator's press of a key in ``shot_keys`` (the fire key),
+the picture is saved whole and lossless to ``<session>/shots/<time>_<key>.png``,
+at most one a ``shot_gap_s``, so wingman's own target readers can measure the
+operator's launches offline. The tracker finds no nameplate in a JPEG of the
+same frame, even at quality 95.
 """
 
 import csv
@@ -32,13 +38,90 @@ import threading
 import time
 from pathlib import Path
 
+import cv2
+
+from . import capture_budget
 from .config_schema import schema_default
 from .performance import account_tag
+from .suppressed import log_suppressed
 
 logger = logging.getLogger(__name__)
 
 FIELDS = ("time", "event", "key", "wingman")
 _BUTTONS = 3
+
+
+class ShotTaker:
+    """Grabs and saves one picture per request, on a thread of its own (ADR 241).
+
+    ``request`` returns at once, so the key poll is not held up by a grab or a
+    PNG write. A request made while the last is still pending replaces it.
+    """
+
+    def __init__(self, grab_fn, folder_fn, clock=time.time):
+        self._grab_fn = grab_fn
+        self._folder_fn = folder_fn      # the shots folder, made on first use
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._pending = None             # (press time, key)
+        self._thread = None
+        self.saved = 0
+        self.missed = 0
+        self.delays_ms = []
+
+    def request(self, now: float, key: str) -> None:
+        with self._lock:
+            self._pending = (now, key)
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._run, daemon=True,
+                                            name="takeover-shots")
+            self._thread.start()
+        self._wake.set()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._wake.set()
+        thread, self._thread = self._thread, None
+        if thread is not None:
+            thread.join(timeout=2.0)
+
+    def take(self) -> bool:
+        """Serve the pending request here. Returns whether a picture was saved."""
+        with self._lock:
+            item, self._pending = self._pending, None
+        if item is None:
+            return False
+        pressed_at, key = item
+        try:
+            frame = self._grab_fn()
+            if frame is None:
+                self.missed += 1
+                return False
+            grabbed_at = self._clock()
+            folder = Path(self._folder_fn())
+            folder.mkdir(parents=True, exist_ok=True)
+            if not capture_budget.admit(folder, "Takeover shots"):
+                self.missed += 1
+                return False
+            # PNG: the tracker's red mask finds no nameplate in a JPEG (ADR 241).
+            cv2.imwrite(str(folder / f"{pressed_at:.3f}_{key}.png"), frame,
+                        [cv2.IMWRITE_PNG_COMPRESSION, 1])
+            self.saved += 1
+            self.delays_ms.append((grabbed_at - pressed_at) * 1000.0)
+            return True
+        except Exception as exc:  # noqa: BLE001 - a lost picture is not a lost takeover
+            self.missed += 1
+            log_suppressed(logger, "takeover_shot", exc)
+            return False
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            if self._wake.wait(timeout=0.5):
+                self._wake.clear()
+                if not self._stop.is_set():
+                    self.take()
 
 
 class TakeoverRecorder:
@@ -50,7 +133,8 @@ class TakeoverRecorder:
     """
 
     def __init__(self, out_root, manual_fn, read_down, key_name, wingman_holds=None,
-                 *, session=None, clock=time.time, poll_s=0.02, idle_s=0.1):
+                 *, session=None, clock=time.time, poll_s=0.02, idle_s=0.1,
+                 grab_fn=None, shot_keys=(), shot_gap_s=1.0):
         self._out_root = Path(out_root)
         self._manual_fn = manual_fn
         self._read_down = read_down
@@ -60,6 +144,12 @@ class TakeoverRecorder:
         self._clock = clock
         self._poll_s = float(poll_s)
         self._idle_s = float(idle_s)
+        # ADR 241: the picture at the operator's press of a fire key.
+        self._shot_keys = frozenset(shot_keys) if grab_fn is not None else frozenset()
+        self._shot_gap_s = float(shot_gap_s)
+        self._last_shot = None
+        self.shots = (ShotTaker(grab_fn, lambda: self._out_root / self._session / "shots", clock)
+                      if self._shot_keys else None)
         self._manual = False
         self._down = frozenset()
         self._own = set()
@@ -114,6 +204,14 @@ class TakeoverRecorder:
         if self.takeovers:
             logger.info("TAKEOVER RECORD: %d takeover(s), %d rows in %s (ADR 237)",
                         self.takeovers, self.rows, self.path)
+        if self.shots is not None:
+            self.shots.stop()
+            if self.shots.saved or self.shots.missed:
+                delays = sorted(self.shots.delays_ms)
+                logger.info("TAKEOVER RECORD: %d picture(s) at the operator's fire presses, "
+                            "%d missed, grabbed a median %.0f ms after the press (ADR 241)",
+                            self.shots.saved, self.shots.missed,
+                            delays[len(delays) // 2] if delays else float("nan"))
 
     def _run(self) -> None:
         interval = self._idle_s
@@ -142,6 +240,10 @@ class TakeoverRecorder:
         if own:
             self._own.add(code)
         self._write(now, _kind(code, "down"), name, int(own))
+        if (name in self._shot_keys and not own
+                and (self._last_shot is None or now - self._last_shot >= self._shot_gap_s)):
+            self._last_shot = now
+            self.shots.request(now, name)
 
     def _release(self, now, code) -> None:
         own = code in self._own
@@ -244,19 +346,27 @@ def _wingman_key_name(keysym: int, keycode: int) -> str:
     return ours.get(x_name, x_name.lower() if len(x_name) == 1 else x_name)
 
 
-def start_takeover_recorder(cfg, display_name, manual_fn, wingman_holds=None):
-    """Start the recorder on ``display_name`` if ``demonstration.enabled``. ADR 237."""
+def start_takeover_recorder(cfg, display_name, manual_fn, wingman_holds=None, grab_fn=None):
+    """Start the recorder on ``display_name`` if ``demonstration.enabled``. ADR 237.
+
+    ``grab_fn`` returns the current picture from any thread (ADR 241); without
+    it, or with no ``shot_keys``, no picture is saved."""
     section = (cfg or {}).get("demonstration") or {}
     if not bool(section.get("enabled", schema_default("demonstration.enabled"))):
         return None
     if wingman_holds is None:
         from .controller import keys_wingman_holds as wingman_holds
     inputs = _XInputs(display_name)
+    shot_keys = tuple(section.get("shot_keys", schema_default("demonstration.shot_keys")))
     recorder = TakeoverRecorder(
         section.get("dir", schema_default("demonstration.dir")), manual_fn,
         inputs.down, inputs.name, wingman_holds,
-        poll_s=float(section.get("poll_s", schema_default("demonstration.poll_s"))))
+        poll_s=float(section.get("poll_s", schema_default("demonstration.poll_s"))),
+        grab_fn=grab_fn, shot_keys=shot_keys,
+        shot_gap_s=float(section.get("shot_gap_s", schema_default("demonstration.shot_gap_s"))))
     recorder.start()
     logger.info("TAKEOVER RECORD: the operator's keys on %s are written through each "
-                "takeover, under %s (ADR 237)", display_name, recorder._out_root)
+                "takeover, under %s (ADR 237)%s", display_name, recorder._out_root,
+                "; the picture at each press of %s is kept (ADR 241)" % "/".join(shot_keys)
+                if recorder.shots is not None else "")
     return recorder

@@ -68,6 +68,11 @@ CREATE TABLE IF NOT EXISTS resource_samples (
     PRIMARY KEY (session_start, elapsed_s)
 );
 CREATE INDEX IF NOT EXISTS resource_samples_at ON resource_samples (at);
+-- 2026-12-19 (operator): the machine's memory in use (MemTotal - MemAvailable)
+-- and VS Code's anonymous memory, 0 while it was closed (ADR 244). NULL before
+-- the sampler logged them.
+ALTER TABLE resource_samples ADD COLUMN IF NOT EXISTS sys_used_mb integer;
+ALTER TABLE resource_samples ADD COLUMN IF NOT EXISTS vscode_anon_mb integer;
 
 CREATE TABLE IF NOT EXISTS resource_sessions (
     session_start    timestamptz PRIMARY KEY,

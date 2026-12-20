@@ -28,7 +28,7 @@ from .capture import Capture
 from .config_schema import assert_valid_config, schema_default
 from .icon_steering import IconSteeringConfig
 from .controller_config import ControllerConfig
-from .controller import Controller, REGION_CLICK_TO_CONTINUE, set_focus_guard
+from .controller import Controller, REGION_CLICK_TO_CONTINUE, flight_keys_held, set_focus_guard
 from .close_button import GenericCloseRecovery, click_region
 from .crop_region import CropCoords
 from .analyzer import GameStateAnalyzer, LOBBY_BUTTONS, POPUP_DISMISS_STATES
@@ -43,6 +43,7 @@ from .clear_path import PathPerception
 from .depth_view import DepthPerception
 from .kill_card import KillCardReader, read_card
 from .fast_pullout import start_fast_pullout
+from .flight_state import relay_fixes, start_flight_state
 from .warning_agreement import WarningAgreement
 from .agreement_trial import AgreementTrial
 from .terrain_loom import TerrainLoom
@@ -1396,7 +1397,8 @@ def main():
             window_frame_guard.start()
         # ADR 237 (Design 022 Phase 7): the operator's keys through each takeover.
         takeover_recorder = start_takeover_recorder(
-            cfg, nested_display, lambda: analyzer.game_state == GameState.GAME_BATTLE_MANUAL)
+            cfg, nested_display, lambda: analyzer.game_state == GameState.GAME_BATTLE_MANUAL,
+            grab_fn=lambda: cap.grab_from_thread())   # ADR 241: cap is bound below
         # ADR 099 V3: the game falls to one frame a second while its window on
         # the desktop is not shown (measured 2026-10-04). Off by default.
         if bool(_nested.get("block_page_flips", schema_default("nested.block_page_flips"))):
@@ -2254,6 +2256,7 @@ def main():
     # HLDD 001 Phase 1 overlay: the terrain reading on live_hud.png.
     if hud_renderer is not None:
         behavior_tree.set_hud_renderer(hud_renderer)
+    flight_state = None     # ADR 240: live only, started beside the terrain service
     # HLDD 001 Phase 2 (shadow): looming needs a second frame a moment after
     # the first. Live only: a replay capture would hand out its next scripted
     # screenshot, and the capture lane's frames are timed by its presenter.
@@ -2275,6 +2278,11 @@ def main():
             terrain.trial_share = _learned_share(terrain_cfg, "map_warning", terrain.trial_share)
         terrain.start_preload()     # ADR 219: identify's maps load off the main loop
         behavior_tree.set_terrain_service(terrain, stats_tracker.on_event, OverhangWayOut.from_cfg(terrain_cfg))  # ADR 174, 232
+        # ADR 240 (shadow): the state on every picture, anchored by the terrain service's fixes.
+        if terrain.enabled:
+            flight_state = start_flight_state(cfg, cap, analyzer, padlock_fn=ctrl.padlock_state,
+                                              keys_fn=flight_keys_held)
+            relay_fixes(terrain, flight_state)
         # Code Review 019 step 3a: the same measurement on the pursuit's own
         # frames, with its own detector instances. Live only, for the reason
         # above: the pursuit's grabs are scripted screenshots in those lanes.
@@ -3069,6 +3077,8 @@ def main():
             fast_pullout.stop()
         if score_popup is not None:
             score_popup.stop()
+        if flight_state is not None:      # ADR 240
+            flight_state.stop()
         # ADR 099: a first Backspace ends the session but leaves MetalStorm up so
         # the operator can keep flying by hand. The hotkey hooks must therefore
         # survive cleanup(), or the second press has nothing listening for it.

@@ -7,6 +7,7 @@ host sampler:
     RESOURCE elapsed=8112s rss_mb=2841 swap_mb=1203 threads=31 fds=147
              gc=(412,29,7) ocr_med_5m=0.47 ocr_p95_5m=2.71 n_ocr=1652
              game_rss_mb=6210 game_swap_mb=3401 sys_swap_mb=12371
+             sys_used_mb=13863 vscode_anon_mb=2511
 
 `grep RESOURCE wingman.log` then answers, without any external correlation:
 
@@ -17,6 +18,10 @@ host sampler:
                                                    (_linux_key_event opens one
                                                    per key event)
   * `ocr_med_5m` rising alongside any of the above → the degradation mechanism
+  * `sys_used_mb` climbing with the three above flat → something else on the
+                                                   machine grew
+  * `vscode_anon_mb` → what closing VS Code would give back (0: it was closed;
+                       ADR 244 runs wingman without it)
 
 Design rules:
   * Never raises. A diagnostic must not be able to break the main loop; every
@@ -124,12 +129,12 @@ def _read_smaps_rollup(pid: str = "self") -> dict:
 
 
 def _read_proc_status(pid: str = "self") -> dict:
-    """Parse the VmRSS/VmSwap/VmHWM/Threads fields out of /proc/<pid>/status."""
+    """Parse the VmRSS/VmSwap/VmHWM/Threads/RssAnon fields out of /proc/<pid>/status."""
     out = {}
     try:
         with open(f"{_PROC}/{pid}/status", "r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
-                if line.startswith(("VmRSS:", "VmSwap:", "VmHWM:", "Threads:")):
+                if line.startswith(("VmRSS:", "VmSwap:", "VmHWM:", "Threads:", "RssAnon:")):
                     key, _, rest = line.partition(":")
                     parts = rest.split()
                     if parts:
@@ -173,6 +178,64 @@ def read_loadavg() -> "tuple[float, float, float] | None":
 
 def _kb_to_mb(kb) -> "int | None":
     return int(kb / 1024) if isinstance(kb, int) else None
+
+
+def _read_meminfo() -> dict:
+    """The /proc/meminfo figures the sample uses, in kB; {} where unavailable."""
+    out = {}
+    try:
+        with open(f"{_PROC}/meminfo", "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith(("MemTotal:", "MemAvailable:", "SwapTotal:", "SwapFree:")):
+                    key, _, rest = line.partition(":")
+                    parts = rest.split()
+                    if parts:
+                        out[key] = int(parts[0])
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def _difference_mb(meminfo: dict, total: str, free: str) -> "int | None":
+    a, b = meminfo.get(total), meminfo.get(free)
+    return _kb_to_mb(a - b) if isinstance(a, int) and isinstance(b, int) else None
+
+
+# Where VS Code's own binaries and its extensions' binaries live: the snap, the
+# deb, and the per-user extensions folder. Its renderers, extension hosts, file
+# watcher and language servers run from the first two; Claude Code, cpptools and
+# the Python environment tool run from the third.
+_VSCODE_EXE_PREFIXES = ("/snap/code/", "/usr/share/code/",
+                        os.path.join(os.path.expanduser("~"), ".vscode", "extensions", ""))
+
+
+def _vscode_anon_mb() -> "int | None":
+    """Anonymous memory of every process running a VS Code or extension binary, in MB.
+
+    Anonymous, not RSS or PSS: it is what closing VS Code gives back to
+    MemAvailable, so it reads against `sys_used_mb` (MemTotal - MemAvailable).
+    Its file-backed pages only move to the page cache. On 2026-12-19, with three
+    windows open, it was 2.5 GB of a 4.7 GB RSS sum. PSS would count the same
+    thing plus file pages, but reading smaps_rollup for 32 processes took
+    113-154 ms on the tick loop; /proc/<pid>/status takes 2-4 ms.
+
+    0 means VS Code was not running. None means /proc could not be read.
+    """
+    try:
+        entries = os.listdir(_PROC)
+    except OSError:
+        return None
+    total_kb = 0
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            if not os.readlink(f"{_PROC}/{entry}/exe").startswith(_VSCODE_EXE_PREFIXES):
+                continue
+        except OSError:
+            continue
+        total_kb += _read_proc_status(entry).get("RssAnon", 0)
+    return _kb_to_mb(total_kb)
 
 
 class ResourceSampler:
@@ -272,23 +335,6 @@ class ResourceSampler:
         return found
 
     # -- probes -------------------------------------------------------------
-
-    def _system_swap_mb(self) -> "int | None":
-        try:
-            total = free = None
-            with open(f"{_PROC}/meminfo", "r", errors="replace") as fh:
-                for line in fh:
-                    if line.startswith("SwapTotal:"):
-                        total = int(line.split()[1])
-                    elif line.startswith("SwapFree:"):
-                        free = int(line.split()[1])
-                    if total is not None and free is not None:
-                        break
-            if total is not None and free is not None:
-                return _kb_to_mb(total - free)
-        except (OSError, ValueError, IndexError):
-            pass
-        return None
 
     def _fd_count(self) -> "int | None":
         try:
@@ -395,8 +441,13 @@ class ResourceSampler:
             "mi_use": mi_use, "mi_free": mi_free,
             "threads": threading.active_count(), "game_rss": game_rss,
             "game_swap": game_swap, "ocr_med": med,
-            "sys_swap": self._system_swap_mb(),
         }
+        meminfo = _read_meminfo()
+        obs["sys_swap"] = _difference_mb(meminfo, "SwapTotal", "SwapFree")
+        # Everything on the machine that cannot be reclaimed, the same measure
+        # `free` calls used (2026-12-19: VS Code's memory, ADR 244).
+        obs["sys_used"] = _difference_mb(meminfo, "MemTotal", "MemAvailable")
+        obs["vscode_anon"] = _vscode_anon_mb()
         _la = read_loadavg()                      # ADR 095
         obs["load1"], obs["load5"], obs["load15"] = _la if _la else (None, None, None)
         if self._first is None:
@@ -429,7 +480,8 @@ class ResourceSampler:
             f"ocr_med={_fmt(med, '.2f')} ocr_p95={_fmt(p95, '.2f')} n_ocr={n_ocr} "
             f"pool_depth={_fmt(depth)} "
             f"game_rss_mb={_fmt(game_rss)} d_game_rss={_delta('game_rss')} "
-            f"game_swap_mb={_fmt(game_swap)} sys_swap_mb={_fmt(obs['sys_swap'])}"
+            f"game_swap_mb={_fmt(game_swap)} sys_swap_mb={_fmt(obs['sys_swap'])} "
+            f"sys_used_mb={_fmt(obs['sys_used'])} vscode_anon_mb={_fmt(obs['vscode_anon'])}"
             f" load={_fmt(obs['load1'])}/{_fmt(obs['load5'])}/{_fmt(obs['load15'])}"
         )
         logger.info(line)
@@ -495,7 +547,7 @@ class ResourceSampler:
                 f"  game    rss {_span('game_rss', 'MB')}"
                 + (f"  rate={game_rate:+.0f} MB/h" if game_rate is not None else ""),
                 f"  threads {_span('threads')}   fds {_span('fds')}"
-                f"   sys_swap {_span('sys_swap', 'MB')}",
+                f"   sys_swap {_span('sys_swap', 'MB')}   sys_used {_span('sys_used', 'MB')}",
                 f"  ocr_med {ocr_txt}",
                 f"  VERDICT: {verdict}",
             ]

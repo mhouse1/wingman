@@ -294,6 +294,16 @@ interval read `XKey[:3]: 137 KeyPress events ... wingman pressed 111` (a listene
 typed into the game window at 17:21:39 took over: `maneuver key 'enter' pressed - entering
 GAME_BATTLE_MANUAL (manual takeover) [source=':3' (nested, game focused) mods=none]`.
 
+**Start-up probe (2026-12-14, [Anomaly 024](../anomaly/024-the-game-windows-key-listener-was-deaf-from-session-start.md)):**
+the watchdog judges only an interval in which wingman pressed keys, so a listener deaf from its start
+stayed deaf through the lobby and matchmaking. Six sessions from 2026-12-10 to 2026-12-13 were deaf
+for 1 to 4 minutes each. Each new recording on the injection display is now tested once it starts.
+Wingman presses and releases the highest keycode with no keysym bound (248 on `:3`), which types
+nothing and maps to no game key. A recording that hears no key within 2 s is restarted the same way as
+the watchdog's restart. After three misses in a row, the probe gives the listener up to the watchdog for
+the session. The operator's display is never probed. Check: `XKey[:3]: heard its probe key` at each
+session start.
+
 ## Reapplying this design
 
 A checklist, ordered so that the cheapest disqualifying question comes first.

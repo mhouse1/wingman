@@ -150,3 +150,91 @@ which also explains the first version's `S €0 RE` and `KD A` steps at each rou
 (the anchored total and lines in D2) reads all six crops right: `+50 ASSIST`, `+150 DESTROYED`,
 `+250 DESTROYED`, and no total for the other three. Those crops are now real-OCR tests
 (`tests/fixtures/score_popup_*.png`).
+
+### The third version live (09:15 to 15:18, the operator's sessions, 57 rounds read)
+
+The anchored version (D2) flew in every session from 09:15, the first of them before its full gate. That
+gate run was cut short at 69%. Against each round's scoreboard (measured, `popup_validate.py` over
+`logs/wingman_20261213_092656.log` to `150146.log` and the 15:02 `wingman.log`):
+
+| Check | Result | Bar |
+|-------|--------|-----|
+| Validation 1, kills | 63 `DESTROYED` steps for 87 kills (72%) | within 10%: not met |
+| Validation 1, per round | within one kill in 53 of 57 rounds (93%) | 80%: met |
+| Assists | 37 `ASSIST` steps for 61 assists | – |
+| Validation 3, kinds | `CAPTURED` 5, `HOLDING` 11, `DEFENDED` 9, `DESTROYED` 63, `ASSIST` 37 | each seen: met |
+| Validation 3, no kind | 40 of 165 steps (24%) | under 10%: not met |
+
+The saved crops show why. A kill's bonus lines carry a medal icon, so a kill's stack is looser than the
+November lines: `Avenger`, `Revenge` and `DESTROYED Bloodline` started 0.053 to 0.055 apart, 0.031 to
+0.034 between lines. The 0.025 gap cut the stack after its first line, so the `DESTROYED` under a bonus
+went unread. `Avenger` itself (four steps) was not a known bonus, and `Suppression Assist` (nine) is an
+assist the first-word match missed. `Wild Goose` (ten steps, +50 to +310), `Missile Evader` (five),
+`Target Secured`, `Wingman` and `Net Master` come with no kill line, and what they score for is not known.
+
+So the fourth version (15:25):
+
+- joins lines up to 0.04 apart (the fuel line came 0.045 or more under the last line);
+- takes lines only below the total's middle (a plus misread as a `7` beside `110` had joined);
+- adds `AVENGER` to the kill bonuses;
+- counts a stack with no kill and no objective as `ASSIST` when a line has a word that reads `ASSIST`.
+
+Read again offline, one crop per step, the 171 saved crops change in 25 places, 23 of them right: 8
+`DEFENDED` stacks hold a kill under the objective line (`DEFENDED Point B | DESTROYED XJec`), 4 `Avenger`
+stacks and 1 `ASSIST` stack carry `DESTROYED`, and 12 unnamed steps are assists. The other 2 are single
+crops whose `ASSIST` line read at 0.07 and 0.03 confidence; live, the label came from the step's other
+read. On these crops 76 of the 87 kills are named (87%). A kill made while defending now logs as
+`DESTROYED` only, and its label keeps the `DEFENDED` line.
+
+**Validation 2** (median `Parallel OCR Timings` total in `GAME_BATTLE`, sampled lines, measured): 0.64 s
+and 0.61 s in the two sessions before the reader (06:13, 06:34); 0.73 s in the 30-round session from 10:29
+with the reader, 0.66 s, and 0.85 s in the 13:33 and 14:10 sessions. The 09:15 session (1.15 s) overlapped
+the cut-short test run. The cleanest pair is 14% to 20% slower, against a bar of 10%. Jet, map and the
+after-session airspace rebuild differ between them too, so the difference is not yet attributed. Not met.
+
+The fourth version's gate passed at 15:44 (5,743 tests). Its first session is `make r3` (acct3) from
+15:44:25, wingman pid 1610775. Validation 1 and 3 are judged again on its rounds.
+
+Its six rounds (15:46 to 16:19, F-5 Tiger, measured): the 2 kills on the scoreboard were 2 `DESTROYED`
+steps, 3 of the 4 assists were `ASSIST` steps, and no step lacked a kind. One assist sat under a `DEFENDED
+Point B` line and logged as `DEFENDED`, and one was not read. One `Suppression Assist` step came in a round
+with no assist on the scoreboard, so a suppression assist may not be a scoreboard assist (one round). The
+session ended at 16:19:37 when the operator started `make r3`. Their session, from 16:19:44, runs the same
+version.
+
+### The fourth version over 25 rounds (15:46 to 19:05, three sessions, measured)
+
+The operator's `make r3` (16:19 to 18:12, 17 scored rounds), `make r2` (18:12 to 18:57, 7) and `make r`
+(18:57 to 19:07, 1), read by `popup_validate.py`:
+
+| Measure | Result | Bar |
+|---|---|---|
+| Kills named as `DESTROYED` | 38 of 52 (73%) | Not met: the offline replay's 87% did not hold live |
+| Rounds within one kill of the scoreboard | 21 of 25 (84%) | Met |
+| Assists named as `ASSIST` | 30 of 41 | |
+| Steps with no kind | 9 of 104 (9%): 4 `Wild Goose`, an `F-14`-style label (`1,0km`), a `Spooked` and three misreads | Down from 24% |
+
+**The total is the life's running score, not the event's** (measured on the saved crops). In the Su-30
+round of 18:31 the totals ran +50, +200, +300, +400, +755, +880 over 4 minutes with no death, and +880 was
+the round's score. They start again after a death (the 18:38 round: 185, 285, a death, 50, a death,
+445). Over the steps logged since 15:00, the total fell between 35 of 47 pairs of consecutive steps with a
+death card between them, and rose between 79 of 84 pairs with none. A rise across a death does not show
+the total carried over: a new life's first event can outscore the old total (19:52:54, `+235 CAPTURED`,
+the round's whole score, 28 s after the round's second death). Each popup shows the life's total over the newest event's lines. The tracker starts a new streak
+after `gap_s` with no popup and takes the whole total as the step, so the logged step is too large
+(`+880 DESTROYED` was a kill of about +125). Kinds and times are right; `SCOREPOPS:` point sums are not.
+
+**Where kills go missing.** The misses sit in rounds of several kills: 6 kills read as 2 (18:38), 5 as 3
+(18:31), 3 as 1 (18:26). A burst of kills shows one popup whose lines are the last kill's
+(`Triple Kill | DESTROYED notTdog`, 445 after a death 27 s before). The reader confirms a total on two
+reads a second apart, and a burst changes the total faster than that. Counting a burst by its bonus name
+(`Double Kill`, `Triple Kill`) would recover some of them. It is not built: the launch analysis
+(Design 022 Phase 7) measures whether a launch was followed by a kill, and for that a burst counts once
+whatever its size.
+
+**A session with no takeover** (`make r2`, acct2, Su-30 Strike Flanker, 19:40 to 22:39, 30 rounds,
+measured): 68 of 78 kills named (87%), within one kill in 28 of 30 rounds (93%), 30 of 41 assists, 13 steps
+with no kind (mostly misread `HOLDING Point` lines and totals with no lines). Wingman alone makes fewer
+bursts of kills than the operator, and here the reader named as many kills as the offline replay said it
+would. The 25 rounds before it, with 4 taken over and the operator's bursts, read 73%.
+

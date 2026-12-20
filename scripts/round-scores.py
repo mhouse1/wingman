@@ -108,10 +108,11 @@ _SUMMARY = "RESOURCE SUMMARY"
 _VERDICT = "VERDICT: "
 _TRIM_RE = re.compile(r"STANDBY: malloc_trim released (\d+) MB")
 # The sample figures the dashboard keeps, by their name on the line; `load` is
-# split into its three averages.
+# split into its three averages. A line from before a figure was logged gives NULL.
 RESOURCE_FIGURES = ("rss_mb", "anon_mb", "mi_use_mb", "mi_free_mb", "shmem_mb", "peak_rss_mb",
                     "swap_mb", "threads", "fds", "ocr_med", "ocr_p95", "n_ocr", "pool_depth",
-                    "game_rss_mb", "game_swap_mb", "sys_swap_mb", "load1", "load5", "load15")
+                    "game_rss_mb", "game_swap_mb", "sys_swap_mb", "load1", "load5", "load15",
+                    "sys_used_mb", "vscode_anon_mb")
 _FLOAT_FIGURES = {"ocr_med", "ocr_p95", "load1", "load5", "load15"}
 RESOURCE_COLUMNS = ("session_start", "elapsed_s", "at") + RESOURCE_FIGURES
 SESSION_COLUMNS = ("session_start", "run_id", "verdict", "trim_released_mb", "complete", "tags")
@@ -201,7 +202,7 @@ MAIN_ACCOUNT = "main"
 # prefix, not the make target, so this holds on both sides of the Makefile's swap
 # of r and r1. The numbers do not line up: acct1 is mobius0, the main prefix mobius1.
 ACCOUNT_NAMES = {"acct1": "mobius0", MAIN_ACCOUNT: "mobius1", "acct2": "mobius2",
-                 "acct3": "mobius3"}
+                 "acct3": "mobius3", "acct4": "mobius4"}
 
 # The pilot of a session whose log names no run_id: it ended before its run file,
 # and it started before PerformanceTracker named the run_id at the start

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Wingman R2
+GenericName=Wingman launcher
+Comment=Launch Wingman R2. Only one Wingman instance can run at a time.
+Exec=wingman-desktop-launcher.sh r2
+TryExec=wingman-desktop-launcher.sh
+Path=.
+Icon=org.wingman.WingmanR2
+Terminal=false
+Categories=Game;
+StartupNotify=false

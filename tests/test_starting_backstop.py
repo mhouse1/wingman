@@ -101,13 +101,13 @@ def test_nothing_fires_before_the_fsm_reports_a_starting_entry():
     assert fake.triggers == []
 
 
-@pytest.mark.parametrize("signal, limit", [("hud", 150.0), ("good_luck", 163.0)])
+@pytest.mark.parametrize("signal, limit", [("hud", 240.0), ("good_luck", 253.0)])
 def test_the_limit_is_the_loops_own(signal, limit):
     """`starting_max_wait_s`, plus the Good-Luck wait when that loop runs: the wait
-    can start just inside the limit (config: 150 s and 13 s)."""
+    can start just inside the limit (config: 240 s and 13 s)."""
     cfg = _config()
     cfg["mission"]["starting_signal"] = signal
-    assert cfg["mission"]["starting_max_wait_s"] == 150.0
+    assert cfg["mission"]["starting_max_wait_s"] == 240.0
     assert cfg["mission"]["good_luck_wait_s"] == 13.0
     fake = _Analyzer()
     backstop = StartingBackstop.from_config(fake, cfg)

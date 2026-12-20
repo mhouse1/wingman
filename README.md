@@ -160,6 +160,13 @@ uv sync --all-groups
 make r      # launches MetalStorm (Linux) and runs Wingman; logs to wingman.log
 ```
 
+On GNOME, `make install-launchers` adds Wingman R, R1, R2, R3, and R4 launchers to
+the applications menu and desktop, and pins them to the dash. They run the
+corresponding `make r` targets; only one Wingman instance may run at a time,
+and launching another icon while one is active is refused before it can start
+another game. The launchers run without a terminal.
+Remove the launchers with `make uninstall-launchers`.
+
 The game runs on its own nested display, so you can keep using the computer.
 Press Enter in the game window to fly it yourself; `ctrl+alt+z` finishes the
 round and exits. Every key is under [Runtime Hotkeys](#runtime-hotkeys).

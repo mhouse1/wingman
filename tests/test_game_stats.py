@@ -139,7 +139,8 @@ def test_an_unreadable_prefix_warns_once_and_never_raises(tmp_path, caplog):
     ("r", "Metalstorm-acct1", "acct1"),
     ("r1", "Metalstorm", None),
     ("r2", "Metalstorm-acct2", "acct2"),
-    ("r3", "Metalstorm-acct3", "acct3")])
+    ("r3", "Metalstorm-acct3", "acct3"),
+    ("r4", "Metalstorm-acct4", "acct4")])
 def test_the_run_targets_tell_wingman_the_accounts_prefix(target, prefix, tag):
     """A target's WINE_PREFIX is target-specific; it has to reach r's recipe, the
     one that logs to wingman.log. The tag and the prefix belong together: the
@@ -152,7 +153,7 @@ def test_the_run_targets_tell_wingman_the_accounts_prefix(target, prefix, tag):
     assert "--log-file wingman.log" in run[0]
     assert 'WINGMAN_WINE_PREFIX="' in run[0]
     assert Path(run[0].split('WINGMAN_WINE_PREFIX="')[1].split('"')[0]).name == prefix
-    # r2 and r3 add their tag after r's own, and the last one wins in the shell.
+    # r2 to r4 add their tag after r's own, and the last one wins in the shell.
     tags = [word.split("=")[1] for word in run[0].split() if word.startswith("WINGMAN_ACCOUNT=")]
     assert (tags[-1] if tags else None) == tag
 

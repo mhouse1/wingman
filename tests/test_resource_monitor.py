@@ -52,8 +52,73 @@ def test_line_carries_every_diagnostic_field():
     assert line is not None
     for field in ("elapsed=", "rss_mb=", "swap_mb=", "threads=", "fds=",
                   "gc=(", "ocr_med=", "ocr_p95=", "n_ocr=",
-                  "game_rss_mb=", "game_swap_mb=", "sys_swap_mb="):
+                  "game_rss_mb=", "game_swap_mb=", "sys_swap_mb=",
+                  "sys_used_mb=", "vscode_anon_mb="):
         assert field in line, f"missing diagnostic field {field!r}: {line}"
+
+
+def _fake_proc(tmp_path, processes, meminfo=None):
+    """A /proc with meminfo and one folder per (pid, exe target, RssAnon kB)."""
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    (proc / "meminfo").write_text(meminfo or (
+        "MemTotal:       31506136 kB\nMemFree:          735000 kB\n"
+        "MemAvailable:   17230548 kB\nSwapTotal:      25165820 kB\n"
+        "SwapFree:       23685064 kB\n"), encoding="utf-8")
+    (proc / "loadavg").write_text("1.0 2.0 3.0 1/100 1\n", encoding="utf-8")
+    for pid, exe, anon_kb in processes:
+        folder = proc / str(pid)
+        folder.mkdir()
+        (folder / "exe").symlink_to(exe)   # dangling is fine: only readlink is used
+        (folder / "comm").write_text(exe.rsplit("/", 1)[-1] + "\n", encoding="utf-8")
+        (folder / "status").write_text(f"VmRSS:\t{anon_kb * 2} kB\nRssAnon:\t{anon_kb} kB\n",
+                                       encoding="utf-8")
+    return proc
+
+
+def _field(line, name):
+    return [tok for tok in line.split() if tok.startswith(name + "=")][0].split("=", 1)[1]
+
+
+def test_system_used_is_memtotal_less_memavailable(tmp_path, monkeypatch):
+    """2026-12-19 (ADR 244): the machine's memory in use, as `free` counts it."""
+    import wingman.resource_monitor as rm
+    monkeypatch.setattr(rm, "_PROC", str(_fake_proc(tmp_path, [])))
+    line = ResourceSampler({"interval_s": 1.0}, clock=_Clock()).maybe_sample()
+    assert _field(line, "sys_used_mb") == str((31506136 - 17230548) // 1024)
+    assert _field(line, "sys_swap_mb") == str((25165820 - 23685064) // 1024)
+
+
+def test_vscode_memory_sums_its_own_and_its_extensions_binaries_only(tmp_path, monkeypatch):
+    """The snap's renderers and an extension's binary count; wingman's python and
+    the game, which a VS Code terminal may have started, do not."""
+    import wingman.resource_monitor as rm
+    monkeypatch.setattr(rm, "_VSCODE_EXE_PREFIXES",
+                        ("/snap/code/", "/usr/share/code/", "/home/op/.vscode/extensions/"))
+    proc = _fake_proc(tmp_path, [
+        (101, "/snap/code/286/usr/share/code/code", 512 * 1024),
+        (102, "/snap/code/286/usr/share/code/code", 256 * 1024),
+        (103, "/home/op/.vscode/extensions/anthropic.claude-code-2/claude", 128 * 1024),
+        (104, "/home/op/wingman/.venv/bin/python3", 3000 * 1024),
+        (105, "/home/op/proton/files/bin/wine64-preloader", 2000 * 1024),
+    ])
+    monkeypatch.setattr(rm, "_PROC", str(proc))
+    line = ResourceSampler({"interval_s": 1.0}, clock=_Clock()).maybe_sample()
+    assert _field(line, "vscode_anon_mb") == "896"
+
+
+def test_vscode_closed_reads_zero_not_na(tmp_path, monkeypatch):
+    """0 marks a session run without VS Code; n/a is kept for a /proc that
+    could not be read."""
+    import wingman.resource_monitor as rm
+    proc = _fake_proc(tmp_path, [(104, "/home/op/wingman/.venv/bin/python3", 3000 * 1024)])
+    monkeypatch.setattr(rm, "_PROC", str(proc))
+    line = ResourceSampler({"interval_s": 1.0}, clock=_Clock()).maybe_sample()
+    assert _field(line, "vscode_anon_mb") == "0"
+    monkeypatch.setattr(rm, "_PROC", str(tmp_path / "no-proc"))
+    line = ResourceSampler({"interval_s": 1.0}, clock=_Clock()).maybe_sample()
+    assert _field(line, "vscode_anon_mb") == "n/a"
+    assert _field(line, "sys_used_mb") == "n/a"
 
 
 def test_disabled_sampler_emits_nothing():

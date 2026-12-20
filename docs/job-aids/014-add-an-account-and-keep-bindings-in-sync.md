@@ -9,7 +9,7 @@
 Wingman can fly more than one MetalStorm account on the same machine, one at a
 time. Each account is a separate Wine prefix. This job aid covers two tasks:
 
-- adding another account, so that `make g2` and `make r2` (or `g3`, `r3`, …) work
+- adding another account, so that `make g2` and `make r2` (or `g3`, `r4`, …) work
 - keeping every account on the same key bindings and game settings
 
 It replaces the bootstrap steps in
@@ -18,12 +18,17 @@ copy the main prefix. Do not copy it; see [Why not copy the main prefix](#why-no
 
 ## How it fits together
 
-| Targets                 | Prefix under `~/Games/Heroic/Prefixes/` | Run tag |
-|-------------------------|------------------------------------------|---------|
-| `make g`, `make r`      | `Metalstorm` (the main prefix)           | none    |
-| `make g1`, `make r1`    | `Metalstorm-acct1`                       | `acct1` |
-| `make g2`, `make r2`    | `Metalstorm-acct2`                       | `acct2` |
-| `make g3`, `make r3`    | `Metalstorm-acct3`                       | `acct3` |
+| Targets                 | Pilot   | Prefix under `~/Games/Heroic/Prefixes/` | Run tag |
+|-------------------------|---------|------------------------------------------|---------|
+| `make g`, `make r`      | MOBIUS0 | `Metalstorm-acct1`                       | `acct1` |
+| `make g1`, `make r1`    | MOBIUS1 | `Metalstorm` (the main prefix)           | none    |
+| `make g2`, `make r2`    | MOBIUS2 | `Metalstorm-acct2`                       | `acct2` |
+| `make g3`, `make r3`    | MOBIUS3 | `Metalstorm-acct3`                       | `acct3` |
+| `make g4`, `make r4`    | MOBIUS4 | `Metalstorm-acct4`                       | `acct4` |
+
+The target's number is the pilot's call-sign number (operator, 2026-10-31), so
+`r` flies acct1 and `r1` flies the main prefix. The dashboard names a session's
+pilot from its run tag (`ACCOUNT_NAMES` in `scripts/round-scores.py`).
 
 - `gN` launches the game only. `rN` launches the game and Wingman, logging to
   `wingman.log`.
@@ -35,8 +40,8 @@ copy the main prefix. Do not copy it; see [Why not copy the main prefix](#why-no
 
 ## Add an account
 
-The Makefile already has targets for acct1, acct2 and acct3. For a fourth
-account, first do [Add targets for another account](#add-targets-for-another-account).
+The Makefile already has targets for acct1 to acct4. For a fifth account,
+first do [Add targets for another account](#add-targets-for-another-account).
 
 The steps below use acct2. Replace the number for another account.
 
@@ -46,8 +51,11 @@ The steps below use acct2. Replace the number for another account.
 make g WINE_PREFIX=$HOME/Games/Heroic/Prefixes/Metalstorm-acct2
 ```
 
-`make g2` cannot do this step. It stops at `ERROR: no user.reg under …` because
-the prefix does not exist yet.
+`make g2` cannot do this step. It stops at `ERROR: … does not exist yet` because
+the prefix has not been built. `make r2` stops at the same line.
+
+**This launch stops any game that is running**, including a Wingman session
+flying another account. Wait for that session to end, or end it first.
 
 Expect these two things, both normal on this first launch:
 
@@ -155,7 +163,8 @@ copy the backup over `user.reg`.
 4. Waits up to 20 seconds for that prefix's wineserver to exit, then copies the
    settings from the main prefix.
 5. Launches the game in the account prefix.
-6. `rN` only: starts Wingman with `WINGMAN_ACCOUNT=acctN`.
+6. `rN` only: starts Wingman with the prefix's run tag (`WINGMAN_ACCOUNT=acctN`;
+   `r1`, the main prefix, has none).
 
 Step 4 comes after step 3 for a reason. wineserver keeps the registry in memory
 and writes the whole file back when it saves, so a copy made while the game is
@@ -165,7 +174,8 @@ up is lost. That is how acct2 first came up without bindings on 2026-10-11.
 
 | What you see | Cause | What to do |
 |---|---|---|
-| `ERROR: no user.reg under …` from `make gN` | The prefix has not been built | Do Step 1 |
+| `ERROR: … does not exist yet` from `make gN` or `make rN` | The prefix has not been built | Do Step 1 |
+| `ERROR: no user.reg under …` from `make gN` | The prefix folder exists but Proton never finished building it | Delete the empty folder, then do Step 1 |
 | `settings sync skipped: … is in use` | wineserver was still running 20 seconds after the old game was stopped. The game launched without the copy | Quit the game from inside, then launch again |
 | `settings sync skipped: target prefix has no Starform/Metalstorm key` | The game has never started in this prefix | Nothing. The next launch copies |
 | `ERROR: … is in use — quit the game first` from `make sync-settings-N` | That account's game is running | Quit the game, then run it again |
@@ -175,27 +185,38 @@ up is lost. That is how acct2 first came up without bindings on 2026-10-11.
 
 ## Add targets for another account
 
-Add these to the Makefile beside the acct1, acct2 and acct3 lines. Recipe lines start
-with a tab.
+Add these to the Makefile beside the acct1 to acct4 lines. Recipe lines start
+with a tab. The example is acct5.
 
 ```make
-ACCT4_PREFIX ?= $(HOME)/Games/Heroic/Prefixes/Metalstorm-acct4
+ACCT5_PREFIX ?= $(HOME)/Games/Heroic/Prefixes/Metalstorm-acct5
 
-sync-settings-4:
+sync-settings-5:
 	@$(PYTHON_RUN) scripts/sync-metalstorm-settings.py \
-	  "$(SETTINGS_SRC_PREFIX)" "$(ACCT4_PREFIX)" $(DRY)
+	  "$(SETTINGS_SRC_PREFIX)" "$(ACCT5_PREFIX)" $(DRY)
 
-g4: WINE_PREFIX := $(ACCT4_PREFIX)
-g4: ensure-virtual-desktop g
+g5: WINE_PREFIX := $(ACCT5_PREFIX)
+g5: ensure-virtual-desktop g
 
-r4: WINE_PREFIX := $(ACCT4_PREFIX)
-r4: WINGMAN_ENV += WINGMAN_ACCOUNT=acct4
-r4: ensure-virtual-desktop rd
+r5: WINE_PREFIX := $(ACCT5_PREFIX)
+r5: WINGMAN_ENV += WINGMAN_ACCOUNT=acct5
+r5: ensure-virtual-desktop r
 ```
 
-Also add `g4 r4 sync-settings-4` to the `.PHONY` line that lists `g1 g2 g3 r1 r2 r3`.
-Check the result with `make -n r4`: the `WINEPREFIX=` in the launch line must
-name the acct4 prefix, and the last line must carry `WINGMAN_ACCOUNT=acct4`.
+Also:
+
+- add `g5 r5 sync-settings-5` to the `.PHONY` line that lists `g1 … r4`
+- add a `r5, g5  MOBIUS5  Metalstorm-acct5  tag acct5` row to the table in the
+  Makefile's "Per-account run targets" comment
+- add `"acct5": "mobius5"` to `ACCOUNT_NAMES` in `scripts/round-scores.py`, so
+  the dashboard names the pilot
+- add an `("r5", "Metalstorm-acct5", "acct5")` case to
+  `test_the_run_targets_tell_wingman_the_accounts_prefix` in
+  `tests/test_game_stats.py`
+
+Check the result with `make -n r5`: the wingman line must carry
+`WINGMAN_WINE_PREFIX="…/Metalstorm-acct5"` and end its `WINGMAN_ACCOUNT=` words
+with `acct5`.
 
 ## Why not copy the main prefix
 

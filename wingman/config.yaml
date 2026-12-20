@@ -609,6 +609,23 @@ score_popup:
   # Each step's crop, kept under the capture budget, to check the crop's depth and
   # the labels against real popups ("" saves none).
   audit_dir: test_screenshots/score_popup
+# ADR 240 (Design 022 low flight, step 1; Design 020 Phase 2): the aircraft's state
+# on every new picture, in shadow. Position is the last minimap fix carried at the
+# last speed_fixes fixes' speed along the compass heading read from each picture
+# (a heading carries for max_heading_age_s; past it, the fixes' track); altitude
+# and vertical rate are ADR 230's glyph fit; the turn rate is fitted over
+# turn_window_s of headings. A state older than max_carry_s since its fix is not
+# given. Each fix is scored against the state carried from the fix before and the
+# one before that, and against the terrain service's straight carry, as STATE:
+# lines and a FLIGHTSTATE: summary every log_every_s. Nothing steers on it.
+flight_state:
+  enabled: true
+  turn_window_s: 1.0
+  max_heading_age_s: 1.0
+  speed_fixes: 3
+  max_fix_gap_s: 3.0
+  max_carry_s: 4.0
+  log_every_s: 600
 # ADR 237 (Design 022 Phase 7, operator 2026-12-13: wingman is to beat the
 # operator's score): through each takeover on the nested display, the keys and
 # pointer buttons that go down and up are written to <dir>/<session>/input.csv,
@@ -616,10 +633,16 @@ score_popup:
 # Nothing is written outside a takeover; the capture budget never prunes <dir>.
 # poll_s: how often the key table is read during a takeover; a shorter tap can
 # be missed.
+# ADR 241: at the operator's press of a shot_keys key (the fire key), the whole
+# picture is saved lossless to <dir>/<session>/shots/<time>_<key>.png, at most
+# one a shot_gap_s, for wingman's own target readers to measure the launch
+# offline (range, aim). About 3 MB each; shots/ alone is under the capture budget.
 demonstration:
   enabled: true
   dir: test_screenshots/demonstrations
   poll_s: 0.02
+  shot_keys: [f]
+  shot_gap_s: 1.0
 # ADR 092: leak gate thresholds. `make leak-check` measures post-warm-up growth
 # from the archived RESOURCE lines. INSUFFICIENT is never a pass — short
 # sessions underread an accumulating defect roughly tenfold.
@@ -833,7 +856,17 @@ special_weapon: {enabled: true, sectors: 16, min_lit_sectors: 14, min_lit_when_c
     # less against every other glyph. Of 7,146 saved icon crops, each one that does not
     # show it lit scores 0.44 or less (the highest: a cooldown count over it) (ADR 239).
     loop_turn: {glyph: test_screenshots/special_weapon/glyphs/loop_turn.png,
-      trigger: hold_while_steering}},
+      trigger: hold_while_steering},
+    # Operator, 2026-12-15 (the F-5 Tiger, two red arrows over a white one): on the
+    # `v` screenshots of 04:18:31 and 04:19:26 "the special weapon should only
+    # activate when pursuing a target that is less than 3km away". Tapped on READY
+    # under unknown_trigger, 17 times from 04:07, one of them with a target read
+    # under 3 km. Pressed only while a pursuit's tracked nameplate reads under
+    # max_range_km (the gun's range reading, pursuit_mode.gun_range_max_age_s
+    # fresh). The glyph scores 1.00 on both screenshots and 0.21 or less against
+    # every other glyph (ADR 243).
+    twin_arrows: {glyph: test_screenshots/special_weapon/glyphs/twin_arrows.png,
+      trigger: pursuit_in_range, max_range_km: 3.0}},
   # ADR 186: an ability fired on its lead (trigger lead_aligned). The diamond is
   # searched within search_px of the crosshair (px at 1200 high), counts from
   # min_score (the four diamonds of 2026-11-17 scored 0.79-0.83, nothing else in
@@ -872,7 +905,7 @@ weapon:
       names: [Sidewinder, AIM-9, PL-8]
     radar:
       fire: tap
-      names: [Adder, R-77]
+      names: [Adder, R-77, AMRAAM, AIM-120]
 focus_guard: {enabled: true, ttl_s: 1.0, session_ttl_s: 5.0, on_unknown: inject}
 incoming_detection:
   incoming_template_matching_enabled: true
@@ -894,7 +927,7 @@ incoming_detection:
 # ends whatever this says; this setting governs the other takeover keys.
 mission: {manual_takeover: {persist_through_respawn: false},
   weapon_loop_interval: 1.0, no_missiles_consecutive_required: 2, no_missiles_abort_grace_s: 6.0,
-  starting_stalled_reclassify_after_s: 3.0, respawn_clear_stability_s: 1.5, starting_max_wait_s: 150.0,
+  starting_stalled_reclassify_after_s: 3.0, respawn_clear_stability_s: 1.5, starting_max_wait_s: 240.0,
   startup_stall_exit_after_s: 600.0,
   # ADR 189: hud launches the mission on health, speed and altitude read off the
   # HUD, with no key pressed. good_luck restores the loop that tapped 'u' (the Good
@@ -2853,7 +2886,11 @@ terrain_service:
   # ADR 214 Validation 5 (2026-12-10): off. Over 13 sessions (276 rounds, 2026-12-08 21:49 to
   # 2026-12-10 06:03) the escape scored 88 a round less than control within sessions (p 0.022,
   # two-sided); its 0.18 fewer crash deaths a round were not significant (p 0.135).
-  known_air: {share: 0.0}
+  # ADR 242 (shadow, 2026-12-14): on every fix, holding course over the way-out horizon is scored
+  # against the same known-good air and logged as LOWAIR: (known seconds, where it leaves known
+  # air, lowest height over the mesh). Joined offline to the chase's emergency climbs: does a
+  # climb that broke a chase start where the path ahead was known-good? Steers nothing.
+  known_air: {share: 0.0, shadow_hold: true}
   # The game's map names (MATCH:) to their data. ICEBOUND = arctic-3 and STORMBREAK =
   # seastacks are inferred from the minimaps; a wrong pairing shows as weak-match fixes.
   # Variants share their day geometry (measured: under 0.02% of cells differ); ICEBOUND

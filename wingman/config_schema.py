@@ -97,7 +97,8 @@ _STR_LIST = Leaf(types=(list,), item_types=(str,))
 # tuple (tests/test_aimed_ability.py checks), kept here so the schema stays numpy-free.
 SPECIAL_WEAPON_TRIGGERS = ("incoming", "low_flares", "low_fuel", "gun_heat", "ready",
                            "lead_aligned", "charged", "hold_to_empty", "hold_for",
-                           "hold_while_incoming", "hold_while_steering")
+                           "hold_while_incoming", "hold_while_steering",
+                           "pursuit_in_range")
 _NUM_LIST = Leaf(types=(list,), item_types=NUMBER)
 _HSV = Leaf(types=(list,), item_types=(int,), length=3)
 
@@ -136,6 +137,9 @@ _JET_PROFILE = Section(children={
         "lead": Leaf(types=(str,), choices=("green", "yellow")),
         # hold_for (ADR 207): how long `q` is held, in seconds.
         "hold_s": _num(0.1, 30),
+        # pursuit_in_range (ADR 243): the pursued target's range, in km, under which
+        # it is pressed.
+        "max_range_km": _num(0.1, 20),
     }, required=frozenset({"ability", "trigger"})),
     # Operator, 2026-11-16: the jet's auxiliary feature on `w` (was the wing
     # sweep), pressed once a life when the missile count reads `missiles_at` or
@@ -387,6 +391,9 @@ SCHEMA = Section(
                 "charge_at": _int(1),
                 # hold_for (ADR 207): how long `q` is held, in seconds.
                 "hold_s": _num(0.1, 30),
+                # pursuit_in_range (ADR 243): the pursued target's range, in km,
+                # under which it is pressed.
+                "max_range_km": _num(0.1, 20),
             }, required=frozenset({"glyph", "trigger"}))),
             # ADR 186: an ability fired on its lead diamond.
             "aimed": Section(children={
@@ -1695,6 +1702,9 @@ SCHEMA = Section(
                 "min_known_s": Leaf(types=NUMBER, minimum=0, maximum=10, default=1.0),
                 "hold_s": Leaf(types=NUMBER, minimum=0, maximum=10, default=4.0),
                 "golden_halfwidth_m": Leaf(types=NUMBER, minimum=0, maximum=1000, default=150.0),
+                # ADR 242 (shadow): on every fix, holding course over the way-out horizon scored
+                # against known-good air, logged as LOWAIR:. Steers nothing; false stops the line.
+                "shadow_hold": Leaf(types=(bool,), default=True),
             }),
         }),
 
@@ -1723,11 +1733,25 @@ SCHEMA = Section(
             "max_step": Leaf(types=(int,), minimum=1, default=1000),
             "audit_dir": Leaf(types=(str,), default=""),
         }),
+        # ADR 240 (Design 022 low flight, step 1): the state on every picture, shadow.
+        "flight_state": Section(children={
+            "enabled": Leaf(types=(bool,), default=False),
+            "turn_window_s": Leaf(types=NUMBER, minimum=0.2, default=1.0),
+            "max_heading_age_s": Leaf(types=NUMBER, minimum=0.1, default=1.0),
+            "speed_fixes": Leaf(types=(int,), minimum=2, default=3),
+            "max_fix_gap_s": Leaf(types=NUMBER, minimum=0.5, default=3.0),
+            "max_carry_s": Leaf(types=NUMBER, minimum=0.5, default=4.0),
+            "log_every_s": Leaf(types=NUMBER, minimum=1, default=600.0),
+        }),
         # ADR 237 (Design 022 Phase 7): the operator's keys through each takeover.
         "demonstration": Section(children={
             "enabled": Leaf(types=(bool,), default=False),
             "dir": Leaf(types=(str,), default="test_screenshots/demonstrations"),
             "poll_s": Leaf(types=NUMBER, minimum=0.005, default=0.02),
+            # ADR 241: the picture at the operator's press of these keys, at most
+            # one a shot_gap_s. None by default.
+            "shot_keys": Leaf(types=(list,), item_types=(str,), default=[]),
+            "shot_gap_s": Leaf(types=NUMBER, minimum=0.0, default=1.0),
         }),
         "session_cycle": Section(children={
             "enabled": Leaf(types=(bool,), default=False),
