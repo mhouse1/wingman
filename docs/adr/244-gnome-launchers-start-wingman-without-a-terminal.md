@@ -46,6 +46,48 @@ dash.
   existing favorites. `make uninstall-launchers` removes those entries and
   pins.
 
+## Files and Installation
+
+The launchers are checked in. Every file is named for its entry ID,
+`org.wingman.Wingman<TARGET>`, where `<TARGET>` is `R`, `R1`, `R2`, `R3`, or `R4`.
+
+| File | Purpose |
+|------|---------|
+| `examples/linux/org.wingman.Wingman*.desktop` | Desktop-entry templates, one per run target |
+| `examples/icon/org.wingman.Wingman*.svg` | Launcher icons |
+| `scripts/install-launchers.sh` | Installer, run by `make install-launchers` and `make uninstall-launchers` |
+| `scripts/wingman-desktop-launcher.sh` | Wrapper that holds the one-instance lock and runs the `make` target |
+
+The installer leaves the templates unchanged. It writes a copy of each entry
+whose `Exec=`, `TryExec=`, and `Path=` lines hold the absolute path of the
+checkout it was run from, and installs it to:
+
+- `~/.local/share/applications/` (honors `XDG_DATA_HOME`), for the entries
+- `~/.local/share/icons/hicolor/scalable/apps/`, for the icons
+- the Desktop folder (`xdg-user-dir DESKTOP`), as trusted shortcuts
+- the GNOME `org.gnome.shell favorite-apps` key, for the dash pins
+
+The launch lock is `~/.cache/wingman/desktop-launchers.lock`.
+
+To set up the launchers on another PC, such as Impulse:
+
+1. Clone the repository and run `uv sync --all-groups`. Check that `make r`
+   works from a terminal first.
+2. Run `make install-launchers` from the checkout. It needs `gio` for the
+   trusted Desktop shortcuts and GNOME's `gsettings` for the dash pins. It
+   stops with an error if either is missing. `desktop-file-validate` and
+   `gtk-update-icon-cache` are used if they are present.
+3. Re-run `make install-launchers` whenever the checkout moves or a template
+   changes, because the installed entries point at the checkout's path. A
+   reinstall waits about eight seconds (D2).
+4. `R1` to `R4` run `make r1` to `make r4`, which use the account prefixes
+   `ACCT1_PREFIX` to `ACCT4_PREFIX` (by default
+   `~/Games/Heroic/Prefixes/Metalstorm-acct<N>`). All five icons are always
+   installed, but each of `R1` to `R4` needs its account prefix on that PC.
+
+`make uninstall-launchers` removes the installed entries, icons, Desktop
+shortcuts, and dash pins. It leaves the checked-in files unchanged.
+
 ## Consequences
 
 - The operator can launch the desired account directly from the desktop or
