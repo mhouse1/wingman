@@ -11,6 +11,7 @@ import pytest
 from wingman.agreement_trial import AgreementTrial
 from wingman.closing_brake import ClosingBrake
 from wingman.golden_follow import GoldenFollowTrial
+from wingman.lead_aim import LeadAimTrial
 from wingman.lead_ring import RingAimTrial
 from wingman.pursuit_hold import PursuitHoldTrial
 from wingman.round_trial import RoundTrial, check_share, draw
@@ -65,6 +66,7 @@ def _subclasses(rng):
         (StartClimbTrial(0.5, rng=rng), ("skip", "climb")),
         (PursuitHoldTrial(0.5, rng=rng), ("hold", "evade")),
         (RingAimTrial(0.5, rng=rng), ("ring", "marker")),
+        (LeadAimTrial(0.5, rng=rng), ("lead", "marker")),
         (GoldenFollowTrial(0.5, rng=rng), ("follow", "control")),
         (ClosingBrake(0.5, 3.0, 100.0, 50.0, 2.0, 5.0, rng=rng), ("brake", "control")),
         (TurnBrake(0.5, 0.3, 0.1, 2.0, 1.0, 3.0, rng=rng), ("brake", "control")),
@@ -356,6 +358,7 @@ def test_each_trial_class_draws_the_arms_its_row_names(monkeypatch):
         "start_climb": StartClimbTrial(0.5, rng=rng),
         "hold_target": PursuitHoldTrial(0.5, rng=rng),
         "gun_aim": RingAimTrial(0.5, rng=rng),
+        "lead_aim": LeadAimTrial(0.5, rng=rng),
         "golden_follow": GoldenFollowTrial(0.5, rng=rng),
         "close_brake": ClosingBrake(0.5, 3.0, 100.0, 50.0, 2.0, 5.0, rng=rng),
         "turn_brake": TurnBrake(0.5, 0.3, 0.1, 2.0, 1.0, 3.0, rng=rng),

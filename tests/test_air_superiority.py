@@ -23,6 +23,7 @@ from wingman.air_superiority import (
 )
 from wingman.priority_target import find_priority_marker, find_priority_ring_icons
 from wingman.resupply import find_resupply_marker, find_resupply_ring_icons
+from tests.pin_ring import on_new_ring
 
 FIXTURES = Path(__file__).parent / "fixtures"
 # What the pursuit passes: the tracker's acquisition region.
@@ -120,7 +121,7 @@ def test_what_is_not_a_color_frame_has_no_control_point():
     ("airsup_pin_left.png", (728, 536), -170),
 ])
 def test_a_red_pin_on_the_ring_gives_the_direction(name, origin, angle):
-    icons = find_control_point_ring_icons(_frame((name, origin)))
+    icons = find_control_point_ring_icons(_frame((name, on_new_ring(name, origin))))
 
     assert len(icons) == 1
     assert icons[0].angle_deg == pytest.approx(angle, abs=2)
@@ -129,16 +130,18 @@ def test_a_red_pin_on_the_ring_gives_the_direction(name, origin, angle):
 def test_every_red_pin_on_the_ring_is_returned():
     """Two points the enemy holds, two pins: the icon law picks one and keeps
     to it."""
-    frame = _frame(("airsup_pin_lower_right.png", (1115, 653)),
-                   ("airsup_pin_below_beside_blue.png", (865, 763)))
+    frame = _frame(*((name, on_new_ring(name, origin)) for name, origin in (
+        ("airsup_pin_lower_right.png", (1115, 653)),
+        ("airsup_pin_below_beside_blue.png", (865, 763)))))
 
-    assert sorted(round(icon.angle_deg) for icon in find_control_point_ring_icons(frame)) == [
-        24, 108]
+    assert sorted(icon.angle_deg for icon in find_control_point_ring_icons(frame)) == [
+        pytest.approx(24, abs=2), pytest.approx(108, abs=2)]
 
 
 def test_a_blue_pin_is_not_a_point_to_take():
     """Blue is a point the own team holds (operator: "if the icons are red")."""
-    assert find_control_point_ring_icons(_frame(("airsup_pin_blue.png", (1129, 553)))) == []
+    name = "airsup_pin_blue.png"
+    assert find_control_point_ring_icons(_frame((name, on_new_ring(name, (1129, 553))))) == []
 
 
 @pytest.mark.parametrize("name, origin", [
@@ -148,17 +151,18 @@ def test_a_blue_pin_is_not_a_point_to_take():
 def test_a_pin_another_icon_covers_is_not_read(name, origin):
     """Known limit: the circle is no longer closed, or no longer its own
     component. The aircraft icon over it points the same way."""
-    assert find_control_point_ring_icons(_frame((name, origin))) == []
+    assert find_control_point_ring_icons(_frame((name, on_new_ring(name, origin)))) == []
 
 
 def test_a_red_pin_off_the_ring_is_not_a_direction():
     # The same crop 120 px further out: the pin's shape, not on the ring.
-    assert find_control_point_ring_icons(_frame(("airsup_pin_left.png", (608, 536)))) == []
+    left, top = on_new_ring("airsup_pin_left.png", (728, 536))
+    assert find_control_point_ring_icons(_frame(("airsup_pin_left.png", (left - 120, top)))) == []
 
 
 def test_control_points_are_neither_the_crown_nor_the_resupply_point():
     frame = _frame(("airsup_marker_mid.png", (804, 432)),
-                   ("airsup_pin_left.png", (728, 536)))
+                   ("airsup_pin_left.png", on_new_ring("airsup_pin_left.png", (728, 536))))
 
     assert find_priority_marker(frame, region_pct=ACQUISITION) is None
     assert find_priority_ring_icons(frame) == []
@@ -178,7 +182,7 @@ def test_control_points_are_neither_the_crown_nor_the_resupply_point():
     ("icon_ring_lower_right.png", (0, 0)),
 ])
 def test_the_yellow_objectives_and_the_red_aircraft_icons_are_not_control_points(name, origin):
-    frame = _frame((name, origin))
+    frame = _frame((name, on_new_ring(name, origin) if "_pin" in name else origin))
 
     assert find_control_point_marker(frame, region_pct=ACQUISITION) is None
     assert find_control_point_ring_icons(frame) == []

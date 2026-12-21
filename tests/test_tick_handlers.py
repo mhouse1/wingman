@@ -383,6 +383,12 @@ class _AmmoCtrlStub:
     def gun_aim_new_round(self):
         self.gun_aim_rounds += 1
 
+    # ADR 247: and the lead aim trial.
+    lead_aim_rounds = 0
+
+    def lead_aim_new_round(self):
+        self.lead_aim_rounds += 1
+
     # ADR 179: and the closing brake trial.
     closing_brake_rounds = 0
 
@@ -638,6 +644,7 @@ class TestRoundStarts:
         h.on_state_change(GameState.GAME_BATTLE, GameState.GAME_STARTING)
         assert c.agreement_rounds == 1           # ADR 172
         assert c.gun_aim_rounds == 1             # Design 021 Phase 3, the same
+        assert c.lead_aim_rounds == 1            # ADR 247, the same
         assert c.closing_brake_rounds == 1       # ADR 179, the same
 
     def test_moves_between_battle_states_stay_in_the_round(self):

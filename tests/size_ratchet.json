@@ -4,9 +4,9 @@
   "class_lines": 500,
   "functions": {
     "main.py:main": 2223,
-    "controller.py:Controller.pursue_and_engage": 1322,
-    "controller.py:Controller.__init__": 1238,
-    "controller.py:Controller.pursue_and_engage._run": 1213,
+    "controller.py:Controller.pursue_and_engage": 1323,
+    "controller.py:Controller.__init__": 1239,
+    "controller.py:Controller.pursue_and_engage._run": 1214,
     "controller.py:Controller._run_climb_hold": 689,
     "analyzer.py:GameStateAnalyzer._run_game_lobby_quick_scan": 583,
     "analyzer.py:GameStateAnalyzer.__init__": 580,
@@ -42,7 +42,7 @@
     "tick_handlers.py:WaitingFallbackHandler.tick": 121
   },
   "classes": {
-    "controller.py:Controller": 11646,
+    "controller.py:Controller": 11648,
     "analyzer.py:GameStateAnalyzer": 4778,
     "tick_handlers.py:BehaviorTreeHandler": 1357,
     "hud.py:HudRenderer": 1039,

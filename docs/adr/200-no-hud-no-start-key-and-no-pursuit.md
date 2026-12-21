@@ -12,10 +12,16 @@
    ignored. If there is no telemetry to ask (no analyzer, or its lock timed out),
    the press goes through.
 2. **D2: the pursuit stops with no HUD.** `pursue_and_engage` ends after
-   `pursuit_mode.no_hud_stop_s` (15 s) with no HUD altitude read, counted from the
-   later of the pursuit's start and the last read. It doesn't fall through to
+   `pursuit_mode.no_hud_stop_s` (15 s) with no plausible HUD speed or altitude
+   read (ADR 195's raw stamp, `hud_telemetry_age_s`), counted from the later of
+   the pursuit's start and the last read. It doesn't fall through to
    `eject_and_dive` and doesn't hand back to the mission, so nothing more is
    pressed. Its summary line says `end=no_hud`.
+
+   *Amended 2026-12-21.* D2 first read the filtered altitude. A misread above the
+   filter's cap clears that signal, which the stop took for "never read". It ended
+   39 live chases in 1,319 rounds
+   ([Anomaly 028](../anomaly/028-a-misread-altitude-ended-live-chases-as-no-hud.md)).
 
 Setting either key to 0 turns that check off.
 
@@ -68,3 +74,6 @@ stops the pursuit.
 - [ ] Live: a `u` typed in the party chat during matchmaking logs "no HUD altitude
       … ignored" and presses nothing.
 - [ ] Live: no `end=no_hud` pursuit summary in a real battle over at least 40 rounds.
+      Failed on the first D2: 39 in 1,319 rounds from 2026-12-14 to 12-21 (Anomaly 028).
+- [x] `test_a_cleared_altitude_with_the_hud_up_keeps_going`: a cleared filtered
+      altitude with a fresh raw read does not stop the pursuit (amended D2).

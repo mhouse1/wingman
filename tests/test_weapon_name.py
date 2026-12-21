@@ -89,7 +89,7 @@ def test_the_reader_holds_the_newest_name_until_it_is_stale(caplog):
     weapon = reader.selected()
     assert (weapon.cls, weapon.fire) == ("rocket", "hold_on_lead")
     assert caplog.text.count("Weapon selected:") == 2
-    assert "'LAU-3 Hydra Rocket Pod' -> rocket (hold_on_lead)" in caplog.text
+    assert "'LAU-3 Hydra Rocket Pod' -> rocket (hold_on_lead, short range)" in caplog.text
     t[0] += 6.5
     assert reader.selected() is None
 

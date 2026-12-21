@@ -45,6 +45,11 @@ SPECIAL_ABILITY = 'q'
 # taps it (ADR 189 made the HUD signal the default). It was also wingman's
 # mission start key until ADR 212 moved that hotkey to Home.
 GOOD_LUCK_EMOTE_KEY = 'u'
+# The game's "Moving to" emote (EMOTE1). ADR 245: tapped when the chase takes a
+# target, so the other players know where wingman is going. The top-row 1: the
+# saved bindings name numpad1, but an injected numpad 1 showed no emote in the
+# game, and the top-row 1 did (operator, 2026-12-20).
+MOVING_TO_EMOTE_KEY = '1'
 
 # --- Camera -----------------------------------------------------------------
 PADLOCK_CAMERA = 'p'
@@ -96,11 +101,11 @@ FINISH_ROUND_THEN_EXIT = 'z'    # finish the round, exit wingman at the lobby,
                                # then close MetalStorm (ADR 094). Press again
                                # to cancel a pending exit.
 # --- Available emotes in-game ----------------------------------------------
-# Not wired up. Kept for the emote support requested in Design 003; the
-# comments record the intended binding so the decision does not have to be
-# remade later.
+# Two are wired up (EMOTE1, EMOTE5). The rest are kept for the emote support
+# requested in Design 003; the comments record the intended binding so the
+# decision does not have to be remade later.
 #
-#   EMOTE1   Moving to       bind to numpad 1
+#   EMOTE1   Moving to       '1' (MOVING_TO_EMOTE_KEY, ADR 245)
 #   EMOTE2   Help!
 #   EMOTE3   Defend
 #   EMOTE4   Attack          bind to T — pairs with Design 003 target painting,

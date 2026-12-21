@@ -4,6 +4,10 @@
 |--------|------------|-----------------|
 | Draft  | 2026-12-03 | 1.10.0          |
 
+> **Cause found 2026-12-20:** [Anomaly 027](027-the-resupply-pin-moved-out-and-the-search-went-blind.md).
+> From about 2026-12-02 the game draws the resupply pin on a larger ring, and the pin detector
+> stopped reading it. The search circled with the pin on screen, so it had no direction to fly.
+
 ## Summary
 
 With every rack empty, the resupply search steers only by what is on screen. When the ring is close

@@ -8,7 +8,6 @@ import random
 import sys
 import threading
 import time
-from collections import deque
 from dataclasses import replace
 from pathlib import Path
 from typing import Callable, NamedTuple
@@ -41,10 +40,12 @@ from .round_trial import RoundTrial
 from .pursuit_goal import GoalInputs, PursuitGoalRecord, goal as _pursuit_goal
 from .golden_follow import FOLLOW, GoldenFollowTrial, PathAltitude, RingDescent
 from .start_climb import StartClimbTrial
-from .target_projection import TargetProjection
+from .lead_aim import TargetLead
 from .closing_brake import ClosingBrake
 from .turn_brake import TurnBrake
+from .moving_to_emote import MovingToEmote, hold_and_check
 from .target_range import TargetRangeReader
+from .weapon_range import WeaponRangeSwitch
 from .crop_region import CropCoords, crop_centre
 from .icon_steering import IconPoints, IconSteeringConfig, find_ring_icons
 from .jet_name import mission_for_jet, profile_for_jet
@@ -237,6 +238,7 @@ from .keybindings import (                                          # noqa: F401
     FIRE_ACTIVE_WEAPON,
     FIRE_MACHINE_GUN,
     GOOD_LUCK_EMOTE_KEY,
+    MOVING_TO_EMOTE_KEY,
     MISSION_J20_KEY,
     MISSION_ACS_KEY,
     NOSE_DOWN_KEY,
@@ -296,9 +298,57 @@ INJECTABLE_KEYS = (
     YAW_LEFT, AFTERBURNER_KEY, AIRBRAKE_KEY, AUXILIARY_FEATURE_KEY,
     DEPLOY_FLARES_KEY, FIRE_MACHINE_GUN, FIRE_ACTIVE_WEAPON,
     PADLOCK_CAMERA, SPECIAL_ABILITY, GOOD_LUCK_EMOTE_KEY,
-    SWITCH_WEAPON,
+    MOVING_TO_EMOTE_KEY, SWITCH_WEAPON,
     'escape',
 )
+
+
+def _tap_emote(ctrl: "Controller") -> None:
+    """ADR 245: press the "Moving to" emote for `ctrl`. Recorded as an intent. Unless
+    input is simulated, a thread of its own holds the key for hold_s through the
+    Actuator (whose veto refuses it in a takeover), looks for the bubble
+    check_after_s later and presses again without one, so the steering cycle
+    does not wait."""
+    ctrl._record_action_intent("key_tap", key=MOVING_TO_EMOTE_KEY, action="moving_to_emote")
+    if ctrl._simulate_os_input or not keyboard_module:
+        return
+    emote, capture = ctrl._moving_to_emote, ctrl._capture
+    threading.Thread(
+        target=hold_and_check, name="moving_to_emote", daemon=True,
+        args=(lambda: _actuator.press(MOVING_TO_EMOTE_KEY, "moving_to_emote", focus_gate=True),
+              lambda: _actuator.release(MOVING_TO_EMOTE_KEY, "moving_to_emote"),
+              emote.hold_s, capture.grab_from_thread if capture is not None else None,
+              emote.check_after_s, emote.retries)).start()
+
+
+def _emote_tick(ctrl: "Controller", goal: "str | None", resupply_marker=None,
+                priority_marker=None) -> None:
+    """ADR 245, every pursuit cycle, from the goal the pursuit steers by
+    (`pursuit_goal.goal`, the PURSUITGOAL line): an objective to mark is a
+    "target", the "resupply" marker or a "priority" (marked) objective; follow,
+    climb-out and search mark nothing. Also whether the tracker has forgotten
+    its target (ACQUIRING: a fresh lock comes next), and how far the objective
+    is from the crosshair: the tracker's marker for a target, else that goal's
+    marker (frame pixels). In a pursuit only the pursuit loop
+    updates the tracker, so its mode and observation are this cycle's. And the
+    range reader's count of switches to another aircraft (D15)."""
+    kind = goal if goal in ("target", "resupply", "priority") else None
+    point = resupply_marker if kind == "resupply" else priority_marker
+    tracker = ctrl._target_tracker
+    mode = getattr(getattr(tracker, "mode", None), "name", None)
+    ex = ey = None
+    if kind == "target":
+        last = getattr(tracker, "last_observation", None)
+        obs = (last() if callable(last) else None) or {}
+        ex, ey = obs.get("error_norm"), obs.get("error_norm_y")
+    elif kind is not None and point is not None:
+        half_w, half_h = ctrl.region[2] / 2.0, ctrl.region[3] / 2.0
+        ex, ey = (point.x - half_w) / half_w, (point.y - half_h) / half_h
+    aim = max(abs(ex), abs(ey)) if ex is not None and ey is not None else None
+    identity = getattr(ctrl._target_range, "identity", None)   # D15: a switch by range
+    ctrl._moving_to_emote.tick(kind, time.time(),
+                               forgot=mode in ("ACQUIRING", "SEARCHING"), aim=aim,
+                               switches=getattr(identity, "switches", None))
 
 # The steering axis each tracking key moves and its sign for wingman/hold_model.py:
 # +1 is the key that lowers a positive tracker error (target right of, or below,
@@ -1114,21 +1164,10 @@ class Controller:
         self._turn_brake_since = 0.0
         self._turn_brake_count = 0
         self._turn_brake_held_s = 0.0
-        # Design 021 Phase 5 (shadow): where the tracked target is going, from
-        # the marker's motion with the chase's own keys taken out. Logged and
-        # drawn on the HUD; nothing flies on it.
-        _tp = _pm.get("target_projection") or {}
-
-        def _tp_get(key):
-            return _tp.get(key, schema_default("pursuit_mode.target_projection." + key))
-        self._target_projection: "TargetProjection | None" = None
-        if self._target_range is not None and bool(_tp_get("enabled")):
-            self._target_projection = TargetProjection(
-                _tp_get("lead_s_per_km"), _tp_get("offset_px"), _tp_get("smooth_s"))
-        # Its misses against the game's own ring, px at 1200 high, for the
-        # shutdown line; the newest 5,000.
-        self._projection_misses: "deque[float]" = deque(maxlen=5000)
-        self._projection_logged_ts: "float | None" = None
+        self._moving_to_emote = MovingToEmote.from_pursuit_mode(_pm, lambda: _tap_emote(self))
+        # Design 021 Phase 5: where the tracked target is going, logged and drawn
+        # on the HUD; ADR 247's `lead` rounds steer on it (lead_aim.py).
+        self._target_lead = TargetLead.from_pursuit_mode(_pm, self._target_range is not None)
         # Design 021 Phase 3: in a share of rounds the chase steers the crosshair
         # onto the ring and fires while it is within fire_px of it.
         self._ring_aim_trial = RingAimTrial(
@@ -1208,11 +1247,11 @@ class Controller:
         self._ability_view: "AimView | None" = None
         self._ability_view_was = False
         self._ability_presses = 0
-        # mission_acs defers SWITCH_WEAPON until the selected weapon runs out
-        # (ADR 144 D4, 2026-09-24). The key is a toggle, so this many
-        # consecutive ammo==0 reads are required before pressing it. At the
-        # pursuit engage cycle (engage_interval_s, ~0.3 s), 3 is about one second. Named guess.
+        # SWITCH_WEAPON is a toggle, so a rack is switched away from only after this many
+        # consecutive ammo==0 reads (ADR 144 D4); at engage_interval_s (~0.3 s), 3 is about
+        # one second. Named guess. ADR 246: also for a far target on a short-range weapon.
         self._pursuit_empty_confirm_reads = max(1, int(_pm.get("empty_confirm_reads", 3)))
+        self._weapon_range = WeaponRangeSwitch.from_weapon(_c.weapon)
         # CR-018-01: the pursuit loop steers every steer_interval_s and reads
         # ammo / fires / renders the HUD every engage_interval_s. Before, one
         # 0.2 s wait plus a blocking 0.1 s fire press set both, and steering
@@ -2676,6 +2715,10 @@ class Controller:
             except Exception as exc:
                 log_suppressed(logger, "gun_aim_trial_note", exc)
 
+    def lead_aim_new_round(self) -> None:
+        """A round has started: draw ADR 247's arm, log it and tag the round."""
+        self._target_lead.new_round(self._round_note)
+
     def pursuit_hold_new_round(self) -> None:
         """A round has started: draw ADR 181's arm for it, log it, and tag the
         round for the summary."""
@@ -3775,7 +3818,7 @@ class Controller:
                 self._gun_damage.burst_open(
                     km if self._target_range is not None else None, self._gun_ring_px,
                     arm=self._ring_aim_trial.arm,
-                    aim="ring" if ring_px is not None else "marker",
+                    aim="ring" if ring_px is not None else self._target_lead.source,
                     gun_step_max=profile.get("gun_step_max"))
             if shown_px is not None:
                 logger.debug("HOLD[gun]: None -> fire (lead ring showing ring_px=%.0f%s)",
@@ -3868,38 +3911,20 @@ class Controller:
         return travel
 
     def _target_projection_shadow(self, frame, obs: dict, picture_ts: float) -> None:
-        """Design 021 Phase 5 (shadow): project where the tracked target is
-        going, put the point on the observation for the HUD (`projection`), and
-        log it with its miss against the game's ring when the ring is in the
-        picture. Its failure must not cost the steering tick."""
-        tp = self._target_projection
-        if tp is None:
+        """Design 021 Phase 5 (shadow) on this picture, with the range, the ring
+        and the chase's own travel (TargetLead.shadow). Its failure must not cost
+        the steering tick."""
+        if self._target_lead.projection is None:
             return
         try:
-            if not obs.get("visible") or self._gun_cluster is None:
-                tp.reset()
-                return
-            reading = self._target_range.latest(self._gun_cluster, self._gun_range_max_age_s)
-            proj = tp.update((obs["centroid_x"], obs["centroid_y"]), picture_ts,
-                             reading.km if reading is not None else None,
-                             frame.shape[0], self._own_travel_px(frame.shape))
-            if proj is None:
-                return
-            obs["projection"] = proj
-            if picture_ts == self._projection_logged_ts:
-                return                              # the same picture again
-            self._projection_logged_ts = picture_ts
-            ring = (self._lead_ring.seen_at(picture_ts)
-                    if self._lead_ring is not None else None)
-            miss = None
-            if ring is not None:
-                miss = math.hypot(ring.x - proj.x, ring.y - proj.y) * 1200.0 / frame.shape[0]
-                self._projection_misses.append(miss)
-            logger.debug(
-                "TARGETPROJ: at=(%.0f,%.0f) marker=(%.0f,%.0f) v=(%+.0f,%+.0f)px/s "
-                "km=%.2f ring_miss=%s", proj.x, proj.y, obs["centroid_x"],
-                obs["centroid_y"], proj.vx, proj.vy, proj.km,
-                "-" if miss is None else "%.0f" % miss)
+            tracked = bool(obs.get("visible")) and self._gun_cluster is not None
+            reading = (self._target_range.latest(self._gun_cluster, self._gun_range_max_age_s)
+                       if tracked else None)
+            self._target_lead.shadow(
+                frame.shape[0], obs, picture_ts, tracked,
+                reading.km if reading is not None else None,
+                self._lead_ring.seen_at(picture_ts) if self._lead_ring is not None else None,
+                self._own_travel_px(frame.shape))
         except Exception as exc:
             log_suppressed(logger, "target_projection_shadow", exc)
 
@@ -3982,7 +4007,8 @@ class Controller:
 
         - ability: a special ability fired on its lead diamond (the nuke, ADR 186);
         - rocket: the selected weapon's lead diamond (the rocket pod, ADR 180);
-        - ring: the gun's lead ring in a `ring` round (Design 021 Phase 3, D4).
+        - ring: the gun's lead ring in a `ring` round (Design 021 Phase 3, D4);
+        - lead: the projected point in a `lead` round, any weapon (ADR 247).
 
         A new aimed weapon is one more source here and one fire rule beside
         `_pursuit_gun_tick`."""
@@ -3996,7 +4022,9 @@ class Controller:
             aim = source()
             if chosen[0] is None and aim is not None:
                 chosen = (aim, name)
-        return chosen
+        lead = self._target_lead.aim(frame, obs, picture_ts, self._rocket_crosshair_pct,
+                                     chosen[0] is not None or self._ring_shown_px is not None)
+        return chosen if lead is None else (lead, "lead")
 
     def _special_ability(self) -> "tuple[dict | None, bool | None]":
         """(the jet's resolved special-weapon profile, the icon's READY) for the
@@ -6460,17 +6488,16 @@ class Controller:
                         fall_through = True
                         end_reason = "cap"
                         break
-                    # ADR 200: no HUD altitude for no_hud_stop_s (counted from the
-                    # pursuit's own start too) is no battle: stop, and press nothing.
+                    # ADR 200: no HUD for no_hud_stop_s (counted from the pursuit's
+                    # own start too) is no battle: stop, and press nothing.
                     if self._pursuit_no_hud_stop_s > 0:
-                        hud_known, hud_age = self.hud_altitude_age_s()
-                        no_hud_s = time.time() - start
-                        if hud_age is not None:
-                            no_hud_s = min(no_hud_s, hud_age)
-                        if hud_known and no_hud_s >= self._pursuit_no_hud_stop_s:
+                        hud_age = self.hud_seen_age_s()
+                        no_hud_s = (None if hud_age is None
+                                    else min(time.time() - start, hud_age))
+                        if no_hud_s is not None and no_hud_s >= self._pursuit_no_hud_stop_s:
                             logger.warning(
-                                "Controller: pursue_and_engage — no HUD altitude for "
-                                "%.0fs, this is no battle: pursuit stopped, no more "
+                                "Controller: pursue_and_engage — no HUD speed or altitude "
+                                "for %.0fs, this is no battle: pursuit stopped, no more "
                                 "'f' (ADR 200)", no_hud_s)
                             end_reason = "no_hud"
                             no_hud_stop = True
@@ -6963,6 +6990,7 @@ class Controller:
                             yielding=bool(yielding), steering_held=bool(steering_held),
                             sustained=bool(self._sustained_hold_enabled))
                         roll_goal = _pursuit_goal("roll", roll_in)
+                        _emote_tick(self, roll_goal, resupply_marker, priority_marker)   # ADR 245
                         if roll_goal == "climb_out":
                             self.release_roll_hold(why="rearm climb-out")
                         elif roll_goal == "follow":
@@ -7250,34 +7278,36 @@ class Controller:
                         priority_ammo_reading = ammo
                         priority_rack_id = rack_id
                         # Every rack that goes from a count to zero presses
-                        # SWITCH_WEAPON (operator, 2026-10-05; before that only
-                        # mission_acs's deferred first switch, ADR 144 D4, and
-                        # one switch after a rearm the count had shown). Only a
-                        # run of consecutive 0 reads counts — SWITCH_WEAPON is
-                        # a toggle, so one misread 0 would swap away a rack
-                        # that still has missiles. None (unreadable) leaves the
-                        # run as it is, matching the fail-open fire rule below.
-                        # A rack that has shown no count since it was selected
+                        # SWITCH_WEAPON (operator, 2026-10-05). Only a run of
+                        # consecutive 0 reads counts — SWITCH_WEAPON is a
+                        # toggle, so one misread 0 would swap away a rack that
+                        # still has missiles. None (unreadable) leaves the run
+                        # as it is, matching the fail-open fire rule below. A
+                        # rack that has shown no count since it was selected
                         # presses nothing: the stale 0 the HUD holds after a
                         # switch, and two empty racks, are not "a number to
-                        # zero", so the toggle cannot ping-pong.
+                        # zero", so the toggle cannot ping-pong. ADR 246: a far
+                        # target on a short-range weapon presses it too.
                         if ammo is not None and ammo > 0:
                             rack_loaded = True
                             zero_reads = 0
                         elif ammo == 0 and rack_loaded:
                             zero_reads += 1
-                        if rack_loaded and zero_reads >= self._pursuit_empty_confirm_reads:
+                        emptied = rack_loaded and zero_reads >= self._pursuit_empty_confirm_reads
+                        far = self._weapon_range.tick(self, start, rack_id, ammo,
+                                                      missile_priority, emptied)
+                        if emptied or far:
                             logger.info(
-                                "Controller: pursue_and_engage — selected weapon "
-                                "empty (%d consecutive zero reads), switching to "
-                                "the %s", zero_reads,
-                                "primary" if rack_id == 1 else "secondary")
+                                "Controller: pursue_and_engage — %s, switching to the %s",
+                                far or "selected weapon empty (%d consecutive zero reads)"
+                                % zero_reads, "primary" if rack_id == 1 else "secondary")
                             self.switch_weapon(
                                 hold_seconds=0.1, block=True, ignore_cancel=True)
                             # The tally needs three OCR reads to confirm a
                             # count and this switch takes about a second, so
                             # the rack's last missiles are credited here.
-                            missile_priority = missile_urgency.rack_emptied(rack_id)
+                            if emptied:
+                                missile_priority = missile_urgency.rack_emptied(rack_id)
                             rack_id = 1 - rack_id
                             # The flag says which rack AMMO_MISSILE reads.
                             self._eject_weapon_switched = rack_id == 1
@@ -7285,10 +7315,8 @@ class Controller:
                             zero_reads = 0
                             switched_at = time.time()
                             switched_here = True
-                            # The count just read belongs to the rack that was
-                            # switched away from; the HUD needs a moment to
-                            # show the new one, so it is not acted on as if it
-                            # were the new rack's.
+                            # The count just read is the old rack's; the HUD needs a
+                            # moment to show the new one, so it is not acted on.
                             ammo = None
                         terminal_zero = False
                         if ammo == 0 and not rack_loaded:
@@ -9145,15 +9173,16 @@ class Controller:
             return
         if game_state not in (GameState.GAME_BATTLE, GameState.GAME_BATTLE_MANUAL,
                               GameState.GAME_BATTLE_EJECT):
+            if self._stall_active:   # 2026-12-21 03:29:51: else 'e' stays held into the lobby
+                self._stall_active, self._stall_low_streak = False, 0
+                self._climb_key(AFTERBURNER_KEY, press=False, action="stall_prevention")
             return
         if not self._may_hold_key(AIRBRAKE_KEY, requester="stall_prevention"):
             return
 
         speed = self._read_speed_kph()
         if speed is None:
-            # Stale/missing OCR — hold current state, don't flap on it, but
-            # still re-assert an existing hold in case another subsystem
-            # dropped the key this same tick.
+            # Stale OCR: keep the state; re-assert a hold another subsystem dropped.
             if self._stall_active:
                 self._climb_key(AIRBRAKE_KEY, press=False, action="stall_prevention")
                 self._climb_key(AFTERBURNER_KEY, press=True, action="stall_prevention")
@@ -9182,10 +9211,8 @@ class Controller:
                     "Controller: stall prevention — speed recovered to %d "
                     "KPH — afterburner released", speed)
             else:
-                # Re-assert every tick, not only on the transition — the
-                # same reason note_afterburner_cruise does (D9): whatever
-                # else may have dropped these keys this same tick gets
-                # overridden within one tick instead of staying dropped.
+                # Re-assert every tick, as note_afterburner_cruise does (D9), so
+                # a key something else dropped this tick is back within one.
                 self._climb_key(AIRBRAKE_KEY, press=False, action="stall_prevention")
                 self._climb_key(AFTERBURNER_KEY, press=True, action="stall_prevention")
 
@@ -11612,6 +11639,24 @@ class Controller:
             return False, None
         return True, snap.altitude.age_s(snap.taken_at_s)
 
+    def hud_seen_age_s(self) -> "float | None":
+        """Seconds since the HUD showed a plausible speed or altitude (ADR 195),
+        for the pursuit's no-HUD stop (ADR 200). None when there is no analyzer
+        to ask: the caller then fails open.
+
+        The raw reading, before the plausibility filter: a filter that rejects or
+        clears its altitude still saw the HUD digits. `hud_altitude_age_s` returns
+        None after such a clear, which the stop took for "no altitude since the
+        pursuit began" and ended live chases (2026-12-21 04:36:20 and 04:47:13,
+        after misreads of 76291 and 71067 m).
+        """
+        if self._analyzer is None:
+            return None
+        try:
+            return float(self._analyzer.hud_telemetry_age_s())
+        except Exception:
+            return None
+
     def start_key_has_hud(self, key: str) -> bool:
         """True when a start key may start a mission: the HUD was read lately (ADR 200).
 
@@ -12112,6 +12157,8 @@ class Controller:
                             self._turn_burner_held_s)
             except Exception as exc:
                 log_suppressed(logger, "turn_brake_summary", exc)
+        for line in self._target_lead.summary_lines():
+            logger.info(line)
         if self._lead_ring is not None:
             try:
                 logger.info("LEADRING: %s", self._lead_ring.summary())
@@ -12119,12 +12166,6 @@ class Controller:
                     logger.info("GUNAIM: ring within %.0f px under 1.2 km: %s", self._ring_fire_px,
                                 "; ".join("%s arm %d of %d pictures" % (a, t[1], t[0])
                                           for a, t in sorted(self._ring_on_tally.items())))
-                if self._projection_misses:
-                    _m = sorted(self._projection_misses)
-                    logger.info(
-                        "TARGETPROJ: %d pictures with the ring: miss median %.0f px, "
-                        "%d within 40 px, %d within 80 px", len(_m), _m[len(_m) // 2],
-                        sum(1 for v in _m if v <= 40), sum(1 for v in _m if v <= 80))
                 if self._gun_damage is not None:
                     self._gun_damage.flush()
                     logger.info("GUNHIT: %s", self._gun_damage.summary())

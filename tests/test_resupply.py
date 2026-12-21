@@ -16,6 +16,7 @@ from wingman.resupply import (
     marker_nearer_than_target,
     resupply_preempts,
 )
+from tests.pin_ring import on_new_ring
 
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -102,30 +103,59 @@ def test_solid_yellow_hud_patch_and_small_yellow_glyph_are_rejected():
 
 
 # The resupply direction pin on the indicator ring, cut from pursuit frames
-# of 2026-10-02 and put back where it was.
+# of 2026-10-02 and put back at the same direction on the ring the game draws
+# since 2026-12-02 (tests/pin_ring.py).
 @pytest.mark.parametrize("name, origin, angle", [
     ("resupply_pin_upper_right.png", (1104, 473), -25),
     ("resupply_pin_below.png", (923, 764), 89),
     ("resupply_pin_left.png", (716, 557), -179),
 ])
 def test_resupply_pin_on_the_ring_gives_the_direction(name, origin, angle):
+    icons = find_resupply_ring_icons(_live_crop_frame(name, on_new_ring(name, origin)))
+
+    assert len(icons) == 1
+    assert icons[0].angle_deg == pytest.approx(angle, abs=2)
+
+
+# Anomaly 027: pins from the operator's screenshots since 2026-12-02, at their
+# own place, 0.21 of the frame height out. The pointer is pale and the outline
+# alone is 50 to 56 px. Over Crimson Canyon's rock (12-20 23:20:58, the search
+# that circled into a mesa) the outline is under the 2026-10-02 yellow; over the
+# exhaust glow (12-06 09:39:44) the faded yellow joins the pin to the glow.
+@pytest.mark.parametrize("name, origin, angle", [
+    ("resupply_pin_dec_red_rock.png", (728, 727), 139),
+    ("resupply_pin_dec_exhaust.png", (875, 809), 100),
+    ("resupply_pin_dec_faded_pointer.png", (675, 489), -164),
+])
+def test_the_december_resupply_pin_gives_the_direction(name, origin, angle):
     icons = find_resupply_ring_icons(_live_crop_frame(name, origin))
 
     assert len(icons) == 1
     assert icons[0].angle_deg == pytest.approx(angle, abs=2)
 
 
+def test_a_pin_on_the_old_ring_is_not_a_direction():
+    # Where the game drew the pin until 2026-12-01: the ring has moved out.
+    assert find_resupply_ring_icons(
+        _live_crop_frame("resupply_pin_left.png", (716, 557))) == []
+
+
 @pytest.mark.parametrize("name, origin", [
     ("resupply_pin_crown.png", (903, 763)),       # same pin, the crown objective's
     ("resupply_pin_occluded.png", (1127, 554)),   # the pin under a repair icon
+    ("priority_pin_dec.png", (703, 685)),         # the crown, 2026-12-12
 ])
 def test_other_pins_on_the_ring_are_not_the_resupply_direction(name, origin):
+    if not name.endswith("_dec.png"):
+        origin = on_new_ring(name, origin)
     assert find_resupply_ring_icons(_live_crop_frame(name, origin)) == []
 
 
 def test_resupply_pin_off_the_ring_is_not_a_direction():
     # The same crop 120 px further out: the icon's shape, not on the ring.
-    assert find_resupply_ring_icons(_live_crop_frame("resupply_pin_left.png", (596, 557))) == []
+    left, top = on_new_ring("resupply_pin_left.png", (716, 557))
+    assert find_resupply_ring_icons(
+        _live_crop_frame("resupply_pin_left.png", (left - 120, top))) == []
     assert find_resupply_ring_icons(object()) == []
 
 

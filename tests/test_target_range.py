@@ -22,7 +22,7 @@ import wingman.target_range as tr
 from wingman.controller import Controller, FIRE_MACHINE_GUN
 from wingman.controller_config import ControllerConfig
 from wingman.target_range import (
-    RangeReading, TargetRangeReader, parse_range_km, range_row_crops,
+    RangeIdentity, RangeReading, TargetRangeReader, parse_range_km, range_row_crops,
 )
 from wingman.tracker import TargetTracker
 
@@ -341,6 +341,40 @@ def test_a_closing_target_and_a_new_nameplate_are_kept():
     assert closing == ["kept"] * 10
     # Another nameplate far across the screen is a new target, not a jump.
     assert rd.note(_r(8.9, 1.6, cluster=(300.0, 300.0))) == "kept"
+
+
+# -- ADR 245 D15: another aircraft by its range ------------------------------------
+
+def _switches(seq):
+    ident = RangeIdentity()
+    return [ident.note(ts, km) for ts, km in seq], ident.switches
+
+
+def test_the_target_gone_at_23_30_40_is_a_switch_on_the_second_reading():
+    """The readings of 2026-12-20 23:30:39-41 (pic times less 329086)."""
+    got, n = _switches([(0.276, 5.7), (1.220, 10.1), (1.813, 9.8), (2.157, 9.5)])
+    assert got == [None, None, 5.7, None] and n == 1
+
+
+def test_a_closing_target_is_never_a_switch():
+    assert _switches([(0.2 * i, 9.1 - 0.15 * i) for i in range(30)])[1] == 0
+
+
+def test_one_misread_is_not_a_switch():
+    got, n = _switches([(0.0, 8.0), (0.2, 8.0), (0.4, 10.4), (0.6, 7.9), (0.8, 7.8)])
+    assert n == 0
+
+
+def test_a_junk_digit_in_front_is_no_reading():
+    assert _switches([(0.0, 6.6), (0.2, 76.1), (0.4, 76.0), (0.6, 6.5)])[1] == 0
+
+
+def test_readings_after_a_long_gap_start_again():
+    assert _switches([(0.0, 3.0), (6.0, 9.0), (6.3, 9.1)])[1] == 0
+
+
+def test_two_disagreeing_readings_from_one_picture_are_not_a_switch():
+    assert _switches([(0.0, 3.0), (0.5, 8.0), (0.5, 8.0)])[1] == 0
 
 
 def test_worker_reads_a_submitted_picture_and_stops():

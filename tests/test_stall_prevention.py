@@ -124,6 +124,20 @@ def test_outside_battle_states_does_nothing():
     assert not _presses(c, AFTERBURNER_KEY)
 
 
+def test_leaving_battle_releases_an_active_hold():
+    """2026-12-21 03:29:51: engaged on a "7 KPH" read 0.8 s before GAME_END_B,
+    the hold was never released and 'e' auto-repeated through the lobby."""
+    c = _ctrl(speed=7, confirm_reads=1)
+    c.note_stall_prevention(GameState.GAME_BATTLE)
+    assert c.is_stall_prevention_active()
+    c._read_speed_kph.return_value = None          # no HUD on the end screen
+    c.note_stall_prevention(GameState.GAME_END_B)
+    assert not c.is_stall_prevention_active()
+    assert _releases(c, AFTERBURNER_KEY) == [AFTERBURNER_KEY]
+    c.note_stall_prevention(GameState.GAME_LOBBY)   # released once, not every tick
+    assert _releases(c, AFTERBURNER_KEY) == [AFTERBURNER_KEY]
+
+
 def test_game_battle_eject_still_applies():
     """A real stall can happen mid-eject too, independent of the intentional
     descent eject_and_dive itself controls (Non-Goal: this never touches

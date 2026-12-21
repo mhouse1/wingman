@@ -34,6 +34,10 @@ _EXEMPT = {
     "_on_auto_mission_hotkey": "the 'n' key's screen read (_scan_for_lobby_button): "
                                "OCR for at most LOBBY_KEY_SCAN_S, ends on the exit "
                                "event, presses no key and clicks nothing itself",
+    "_tap_emote": "ADR 245's 'Moving to' emote: holds '1', no flight key, for hold_s "
+                  "(at most 1 s), then saves one picture; ends by itself, its press is "
+                  "vetoed in a takeover, and takeover and cleanup release '1' as an "
+                  "INJECTABLE_KEY",
 }
 
 

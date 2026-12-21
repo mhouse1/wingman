@@ -19,6 +19,7 @@ GAME_KEYS = {
     "YAW_LEFT", "AFTERBURNER_KEY", "AIRBRAKE_KEY", "AUXILIARY_FEATURE_KEY",
     "DEPLOY_FLARES_KEY", "FIRE_MACHINE_GUN", "FIRE_ACTIVE_WEAPON",
     "SWITCH_WEAPON", "SPECIAL_ABILITY", "PADLOCK_CAMERA", "GOOD_LUCK_EMOTE_KEY",
+    "MOVING_TO_EMOTE_KEY",
     # A game control wingman does not inject yet. It is here so the collision
     # test below keeps wingman's hotkeys off it: the auto-mission hotkey sat on
     # it until 2026-10-04, and looking at the map forced GAME_LOBBY.

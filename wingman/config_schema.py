@@ -335,10 +335,20 @@ SCHEMA = Section(
             # FR-012: battle seconds without a usable count or weapon-name read
             # before a WARNING says the crop is off the HUD. 0 = no warning.
             "panel_silent_warn_s": Leaf(types=NUMBER, minimum=0, default=120.0),
-            # Class name -> how `f` fires it and the words its weapons' names
-            # contain. Tried in order; a name in no class is tapped.
+            # ADR 246: switch to the long-range rack for a target past min_km.
+            "long_range_switch": Section(children={
+                "enabled": Leaf(types=(bool,), default=True),
+                "min_km": Leaf(types=NUMBER, minimum=0.1, maximum=20, default=2.0),
+                "confirm_reads": Leaf(types=(int,), minimum=1, default=2),
+                "settle_s": Leaf(types=NUMBER, minimum=0, default=3.0),
+                "empty_reads": Leaf(types=(int,), minimum=1, default=3),
+            }),
+            # Class name -> how `f` fires it, its range (ADR 246) and the words
+            # its weapons' names contain. Tried in order; a name in no class is
+            # tapped.
             "classes": MapOf(Section(children={
                 "fire": Leaf(types=(str,), choices=("tap", "hold_on_lead")),
+                "range": Leaf(types=(str,), choices=("short", "long")),
                 "names": _STR_LIST,
             }, required=frozenset({"fire", "names"}))),
         }),
@@ -1248,8 +1258,36 @@ SCHEMA = Section(
                 "max_step": Leaf(types=NUMBER, minimum=0, maximum=1, default=0.10),
                 "step_rounds": Leaf(types=NUMBER, minimum=1, default=30),
             }),
-            # Design 021 Phase 5 (shadow): where the tracked target is going,
-            # logged and drawn on the HUD. Nothing flies on it.
+            # ADR 245: `1`, the game's "Moving to" emote, when the chase takes a
+            # target, so the other players know where wingman is going.
+            "moving_to_emote": Section(children={
+                "enabled": Leaf(types=(bool,), default=True),
+                # A target that takes the steering after this long with none is
+                # a new engagement, and so is one the tracker locked afresh after
+                # forgetting the last.
+                "gap_s": Leaf(types=NUMBER, minimum=0, default=10.0),
+                # The least time between two emotes.
+                "cooldown_s": Leaf(types=NUMBER, minimum=0, default=5.0),
+                # How long the key is held: a shorter tap can fall inside one
+                # game frame, press and release together, and go unseen.
+                "hold_s": Leaf(types=NUMBER, minimum=0.05, maximum=1.0, default=0.15),
+                # Look for the bubble this long after a press, and press again
+                # without one, up to `retries` times; 0 = no check. A picture
+                # with no bubble is kept as emote_none_*.png in tests/test-output.
+                "check_after_s": Leaf(types=NUMBER, minimum=0, maximum=10, default=1.0),
+                "retries": Leaf(types=(int,), minimum=0, maximum=3, default=1),
+                # Press only with the target's marker this close to the
+                # crosshair (the larger normalised error), so the game pins the
+                # bubble on wingman's target; 0 = press at once.
+                "aim_err": Leaf(types=NUMBER, minimum=0, maximum=1, default=0.2),
+                # A new goal must hold this long before its emote: the goal can
+                # flip between resupply and target every half second.
+                "dwell_s": Leaf(types=NUMBER, minimum=0, maximum=10, default=1.0),
+                # Repeat the emote this often while one objective holds; 0 = once.
+                "refresh_s": Leaf(types=NUMBER, minimum=0, maximum=120, default=20.0),
+            }),
+            # Design 021 Phase 5: where the tracked target is going, logged and
+            # drawn on the HUD; ADR 247's `lead` rounds steer on it.
             "target_projection": Section(children={
                 "enabled": Leaf(types=(bool,), default=True),
                 # Seconds of the target's own motion the point leads by, for
@@ -1261,6 +1299,12 @@ SCHEMA = Section(
                 "offset_px": Leaf(types=(list,), item_types=NUMBER, length=2,
                                   default=[14, 4]),
                 "smooth_s": Leaf(types=NUMBER, minimum=0, default=0.4),
+                # ADR 247: the share of rounds whose chase steers on the point
+                # (arm `lead`), the longest lead it steers on (px at 1200 high,
+                # direction kept), and the smoothing of that lead.
+                "aim_share": Leaf(types=NUMBER, minimum=0, maximum=1, default=0.0),
+                "aim_max_px": Leaf(types=NUMBER, minimum=0, default=120.0),
+                "aim_smooth_s": Leaf(types=NUMBER, minimum=0, default=0.3),
             }),
             "empty_confirm_reads": _int(1),
             "steer_interval_s": SECONDS,    # CR-018-01

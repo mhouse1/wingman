@@ -26,6 +26,8 @@ from wingman.resupply import (
     find_resupply_ring_icons,
 )
 
+from tests.pin_ring import on_new_ring
+
 FIXTURES = Path(__file__).parent / "fixtures"
 # What the pursuit passes: the tracker's acquisition region.
 ACQUISITION = (0.0, 0.09, 1.0, 0.95)
@@ -220,8 +222,11 @@ def test_the_pursuit_logs_a_crown_behind_terrain_and_flies_on(monkeypatch, caplo
     ("priority_pin_cloud.png", (852, 748), 110),
     ("priority_pin_beside_resupply_pin.png", (916, 360), -95),
     ("resupply_pin_crown.png", (903, 763), 95),                    # 2026-10-02
+    ("priority_pin_dec.png", (703, 685), 150),     # 2026-12-12, at its own place (Anomaly 027)
 ])
 def test_the_crown_pin_on_the_ring_gives_the_direction(name, origin, angle):
+    if not name.endswith("_dec.png"):
+        origin = on_new_ring(name, origin)
     icons = find_priority_ring_icons(_live_crop_frame(name, origin))
 
     assert len(icons) == 1
@@ -235,23 +240,28 @@ def test_the_crown_pin_on_the_ring_gives_the_direction(name, origin, angle):
     ("resupply_pin_occluded.png", (1127, 554)),
 ])
 def test_the_resupply_pin_is_not_the_priority_targets(name, origin):
-    assert find_priority_ring_icons(_live_crop_frame(name, origin)) == []
+    assert find_priority_ring_icons(_live_crop_frame(name, on_new_ring(name, origin))) == []
 
 
 def test_each_pin_finder_takes_its_own_pin_of_two_side_by_side():
     """One frame with both pins, as the game drew them at 03:41 on 2026-10-09.
-    The resupply pin's outline is 59 px there, a pixel under that finder's
-    floor, so it reads none; it must not read the crown."""
-    frame = _live_crop_frame("priority_pin_beside_resupply_pin.png", (916, 360))
+    The resupply pin's outline is 59 px there: under the 60 px floor that
+    finder had, over the 45 px it has since Anomaly 027 (the December pin's
+    outline alone is 50 to 56 px). Each finder reads its own pin only."""
+    name = "priority_pin_beside_resupply_pin.png"
+    frame = _live_crop_frame(name, on_new_ring(name, (916, 360)))
 
-    assert [round(icon.x) for icon in find_priority_ring_icons(frame)] == [944]
-    assert find_resupply_ring_icons(frame) == []
+    crowns = find_priority_ring_icons(frame)
+    resupply = find_resupply_ring_icons(frame)
+    assert len(crowns) == 1 and len(resupply) == 1
+    assert abs(crowns[0].x - resupply[0].x) > 15
 
 
 def test_the_crown_pin_off_the_ring_is_not_a_direction():
     # The same crop 120 px further out: the pin's shape, not on the ring.
+    left, top = on_new_ring("priority_pin_cloud.png", (852, 748))
     assert find_priority_ring_icons(
-        _live_crop_frame("priority_pin_cloud.png", (812, 868))) == []
+        _live_crop_frame("priority_pin_cloud.png", (left - 40, top + 120))) == []
 
 
 def test_the_two_glyph_limits_leave_a_gap_between_them():

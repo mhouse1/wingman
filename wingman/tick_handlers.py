@@ -129,6 +129,17 @@ def update_waiting_fallback(
 # Single definition lives in analyzer; aliased to keep the local name.
 _BATTLE_STATES = BATTLE_STATES
 
+# The controller's per-round trial draws, called in this order at each round start
+# (the round tags they send are TRIAL_SPECS's): ADR 172's terrain agreement, Design
+# 021 Phase 3's gun ring, ADR 247's lead aim, ADR 179's closing brake, the turn
+# brake (operator, 2026-11-21), ADR 181's chase hold, ADR 222's pull-out rock,
+# ADR 204's start climb and ADR 205's golden-path follower.
+_ROUND_START_DRAWS = (
+    "agreement_trial_new_round", "gun_aim_new_round", "lead_aim_new_round",
+    "closing_brake_new_round", "turn_brake_new_round", "pursuit_hold_new_round",
+    "pullout_rock_new_round", "start_climb_new_round", "golden_follow_new_round",
+)
+
 # ADR 173: a low_flares special weapon without its own `flares_at` fires at the
 # low-flares reload's count.
 _LOW_FLARES_AT = 2
@@ -1009,46 +1020,13 @@ class AmmoEventsHandler:
         in_battle = new_state in _BATTLE_STATES
         if in_battle and not self._in_battle:
             self._reset_auxiliary_feature()
-            # ADR 172: the terrain trial draws its arm at the round start.
-            try:
-                self._ctrl.agreement_trial_new_round()
-            except Exception as exc:
-                log_suppressed(logger, "agreement_trial_new_round", exc)
-            # Design 021 Phase 3: and the gun aim trial.
-            try:
-                self._ctrl.gun_aim_new_round()
-            except Exception as exc:
-                log_suppressed(logger, "gun_aim_new_round", exc)
-            # ADR 179: and the closing brake trial.
-            try:
-                self._ctrl.closing_brake_new_round()
-            except Exception as exc:
-                log_suppressed(logger, "closing_brake_new_round", exc)
-            # Operator, 2026-11-21: and the turn brake trial.
-            try:
-                self._ctrl.turn_brake_new_round()
-            except Exception as exc:
-                log_suppressed(logger, "turn_brake_new_round", exc)
-            # ADR 181: and whether the chase stays on its target this round.
-            try:
-                self._ctrl.pursuit_hold_new_round()
-            except Exception as exc:
-                log_suppressed(logger, "pursuit_hold_new_round", exc)
-            # ADR 222: and whether the chase-hold bypass measures the pull-out from the rock.
-            try:
-                self._ctrl.pullout_rock_new_round()
-            except Exception as exc:
-                log_suppressed(logger, "pullout_rock_new_round", exc)
-            # ADR 204: and whether this round's lives may skip the start climb.
-            try:
-                self._ctrl.start_climb_new_round()
-            except Exception as exc:
-                log_suppressed(logger, "start_climb_new_round", exc)
-            # ADR 205: and whether the golden-path follower flies this round's resupply runs.
-            try:
-                self._ctrl.golden_follow_new_round()
-            except Exception as exc:
-                log_suppressed(logger, "golden_follow_new_round", exc)
+            # Each per-round trial draws its arm at the round start, and one
+            # failing costs the others nothing.
+            for draw in _ROUND_START_DRAWS:
+                try:
+                    getattr(self._ctrl, draw)()
+                except Exception as exc:
+                    log_suppressed(logger, draw, exc)
         self._in_battle = in_battle
 
     def suppress_after_respawn(self, seconds: float = 10.0):
