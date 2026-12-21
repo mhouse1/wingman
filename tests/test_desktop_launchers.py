@@ -117,3 +117,39 @@ def test_launcher_refuses_a_second_instance(tmp_path):
         assert len((tmp_path / "make.log").read_text().splitlines()) == 1
     finally:
         first.wait(timeout=3)
+
+
+def _proton_root(tmp_path, *installed):
+    """PROTON_ROOT as the Makefile resolves it with no override in the
+    environment, which is what a GNOME launcher sees (ADR 244 D5)."""
+    proton_dir = tmp_path / "proton"
+    for name in installed:
+        (proton_dir / name).mkdir(parents=True)
+        (proton_dir / name / "toolmanifest.vdf").write_text("")
+    env = {k: v for k, v in os.environ.items() if k not in ("PROTON_ROOT", "MAKEFLAGS", "MAKELEVEL")}
+    result = subprocess.run(
+        ["make", "-s", "--no-print-directory", "-C", str(ROOT),
+         f"HEROIC_PROTON_DIR={proton_dir}",
+         "--eval", "_wingman_proton_root: ; @echo $(PROTON_ROOT)",
+         "_wingman_proton_root"],
+        env=env, capture_output=True, text=True, check=True,
+    )
+    return result.stdout.strip(), proton_dir
+
+
+def test_proton_root_finds_the_build_heroic_installed(tmp_path):
+    """Impulse has only Proton-CachyOS-latest. Its ~/.bashrc export of
+    PROTON_ROOT never reached the launcher, so umu-run got the GE-Proton default
+    and exited, leaving a black nested display (ADR 244 D5)."""
+    root, proton_dir = _proton_root(tmp_path, "Proton-CachyOS-latest")
+    assert root == str(proton_dir / "Proton-CachyOS-latest")
+
+
+def test_proton_root_prefers_ge_proton(tmp_path):
+    root, proton_dir = _proton_root(tmp_path, "Proton-CachyOS-latest", "GE-Proton-latest")
+    assert root == str(proton_dir / "GE-Proton-latest")
+
+
+def test_proton_root_names_the_default_when_nothing_is_installed(tmp_path):
+    root, proton_dir = _proton_root(tmp_path)
+    assert root == str(proton_dir / "GE-Proton-latest")

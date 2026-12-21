@@ -45,6 +45,30 @@ dash.
   the Desktop, and appends the entries to GNOME favorites without replacing
   existing favorites. `make uninstall-launchers` removes those entries and
   pins.
+- **D5. A launch does not depend on the shell's environment.** A GNOME launcher
+  starts `make` from gnome-shell's environment, which never reads `~/.bashrc`.
+  On Impulse, `~/.bashrc` exported `PROTON_ROOT` to `Proton-CachyOS-latest`,
+  the only Proton build Heroic installed there. `make r2` worked from a terminal,
+  but the R2 icon fell back to the Makefile default, `GE-Proton-latest`. umu-run
+  exited at once (`PROTONPATH '…/GE-Proton-latest' is not valid,
+  toolmanifest.vdf not found`), and the operator saw only the black nested
+  display until `wait-game` gave up 21 s later (user journal, 2026-12-21 06:38
+  and 06:39). Three changes:
+  - **D5a.** `PROTON_ROOT` defaults to the first build in `PROTON_CANDIDATES`
+    (`GE-Proton-latest`, then `Proton-CachyOS-latest`) that has a
+    `toolmanifest.vdf` under `HEROIC_PROTON_DIR`. With none installed it is
+    `GE-Proton-latest`, so the error names the default. An explicit
+    `PROTON_ROOT` from the environment or the command line still wins.
+  - **D5b.** `launch-game` refuses a `PROTON_ROOT` without a
+    `toolmanifest.vdf` before starting umu-run. It lists the builds that are
+    installed and closes the nested display (ADR 105).
+  - **D5c.** `wait-game` finds the game by process name (`pgrep -x`), as
+    `wingman/game_shutdown.py` does, not by command line. `pgrep -f
+    Metalstorm.exe` matched umu-run itself, whose arguments name the exe, so it
+    logged `Metalstorm.exe detected` for a launch that never started. It also
+    fails at once if umu-run exits first (its PID is in
+    `/tmp/wingman-game-launch.pid`), and it prints the tail of the launch log,
+    since a launcher's output goes only to the user journal.
 
 ## Files and Installation
 
@@ -72,7 +96,10 @@ The launch lock is `~/.cache/wingman/desktop-launchers.lock`.
 To set up the launchers on another PC, such as Impulse:
 
 1. Clone the repository and run `uv sync --all-groups`. Check that `make r`
-   works from a terminal first.
+   works from a terminal first. A variable that `make r` needs and that only
+   `~/.bashrc` sets does not reach the launchers (D5). Put it in
+   `~/.config/environment.d/` instead. `PROTON_ROOT` no longer needs setting
+   for the GE-Proton or CachyOS builds Heroic installs.
 2. Run `make install-launchers` from the checkout. It needs `gio` for the
    trusted Desktop shortcuts and GNOME's `gsettings` for the dash pins. It
    stops with an error if either is missing. `desktop-file-validate` and
@@ -94,7 +121,10 @@ shortcuts, and dash pins. It leaves the checked-in files unchanged.
   dash without a terminal window.
 - A second launcher click does not start another game or Wingman process.
 - The launcher's diagnostic text is not shown in a terminal; consult
-  `wingman.log` for the session.
+  `wingman.log` for the session. Output from before Wingman starts, such as a
+  failed game launch, is in the user journal under the entry's identifier
+  (`journalctl --user -t org.wingman.WingmanR2.desktop`), with the tail of
+  `/tmp/wingman-game-launch.log` when umu-run fails (D5c).
 - The GNOME favorites integration is specific to GNOME; the application-menu
   desktop entries follow the freedesktop format.
 
@@ -119,3 +149,11 @@ shortcuts, and dash pins. It leaves the checked-in files unchanged.
    ([Design 018](../hldd/018-score-per-round-in-grafana-hldd.md)) sits below
    that of sessions run with VS Code open by about their vs code line. With three
    windows open on 2026-12-19, VS Code held 2,511 MB of anonymous memory.
+6. **V6, a launch without the shell's environment (met for the files; live
+   launch open).** `tests/test_desktop_launchers.py` resolves `PROTON_ROOT`
+   with no override for CachyOS only, both builds, and neither. On Impulse with
+   `PROTON_ROOT` unset, `make` resolves `Proton-CachyOS-latest`. On 2026-12-21,
+   `launch-game` with an invalid `PROTON_ROOT` stopped and listed the installed
+   builds, and `wait-game` with umu-run already exited failed in 0.4 s and
+   printed the launch log's traceback. Open: an R2 icon launch on Impulse
+   reaches the lobby.

@@ -834,7 +834,16 @@ nested-stop:
 # Always kills any stale instance and relaunches fresh so the window comes to front.
 # NOTE: pattern split via shell variable — literal "Metalstorm.exe" never appears in the
 # recipe shell's cmdline, so pkill cannot match and kill the recipe shell itself.
-PROTON_ROOT    ?= $(HOME)/.var/app/com.heroicgameslauncher.hgl/config/heroic/tools/proton/GE-Proton-latest
+#
+# PROTON_ROOT: the first build in PROTON_CANDIDATES that Heroic installed (it has
+# a toolmanifest.vdf), else the first candidate, so the error names the default.
+# Heroic installs GE-Proton-latest on Veda and Proton-CachyOS-latest on Impulse.
+# A GNOME launcher does not read ~/.bashrc, so a PROTON_ROOT exported there
+# reaches `make r` from a terminal but not from the launcher (ADR 244 D5).
+# An explicit PROTON_ROOT, from the environment or the command line, still wins.
+HEROIC_PROTON_DIR ?= $(HOME)/.var/app/com.heroicgameslauncher.hgl/config/heroic/tools/proton
+PROTON_CANDIDATES ?= GE-Proton-latest Proton-CachyOS-latest
+PROTON_ROOT    ?= $(or $(firstword $(foreach p,$(PROTON_CANDIDATES),$(patsubst %/toolmanifest.vdf,%,$(wildcard $(HEROIC_PROTON_DIR)/$(p)/toolmanifest.vdf)))),$(HEROIC_PROTON_DIR)/$(firstword $(PROTON_CANDIDATES)))
 WINE_PREFIX    ?= $(ACCT1_PREFIX)
 GAME_EXE      ?= $(HOME)/Games/Heroic/Metalstorm/Metalstorm.exe
 UMU_RUN        ?= $(HOME)/.local/bin/umu-run
@@ -857,23 +866,50 @@ stop-game:
 	   sleep 5; \
 	 fi
 
+# Refuses an invalid PROTON_ROOT before umu-run starts: umu-run would exit at
+# once, and the nested display would stay black until wait-game gave up (ADR 244 D5).
+# The PID file lets wait-game notice umu-run exiting before the game starts.
 launch-game: stop-game sync-account-settings
-	@rm -f /tmp/wingman-game-prerunning
+	@rm -f /tmp/wingman-game-prerunning /tmp/wingman-game-launch.pid
+	@if [ ! -f "$(PROTON_ROOT)/toolmanifest.vdf" ]; then \
+	   echo "ERROR: PROTON_ROOT is not a Proton build (no toolmanifest.vdf): $(PROTON_ROOT)"; \
+	   echo "       Installed under $(HEROIC_PROTON_DIR):"; \
+	   ls -1 "$(HEROIC_PROTON_DIR)" 2>/dev/null | sed 's/^/         /' || true; \
+	   echo "       Set PROTON_ROOT, or add the build to PROTON_CANDIDATES (ADR 244 D5)."; \
+	   echo "Closing the nested display it would have been hosted on (ADR 105)…"; \
+	   $(PYTHON_RUN) scripts/nested-display.py stop || true; \
+	   exit 1; \
+	 fi
 	@$(NESTED_ENV) GAMEID=umu-0 PROTONPATH="$(PROTON_ROOT)" WINEPREFIX="$(WINE_PREFIX)" \
 	  UMU_RUNTIME_UPDATE="$(UMU_RUNTIME_UPDATE)" \
 	  "$(UMU_RUN)" "$(GAME_EXE)" $(GAME_ARGS) > /tmp/wingman-game-launch.log 2>&1 & \
-	echo "MetalStorm launching via umu-run (log: /tmp/wingman-game-launch.log)"
+	echo $$! > /tmp/wingman-game-launch.pid; \
+	echo "MetalStorm launching via umu-run with $(notdir $(PROTON_ROOT)) (log: /tmp/wingman-game-launch.log)"
 
 # Poll until MetalStorm.exe is alive, then wait for the lobby.
 # 60 s covers slow loading; Wingman also retries detection continuously.
+#
+# Matches the process NAME (pgrep -x, no -f), as game_shutdown.find_game_pids
+# does. umu-run and its Proton wrappers carry Metalstorm.exe in their command
+# lines, so `pgrep -f` found umu-run itself and reported the game started even
+# when umu-run was about to crash (ADR 244 D5). Exit 3 from the poll means
+# umu-run exited first; the launch log's tail is printed because a GNOME
+# launcher has no terminal, and this output goes to the user journal.
 GAME_WAIT_TIMEOUT_S ?= 120
 GAME_LOBBY_WAIT_S   ?= 20
 wait-game:
 	@echo "Waiting for Metalstorm.exe process (timeout $(GAME_WAIT_TIMEOUT_S) s)…"
 	@timeout $(GAME_WAIT_TIMEOUT_S) bash -c \
-	  'until pgrep -f Metalstorm.exe > /dev/null 2>&1; do sleep 2; done' \
-	  || { echo "ERROR: Metalstorm.exe not found after $(GAME_WAIT_TIMEOUT_S) s"; \
+	  'launcher=$$(cat /tmp/wingman-game-launch.pid 2>/dev/null); \
+	   until pgrep -x Metalstorm.exe > /dev/null 2>&1; do \
+	     if [ -n "$$launcher" ] && ! kill -0 "$$launcher" 2>/dev/null; then exit 3; fi; \
+	     sleep 2; \
+	   done' \
+	  || { rc=$$?; \
+	       if [ $$rc -eq 3 ]; then echo "ERROR: umu-run exited before Metalstorm.exe started"; \
+	       else echo "ERROR: Metalstorm.exe not found after $(GAME_WAIT_TIMEOUT_S) s"; fi; \
 	       echo "       launch log: /tmp/wingman-game-launch.log"; \
+	       tail -n 5 /tmp/wingman-game-launch.log 2>/dev/null | sed 's/^/         /' || true; \
 	       echo "Closing the nested display it would have been hosted on (ADR 105)…"; \
 	       $(PYTHON_RUN) scripts/nested-display.py stop || true; \
 	       exit 1; }
