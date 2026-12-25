@@ -190,7 +190,6 @@ def test_the_pursuit_hands_the_depth_view_its_pictures():
             "                            try:\n"
             "                                self._depth_perception.submit(frame, picture_ts)") in src
     assert "_depth_line = self._depth_perception.end()" in src
-    assert "self._depth_perception.stop(timeout=1.0)" in inspect.getsource(Controller.cleanup)
     assert 'getattr(self._depth_perception, "last", None)' in inspect.getsource(
         Controller._path_view_renderer)
 

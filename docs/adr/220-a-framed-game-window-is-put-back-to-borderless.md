@@ -2,7 +2,7 @@
 
 | Status | Date       | Wingman Version |
 |--------|------------|-----------------|
-| Draft  | 2026-12-09 | 1.10.0          |
+| Accepted | 2026-12-09 | 1.10.0        |
 
 Extends [ADR 157](157-release-modifiers-left-held-on-the-nested-display.md).
 Evidence: [Anomaly 010](../anomaly/010-enter-frames-the-game-window-after-alt-tab.md),
@@ -66,6 +66,9 @@ frame itself is visible through X, whatever caused it.
       NumLock Enter is.
 - [x] Live read on `:3` (2026-12-09, session running): `Metalstorm` 0x1c00001
       found, 1920x1200 in 1920x1200, not framed.
-- [ ] Live: an Enter that frames the window is followed within 1.5 s by
+- [x] Live: an Enter that frames the window is followed within 1.5 s by
       `ADR 220: … sent Alt+Enter` and `borderless again`, and the FSM stays in
-      the state that Enter chose.
+      the state that Enter chose. Recorded 2026-12-23 from the one frame in
+      VEDA's logs of 2026-12-15 to 2026-12-23: Enter at 2026-12-20 23:35:25.323,
+      Alt+Enter sent 0.9 s later, borderless 1.4 s after the Enter, and
+      `GAME_BATTLE_MANUAL` held until the round ended ([Anomaly 010](../anomaly/010-enter-frames-the-game-window-after-alt-tab.md), "Live check").

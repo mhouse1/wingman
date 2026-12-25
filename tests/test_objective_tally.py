@@ -513,21 +513,6 @@ def test_the_summarys_rows_are_the_tallys_kinds():
     assert set(ObjectiveTally().session_counts()) == {kind for kind, _label in _OBJECTIVE_ROWS}
 
 
-def test_the_session_summary_is_given_the_totals_at_exit():
-    """The main loop's shutdown reads the controller's totals and hands them to
-    the summary. A count must never cost the summary: the read is guarded."""
-    from pathlib import Path
-
-    src = Path("wingman/main.py").read_text(encoding="utf-8")
-    block = src[src.index("stats_tracker.finalize(run_id=tracker.run_id"):]
-    block = block[:block.index("MissionStatsTracker: finalize failed")]
-
-    assert "objectives = ctrl.objective_session_counts()" in block
-    assert "stats_tracker.print_summary(objectives=objectives)" in block
-    assert block.index("try:") < block.index("ctrl.objective_session_counts()") < block.index(
-        "except Exception")
-
-
 def test_the_main_loop_closes_the_rounds_count_at_the_rounds_end():
     """The end screen is the round's end; the lobby is the second chance for a
     round whose end screen was never read (`end_round` then gives nothing

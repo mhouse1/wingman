@@ -10,15 +10,18 @@ that table", is this test.
 import ast
 import pathlib
 
-_PRESS_HELPERS = ("_climb_key", "_press_tracking_key", "_release_tracking_key",
+# `climb_key` is InputLayer's: what a behaviour in a module of its own presses with (ADR 264).
+_PRESS_HELPERS = ("_climb_key", "climb_key", "_press_tracking_key", "_release_tracking_key",
                   "_eject_key", "_press_key")
 
 
 def _owners_in_code():
-    tree = ast.parse(pathlib.Path("wingman/controller.py").read_text(encoding="utf-8"))
+    trees = [ast.parse(p.read_text(encoding="utf-8"))
+             for p in sorted(pathlib.Path("wingman").glob("*.py"))]
     owners = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name in ("_climb_key", "_eject_key"):
+    for node in (n for tree in trees for n in ast.walk(tree)):
+        if (isinstance(node, ast.FunctionDef)
+                and node.name in ("_climb_key", "climb_key", "_eject_key")):
             defaults = node.args.defaults
             for d in defaults:
                 if isinstance(d, ast.Constant) and isinstance(d.value, str):

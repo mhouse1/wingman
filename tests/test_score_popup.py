@@ -307,10 +307,10 @@ def test_start_attaches_the_reader_to_the_capture(monkeypatch):
     assert reader._audit_dir == Path("x/popups")
 
 
-def test_main_starts_it_with_the_shadow_readers_and_stops_it():
+def test_main_starts_it_with_the_shadow_readers():
+    """Its stop is in test_session_shutdown.py."""
     src = (REPO / "wingman" / "main.py").read_text(encoding="utf-8")
     assert "start_score_popup(cfg, cap, analyzer) if live else None" in src
-    assert src.count("score_popup.stop()") == 1
 
 
 # -- real OCR on the 2026-11-04 demonstration's popups ---------------------------

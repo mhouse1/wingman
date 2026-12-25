@@ -45,7 +45,8 @@ def test_punctuation_keys_resolve_through_the_alias_table():
 @pytest.mark.parametrize("closure, expected", [
     ("_stop_watcher", {"iter_done", "d_ctrl", "d_rec", "ctx", "tally", "deaf_restart",
                        "started", "heard"}),
-    ("_record_handler", {"_ef", "d_rec", "display_name", "tally", "started", "heard"}),
+    ("_record_handler", {"_ef", "d_rec", "display_name", "tally", "started", "heard",
+                         "operator_keycodes"}),
 ])
 def test_listener_closures_bind_their_loop_variables(closure, expected):
     """ruff B023. `_stop_watcher` runs in its own thread and can outlive the
@@ -1293,7 +1294,11 @@ def _probe_rec(created, deaf_contexts, starts=True):
 
         def __init__(self, name):
             self.name = name
-            self.display = types.SimpleNamespace(socket=None)
+            self.display = types.SimpleNamespace(
+                socket=None, info=types.SimpleNamespace(min_keycode=8, max_keycode=255))
+
+        def get_keyboard_mapping(self, first, count):
+            return [(0,)] * count
 
         def keysym_to_keycode(self, ks):
             return 36

@@ -21,7 +21,9 @@ frames in a row read the same, so a panel still fading in is not booked.
 
 `read_panel` runs on the analyzer's OCR pool with that thread's reader
 (`GameStateAnalyzer.run_ocr`), as the kill card does: a reader of its own would
-cost about 300 MB (Performance 008).
+cost about 300 MB (Performance 008). Its OCR runs on torch's own thread count
+(`ocr_pool.whole_machine`): the panel shows only on the end screen, where no battle
+pass runs (Anomaly 030).
 
 Action Item 005 (AI-005-1): a third of the panels go unread, and every one of
 them failed at the KDA on all four frames. So each frame's read keeps the text
@@ -39,7 +41,7 @@ from typing import NamedTuple
 
 import cv2
 
-from . import capture_budget
+from . import capture_budget, ocr_pool
 
 logger = logging.getLogger(__name__)
 
@@ -181,11 +183,13 @@ def _read_score(reader, frame, score_crop, row: float) -> str:
 
 def read_panel(reader, frame, score_crop, kda_crop) -> PanelRead:
     """One frame's read: the panel's figures, or None when it does not show
-    them, with the text OCR returned for each crop it read."""
-    kda_text, kda, row = _find_kda(reader, frame, kda_crop)
-    if kda is None:
-        return PanelRead(None, kda_text)
-    score_text = _read_score(reader, frame, score_crop, row)
+    them, with the text OCR returned for each crop it read. On torch's own thread
+    count (Anomaly 030)."""
+    with ocr_pool.whole_machine():
+        kda_text, kda, row = _find_kda(reader, frame, kda_crop)
+        if kda is None:
+            return PanelRead(None, kda_text)
+        score_text = _read_score(reader, frame, score_crop, row)
     score = parse_score(score_text)
     return PanelRead(None if score is None else RoundPerformance(score, *kda),
                      kda_text, score_text)

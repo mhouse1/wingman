@@ -106,9 +106,11 @@ TRIAL_SPECS = (
     TrialSpec("golden_follow", "follow", "follow", "control", "ADR 205", "golden-path follower"),
     TrialSpec("gun_aim", "gun", "ring", "marker", "Design 021 Phase 3", "gun lead ring"),
     TrialSpec("lead_aim", "lead", "lead", "marker", "ADR 247", "lead aim"),
+    TrialSpec("chase_roll", "roll", "short", "full", "ADR 250", "chase roll"),
     TrialSpec("overhang", "overhang", "way_out", "climb", "ADR 232", "overhang way out"),
     TrialSpec("turn_brake", "turn", "brake", "control", "operator 2026-11-21", "turn brake",
               Adaptive(236, ("pursuit_mode", "turn_brake"), "", SCORE, "TURNBRAKE TRIAL")),
+    TrialSpec("point_run", "point", "run", "pass", "ADR 263", "point run"),
 )
 
 

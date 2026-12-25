@@ -182,6 +182,9 @@ _INDICATOR_RADIUS_PCT = (0.198, 0.222)
 _PIN_YELLOW_STRICT_LO = (22, 150, 190)
 _PIN_YELLOW_LO = (17, 110, 160)
 _PIN_YELLOW_HI = (32, 255, 255)
+# How far out the pins' discs sit, in px at 1200 px of frame height (248 to 251 on eight
+# red, blue and grey pins, 2026-12-16 to 23).
+INDICATOR_RADIUS_PX = 249.0
 _PIN_SAME_PX = 10.0     # two masks' pins this close (at 1200 px) are one pin
 
 
@@ -205,6 +208,13 @@ def red_mask(hsv):
                           np.array([180, 255, 255], dtype=np.uint8)))
 
 
+def grey_mask(hsv, lo: int, hi: int, max_sat: int):
+    """A grey between two values. The game draws a control point nobody holds in one
+    (ADR 263): flat on its marker, and see-through on its pin."""
+    return cv2.inRange(hsv, np.array([0, 0, lo], dtype=np.uint8),
+                       np.array([180, max_sat, hi], dtype=np.uint8))
+
+
 def ring_pins(frame, min_area_px: float = _PIN_MIN_AREA_PX,
               color: str = "yellow") -> "list[tuple[RingIcon, float]]":
     """Pins of one color on the indicator ring, with each one's glyph corner share.
@@ -217,7 +227,7 @@ def ring_pins(frame, min_area_px: float = _PIN_MIN_AREA_PX,
     exhaust glow and from the aircraft icons on the ring by the hole its
     circle encloses. Which objective it is, the color and the glyph say:
     yellow for the resupply point and the crown, red for a control point the
-    enemy holds (`air_superiority`). The second value is the share of the
+    enemy holds (`air_superiority`), grey for one nobody holds. The second value is the share of the
     glyph's pixels in the corners of the hole. `min_area_px` is the outline's
     area floor at 1200 px of frame height.
     """
@@ -237,6 +247,8 @@ def ring_pins(frame, min_area_px: float = _PIN_MIN_AREA_PX,
     hsv = cv2.cvtColor(np.ascontiguousarray(frame[y1:y2, x1:x2, :3]), cv2.COLOR_BGR2HSV)
     if color == "red":
         masks = [red_mask(hsv)]
+    elif color == "grey":
+        masks = [grey_mask(hsv, 130, 215, 40)]
     else:
         # The 2026-10-02 yellow first, then the faded one. Over exhaust glow the faded
         # yellow joins the pin to the glow (12-06 09:39:44), so each mask's pins count,

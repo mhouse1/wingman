@@ -167,7 +167,23 @@ def test_a_lost_target_starts_the_projection_again(monkeypatch):
 
 # -- the HUD -----------------------------------------------------------------------
 
-def test_the_hud_draws_the_projection_and_nothing_without_one(tmp_path):
+class _HeldClock:
+    """`time` for wingman.hud alone, with time() held at one instant."""
+
+    def __init__(self, at):
+        self._at = at
+
+    def time(self):
+        return self._at
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+def test_the_hud_draws_the_projection_and_nothing_without_one(tmp_path, monkeypatch):
+    # The status strip stamps each render's second: two renders either side of a
+    # second's turn differ there, by the projection or not.
+    monkeypatch.setattr("wingman.hud.time", _HeldClock(time.time()))
     frame = np.full((1200, 1920, 3), 60, dtype=np.uint8)
     obs = {"mode": "redmass", "visible": True, "centroid_x": 700.0, "centroid_y": 500.0,
            "error_norm": -0.27, "error_norm_y": -0.17}

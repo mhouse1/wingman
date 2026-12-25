@@ -457,9 +457,9 @@ def test_main_wires_lobby_manual_to_every_lobby_action():
     loop = MAIN_SRC.index("def _lobby_escape_loop(")
     assert MAIN_SRC.index("if ctrl.lobby_manual_active():", loop) < MAIN_SRC.index(
         "ctrl.press_escape(", loop), "the 45 s ESC must check the hold first"
-    squadron = MAIN_SRC.index("squadron.due()\n")
-    assert MAIN_SRC.index("and not ctrl.lobby_manual_active()):", squadron) < MAIN_SRC.index(
-        "squadron.start(", squadron)
+    errand = MAIN_SRC.index("errands.due()\n")
+    assert MAIN_SRC.index("and not ctrl.lobby_manual_active()):", errand) < MAIN_SRC.index(
+        "errands.start_due(", errand)
     safe = MAIN_SRC.index("_safe = (analyzer.game_state == GameState.GAME_LOBBY")
     assert "and not ctrl.lobby_manual_active())" in MAIN_SRC[safe:safe + 300], \
         "a guard's exit must not end the session under the operator's hands"

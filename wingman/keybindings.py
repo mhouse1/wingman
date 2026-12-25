@@ -28,9 +28,10 @@ YAW_LEFT = BARREL_ROLL_KEY  # ADR 070's name for the same key
 FLIGHT_CONTROL_KEYS = (NOSE_UP_KEY, NOSE_DOWN_KEY, ROLL_LEFT_KEY, ROLL_RIGHT_KEY)
 AFTERBURNER_KEY = 'e'
 AIRBRAKE_KEY = 'd'
-# The jet's auxiliary feature (was the wing sweep): on the KF-21 it sends the
-# drone into defense mode (operator, 2026-11-16). Pressed per jet profile,
-# `auxiliary_feature` in config.yaml's jet_profile.
+# The jet's auxiliary feature: on the KF-21 it sends the drone into defense mode
+# (operator, 2026-11-16), pressed per jet profile `auxiliary_feature`; on the
+# swing-wing jets it toggles the wing sweep (ADR 248), per jet profile
+# `wing_sweep`. A profile has at most one of the two.
 AUXILIARY_FEATURE_KEY = 'w'
 
 # --- Weapons and countermeasures -------------------------------------------

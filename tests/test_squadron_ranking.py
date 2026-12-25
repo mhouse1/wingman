@@ -655,16 +655,16 @@ def test_play_and_ready_are_not_clicked_once_a_navigation_runs():
 
 
 def test_main_holds_play_while_due_or_running():
-    assert "pending=lambda: (squadron.holds_play() and" in MAIN_SRC
+    assert "pending=lambda: (errands.holds_play() and" in MAIN_SRC
 
 
 def test_the_escape_loop_and_the_deferred_exit_wait_for_the_errand():
     loop = MAIN_SRC.index("def _lobby_escape_loop(")
-    assert MAIN_SRC.index("if squadron.active():", loop) < MAIN_SRC.index(
+    assert MAIN_SRC.index("if errands.holds_lobby():", loop) < MAIN_SRC.index(
         "ctrl.press_escape(", loop)
-    assert "or _settling or squadron.active()):" in MAIN_SRC
+    assert "or _settling or errands.active()):" in MAIN_SRC
     safe = MAIN_SRC.index("_safe = (analyzer.game_state == GameState.GAME_LOBBY")
-    assert "and not squadron.active()" in MAIN_SRC[safe:safe + 300]   # the guards' safe point
+    assert "and not errands.active()" in MAIN_SRC[safe:safe + 300]   # the guards' safe point
 
 
 # -- booking a navigation's answer -------------------------------------------------
@@ -676,7 +676,7 @@ class _Nav:
 
 
 def test_a_reading_is_logged_booked_and_its_frame_kept(caplog):
-    from wingman.main import _note_squadron_ranking
+    from wingman.lobby_errands import note_squadron_ranking as _note_squadron_ranking
     booked, saved = [], []
     nav = _Nav([("f1", RowRead(SquadronReading(659, 358032), "h")),
                 ("f2", RowRead(SquadronReading(659, 358032), "h"))])
@@ -690,7 +690,7 @@ def test_a_reading_is_logged_booked_and_its_frame_kept(caplog):
 
 
 def test_a_navigation_that_gave_up_says_why_and_keeps_its_last_frame(caplog):
-    from wingman.main import _note_squadron_ranking
+    from wingman.lobby_errands import note_squadron_ranking as _note_squadron_ranking
     booked, saved = [], []
     with caplog.at_level(logging.INFO):
         _note_squadron_ranking(None, "the menu did not open; NOT back in the lobby", _Nav([]),
@@ -723,7 +723,7 @@ def test_every_crop_the_navigation_uses_is_calibrated_and_it_ships_off():
 
 
 def _schedule_from(section, live=True):
-    from wingman.main import _squadron_ranking
+    from wingman.lobby_errands import squadron_schedule as _squadron_ranking
     analyzer = SimpleNamespace(crops=dict.fromkeys(sr.CROPS))
     return _squadron_ranking({"squadron_ranking": section}, analyzer, live, logging.getLogger("t"))
 

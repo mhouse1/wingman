@@ -96,3 +96,15 @@ def test_every_declared_default_passes_its_own_leaf():
     for path, leaf in found:
         probe = Section(children={"k": leaf})
         assert validate_config({"k": leaf.default}, schema=probe) == [], ".".join(path)
+
+
+def test_the_recovery_limit_and_the_team_alarm_ship_their_defaults():
+    """ADR 260 and ADR 262. The peer runs the same tree with its own config.local.yaml, so
+    a value set only in the shipped file would differ wherever the section is replaced."""
+    from wingman.config_schema import schema_default
+
+    shipped = yaml.safe_load(pathlib.Path("wingman/config.yaml").read_text(encoding="utf-8"))
+    recovery = {"max_relaunches": 3, "window_s": 7200, "operator_quiet_s": 900}
+    assert shipped["session_cycle"]["recovery"] == recovery
+    assert {k: schema_default(f"session_cycle.recovery.{k}") for k in recovery} == recovery
+    assert shipped["teams"]["alone_alarm_s"] == schema_default("teams.alone_alarm_s") == 900.0

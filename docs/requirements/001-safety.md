@@ -313,10 +313,13 @@ key left held is auto-repeated into whatever window has focus, indefinitely.
 Incident class: NOSE_DOWN/AFTERBURNER left pressed for the whole X session
 after a mid-eject exit (pre-ADR 069 cleanup hardening), and the 2026-08-14
 stuck-'i' incident (a test-suite mission thread outliving its keyboard stub —
-CR-016-01). Enforced by Controller.cleanup()'s unconditional release of the
-full injectable-key list (audit 2026-08-14 added the previously missing
-'escape' and MISSION_J20_KEY), SIGTERM routing through the graceful path, and
-stoppable daemon threads. The test suite carries its own session-end
+CR-016-01). Enforced by Controller.release_every_key(), the unconditional
+release of the full injectable-key list (audit 2026-08-14 added the previously
+missing 'escape' and MISSION_J20_KEY), which refuses every later press.
+Controller.cleanup() runs it once the writers have stopped. ADR 261: the
+shutdown runs in guarded steps, so that no failure ahead of the release can
+skip it, and a forced exit tries it too. SIGTERM routes through the same path,
+and daemon threads are stoppable. The test suite carries its own session-end
 release-all net in tests/conftest.py as defense in depth.
 
 ## Bounded climb hold
@@ -513,9 +516,9 @@ assumed the trigger would at least be noticed, eventually, if not acted on
 cleanly) — see ADR 121, "SIGTERM had no effect at all on a live, ticking
 process."
 
-Enforced by `_arm_signal_ack_watchdog`, armed from inside the SIGTERM/SIGHUP
+Enforced by `arm_signal_ack_watchdog`, armed from inside the SIGTERM/SIGHUP
 handlers themselves at the instant `exit_requested.set()` runs, independent
-of `_arm_shutdown_watchdog`'s existing 90 s cleanup-stall guard; the operator's
+of `arm_shutdown_watchdog`'s existing 90 s cleanup-stall guard; the operator's
 second Backspace is covered by that existing 90 s guard directly, since its
 own detection loop polls reliably and was never the silent-absorption risk
 SIGTERM/SIGHUP had. It does not cover a signal that never reaches the handler

@@ -101,8 +101,9 @@ flowchart LR
 of decisions about the game: state changes, the choice of tactic, the end of a
 round. Flying needs to be faster, so the loops that steer run on their own
 threads. The pursuit steers every 0.1 s and fires every 0.3 s. Held manoeuvres
-time themselves. A flare burst fires the moment an incoming warning is read,
-because the main loop's sleep wakes for it.
+time themselves. A flare burst fires the moment an incoming warning is read:
+a trigger thread watches the cached detection, and the main loop's next pickup
+starts the roll ([ADR 254]).
 
 **Rules the design keeps.**
 
@@ -242,7 +243,7 @@ caches.
 
 | Reader | When it runs | What it reads |
 |---|---|---|
-| Background OCR, on a 13-worker pool | GAME_BATTLE, GAME_BATTLE_EJECT, GAME_BATTLE_MANUAL and GAME_END_B | the respawn screen, the incoming warning, health, flares, missiles, fuel; altitude and speed (telemetry) |
+| Background OCR, on a 13-worker pool, two torch threads a reader where the machine has room ([ADR 253]) | GAME_BATTLE, GAME_BATTLE_EJECT, GAME_BATTLE_MANUAL and GAME_END_B | the respawn screen, the incoming warning, health, flares, missiles, fuel; altitude and speed (telemetry) |
 | Click-to | once the screen has been classified | CLICK TO CONTINUE: the end of a round |
 | Lobby quick-scan, every 1 s | lobby buttons in GAME_LOBBY and GAME_WAITING. Popups also in GAME_UNKNOWN and GAME_STARTING_STALLED ([ADR 074]). PLAY again in GAME_STARTING ([ADR 102]). In battle it reads PLAY without clicking, to notice a battle that has become the lobby ([ADR 195]). | PLAY, READY, CANCEL, invitations, error and event popups, stall screens |
 | HUD probe | GAME_STARTING, every 0.4 s, called by the game-starting loop | health, speed and altitude: the match has begun ([ADR 189]) |
@@ -262,8 +263,9 @@ the terrain service's map fix use template matching too.
 - Health counts only once repeated reads agree ([ADR 063]), and a spike far
   above the recent ceiling is rejected ([ADR 030]).
 - Altitude and speed pass a plausibility filter: a ceiling on the rate of
-  change, and a check for a dropped digit ([ADR 097], [ADR 150]). The HUD is
-  metric ([ADR 067]).
+  change, and a check for a dropped digit ([ADR 097], [ADR 150]). A fall in
+  speed over 300 kph a second waits for a second reading ([ADR 264]). The HUD
+  is metric ([ADR 067]).
 - The incoming warning is debounced (500 ms).
 
 **Rules.**
@@ -288,6 +290,7 @@ the terrain service's map fix use template matching too.
 | The resupply marker and its pin | `resupply.py` | the pursuit ([ADR 152]) | live |
 | The crown's marker and pin | `priority_target.py` | the pursuit | live |
 | Enemy-held control points A, B and C | `air_superiority.py` | the pursuit | live |
+| Neutral control points, each point's letter, and who holds it on the score bar | `air_superiority.py` | the point run ([ADR 263]) | on in its trial's `run` rounds |
 | The gun's lead ring | `lead_ring.py` ([Design 021]) | the pursuit's aim and gun ([ADR 182]) | live |
 | The lead diamond of a hold-to-fire weapon | `rocket_lead.py` | the pursuit ([ADR 180]) | live |
 | The lead diamond of an aimed ability | `aimed_ability.py` | the pursuit ([ADR 186]) | live |
@@ -510,7 +513,7 @@ These run every tick, or on an event, whichever leaf is selected:
 | Flare roll | every alert | holds `;` until 2 s after the last flare or warning, with a 15 s cap | [FR-011], [ADR 164], [ADR 184], [ADR 185] |
 | Afterburner evade | an incoming warning | `e`, until the warning has been clear for 4 s | [ADR 128] |
 | Cruise afterburner | fuel back up to 90% | `e`, held until fuel is down to 40% | [ADR 134] |
-| Stall prevention | speed under 300 kph | `e`; lets go of the emergency airbrake | [ADR 141] |
+| Stall prevention | two separate speed readings under 300 kph | `e`; lets go of the emergency airbrake | [ADR 141], [ADR 264] |
 | Spawn guard | from a death to the mission's hand-off | nose up | [ADR 076] |
 | Special weapon, auxiliary feature | the ability's glyph is lit | `q`, `w` | [ADR 173], [ADR 186], [ADR 190] |
 | Respawn restart | health returns after a death | restarts the last mission | [ADR 059], [ADR 064] |
@@ -628,6 +631,7 @@ evade, closed at 0, went that way.
 | Lead-ring steering | `pursuit_mode.gun_lead.steer_share` | 1.0 | steer the crosshair onto the lead ring ([ADR 178], [ADR 182]) |
 | Target hold | `pursuit_mode.hold_target.share` | 1.0 | [ADR 181] |
 | Closing brake | `pursuit_mode.closing_brake.share` | 1.0 | brake when closing fast on a near target ([ADR 179]) |
+| Point run | `pursuit_mode.air_superiority.point_run.share` | 0.5 (since 2026-12-25) | fly low through a control point the team does not hold, and come round again until it is captured ([ADR 263]) |
 
 ---
 
@@ -659,7 +663,7 @@ does.
 - Six keys are leased: the afterburner `e`, nose up `i`, nose down `k`, the
   bank-and-turn keys `j` and `l`, and the barrel roll `;`. A release lifts a
   leased key only when no other owner still holds it.
-- Only the afterburner's leases have yields. `Controller._THROTTLE_YIELDS`
+- Only the afterburner's leases have yields. `InputLayer.THROTTLE_YIELDS`
   lists, for each owner, the conditions under which it may not hold the key
   ([ADR 151]).
 - Every press first passes the press veto ([ADR 224]): in a takeover no key
@@ -697,7 +701,7 @@ earlier leaf wins the selection. The entry guards below also stop a tactic that
 is started directly rather than selected.
 
 **Throttle, `AFTERBURNER_KEY` (`e`).** A release lifts the key only when no
-remaining holder may hold it. "Yields to" is `Controller._THROTTLE_YIELDS`,
+remaining holder may hold it. "Yields to" is `InputLayer.THROTTLE_YIELDS`,
 which the leases and `_may_hold_key` both read. Cruise and stall prevention
 press again every tick, which only renews their lease.
 
@@ -839,26 +843,30 @@ in an editor does not fire them ([ADR 099]).
 
 ### Shutdown
 
-Every way out (the end of the loop, Ctrl-C, SIGTERM, SIGHUP) runs the same
-`finally` path in `main()`, in this order:
+Every way out (the end of the loop, a guard, a crash, Ctrl-C, SIGTERM, SIGHUP)
+names a reason and runs the same `finally` path in `main()`:
 
 1. A shutdown watchdog is armed, so a hung exit still ends and leaves evidence
-   ([ADR 121], [FR-010]).
-2. The session's summary lines are logged, before any cleanup that could block.
-3. The capture, the recorders and the display guards stop. The stuck-modifier
-   guard stops before the keys are released, so it cannot inject into a display
-   that is being torn down ([ADR 157]).
-4. `Controller.cleanup()` stops and joins the flight writers, stops the
-   perception helpers, releases every injectable key through the Actuator, and
-   removes the hotkey hooks. A key left down in the X server would auto-repeat
-   into the game forever ([SAF-007]). After a first Backspace, the Backspace
-   hook stays, so that a second press can still close everything.
-5. `analyzer.cleanup()` stops the readers and writes the performance run file,
-   and the mission statistics are finalised.
-
-`game_shutdown.py` closes MetalStorm when the session ends with it (`z`, the
-session cycle, a second Backspace), and the nested display goes with it
-([ADR 094], [ADR 105]).
+   ([ADR 121], [SAF-015]). A forced exit tries the key release for one second
+   first ([ADR 261]).
+2. `session_end.decide` turns the reason into what this end closes and whether
+   `make r` relaunches ([ADR 260]).
+3. `shutdown.run_steps` puts every part away in named steps ([ADR 261]). A step
+   that fails is logged, and the rest still run. In order:
+   - The threads that press keys by themselves stop: the flare trigger, the
+     lobby's ESC loop, and the guards that send keys to the game's display.
+   - `Controller.cleanup()` stops and joins the flight writers, then refuses every
+     further press and releases every injectable key through the Actuator. A key
+     left down in the X server would auto-repeat into the game forever
+     ([SAF-007]). After a first Backspace, the Backspace hook stays, so that a
+     second press can still close everything.
+   - The readers and the recordings stop, and the summary lines are logged.
+   - `analyzer.cleanup()` joins the OCR pool and writes the performance run file.
+   - The mission statistics are finalised, the rest stops, and every key is
+     released once more.
+4. `session_end.carry_out` closes MetalStorm and the nested display when the
+   ending says so ([ADR 094], [ADR 105], [FR-010]), once the session's records are
+   on disk.
 
 ---
 
@@ -906,13 +914,14 @@ flowchart TD
 
 | Guard | Trips when | Does | Source |
 |---|---|---|---|
-| Startup stall | no battle within 600 s of the start | exits wingman | the main loop |
+| Startup stall | no battle within 600 s of the start | ends the session, and it relaunches | the main loop, [ADR 260] |
 | Unknown-state archive | GAME_UNKNOWN persists | saves the screen for later analysis | [ADR 074] |
 | Close button | an unknown popup holds GAME_UNKNOWN | clicks its white close cross | [ADR 146] |
 | Stall recovery | a known stall screen persists, such as a squad that never starts or the parts dialog | its own action, such as leaving the squad or confirming the parts | [ADR 084] |
 | Lobby blackout | the lobby goes black | holds ESC back, then presses it past a ceiling | [ADR 087], [ADR 093] |
-| Liveness | no state change and no OCR progress | ends the session at a safe point | [ADR 093] |
-| Memory | memory over 6,000 MB (soft) or 10,000 MB (hard) | ends the session at a safe point | [ADR 090] |
+| Liveness | no state change and no OCR progress | ends the session at a safe point, and it relaunches | [ADR 093], [ADR 260] |
+| Memory | memory over 6,000 MB (soft) or 10,000 MB (hard) | ends the session, at a safe point for the soft limit, and it relaunches | [ADR 090], [ADR 260] |
+| Team wait | a team's seat alone in its lobby for 15 minutes | logs an ERROR, sounds the cue and notes it in the run file; the seat goes on waiting | [ADR 262] |
 | Window size | the nested window shrinks | restores the configured size | [ADR 162] |
 | Stuck modifier | Alt or another modifier stays down | releases it after 1.5 s | [ADR 157] |
 
@@ -922,12 +931,17 @@ flowchart TD
 - The session cycle: after 30 rounds wingman stops at the lobby, closes the
   game, waits 120 s and exits with code 75. `make r` then relaunches the game
   and wingman ([ADR 202]).
-- A guard above, an update dialog ([ADR 093]), or the game exiting on its own
-  ([ADR 105]).
+- The liveness guard, the memory guard, the startup stall or a crash: wingman
+  closes the game and exits with code 75 as the cycle does, at most three times in
+  two hours. While the operator has the game, or once that limit is reached, it
+  leaves the game open and stops ([ADR 260]).
+- An update dialog ([ADR 093]), or the game exiting on its own ([ADR 105]).
 - Backspace, Ctrl-C or SIGTERM.
 
+The log's `SESSION END:` line and the run file's `end` block name the reason.
+
 After each session, `make r` runs `scripts/round-scores.py after-session` (the
-score records, [Design 018]). When the session cycle ended the session (exit 75), wingman
+score records, [Design 018]). When the session ends in a relaunch (exit 75), wingman
 has already run it, before the wait, and `make r` skips it. `make r` then runs
 `make airspace-build` detached, which first runs `make trial-shares` ([ADR 211],
 [ADR 221]) and then rebuilds the airspace record and the golden paths ([Design 017]).
@@ -950,7 +964,8 @@ has already run it, before the wait, and `make r` skips it. `make r` then runs
 | Eject dive | `fire_eject()` with the pursuit off | the dive | respawn, its own caps |
 | Tactic holds: climb, missile evade, boundary and terrain turns, disengage roll, spawn guard | the tree or the pursuit | the manoeuvre | their own clear timers and caps |
 | Hold tactics: afterburner evade, flare roll, special hold | the reflexes | the hold | `HoldTactic` stop (CR-018-10) |
-| Flare burst | an incoming warning | 3 presses | done |
+| Flare trigger ([ADR 254]) | `main()` | the session; it drops flares only on a new detection | shutdown (`flare_trigger.stop()`) |
+| Flare burst | the flare trigger, or the main loop's pickup | 3 presses | done |
 | Click-through | CLICK TO CONTINUE | the end screens | the lobby |
 | Lobby ESC loop | lobby entry | GAME_LOBBY | leaving the lobby |
 | Key listeners (`XKeyListener`) | `input_linux.py` | the session, one per observed display | shutdown |
@@ -1134,9 +1149,14 @@ Two tests check this document: `tests/test_fsm_table.py` (the generated FSM
 block) and `tests/test_flight_precedence.py` (every press owner is named in
 [Flight-input precedence](#flight-input-precedence-cr-018-12)).
 
-`tests/test_size_ratchet.py` holds the largest functions and classes to their
-sizes in `tests/size_ratchet.json`, and stops any other reaching 120 or 500
-lines ([ADR 229]). `make size-ratchet` lowers the sizes after code shrinks.
+`tests/test_size_ratchet.py` holds the largest functions, classes and files to
+their sizes in code lines, and the most complex functions to their complexity
+(`tests/size_ratchet.json`). No other unit may reach 80, 320 or 2,000 code lines,
+or complexity 25 ([ADR 229], [ADR 251]). `tests/test_controller_port.py` holds
+the reads and writes of the Controller's private members outside its class to
+`tests/controller_port.json`, and `tests/test_perception_port.py` follows the
+analyzer through a Controller in every module. `make size-ratchet` lowers both
+baselines after code shrinks, and the tests fail until it has.
 `scripts/pursuit-goal-replay.py` replays a session's `PURSUITGOAL:` lines through
 the pursuit's goal function ([ADR 228]).
 
@@ -1158,6 +1178,9 @@ otherwise.
 | `fsm_diagram.py` | renders the transition table as Mermaid (`make fsm`) |
 | `round_trial.py` | the per-round trial draw ([Design 022]) |
 | `session_cycle.py` | ends a session after 30 rounds ([ADR 202]) |
+| `session_end.py` | why a session ends, what that closes, and whether it relaunches ([ADR 260]) |
+| `shutdown.py` | the shutdown's guarded steps, and the watchdogs that bound it ([ADR 261], [ADR 121]) |
+| `team_wait.py` | the alarm of a team's seat that waits alone ([ADR 262]) |
 | `liveness_guard.py` | ends a session that has stopped making progress ([ADR 093]) |
 | `eject_stuck_detector.py` | diagnostic: ends a recorded session stuck in GAME_BATTLE_EJECT ([Anomaly 003]) |
 | `game_shutdown.py` | closes MetalStorm and the nested display ([ADR 094], [ADR 105]) |
@@ -1226,7 +1249,9 @@ otherwise.
 | `pursuit_goal.py` | what steers each axis of the pursuit this cycle, one pure choice for both, and its `PURSUITGOAL:` record ([ADR 228]) |
 | `start_climb.py` | the start-climb skip trial ([ADR 204]) |
 | `closing_brake.py`, `turn_brake.py` | the chase's brakes ([ADR 179]) |
+| `point_run.py` | the point run: low through a control point, and round again until it is captured ([ADR 263]) |
 | `objective_tally.py` | objectives flown through, per round and per session |
+| `objective_log.py` | the pursuit's two log lines of the marked objective it flies at |
 
 **Act**
 
@@ -1234,6 +1259,8 @@ otherwise.
 |---|---|
 | `controller.py` | `Controller`: missions, the pursuit, manoeuvres, clicks, takeover |
 | `actuator.py` | the only code that presses keys (CR-018-09) |
+| `input_layer.py` | the key bookkeeping above the Actuator: wingman's own key events, the bounded tap, simulate-mode intents and the throttle yields (Code Review 023 R1) |
+| `stall_guard.py` | the stall guard, and each round's count of slow spells for the run file ([ADR 264]) |
 | `input_linux.py` | XTest injection and the XRecord listeners |
 | `hotkeys.py` | the operator's hotkeys (CR-018-13) |
 | `focus_guard.py` | no injection without game focus ([ADR 098]) |
@@ -1457,6 +1484,14 @@ for the structure described here.
 [ADR 227]: adr/227-the-closed-in-pursuit-evade-trial-is-removed-and-closed-trials-are-retired.md
 [ADR 228]: adr/228-the-pursuits-goal-is-one-pure-choice-for-both-axes-and-is-recorded.md
 [ADR 229]: adr/229-the-largest-functions-and-classes-may-shrink-and-may-not-grow.md
+[ADR 251]: adr/251-the-ratchet-counts-code-and-branches-and-only-the-controller-touches-its-private-state.md
+[ADR 253]: adr/253-each-ocr-reader-runs-on-two-threads-not-on-the-whole-machine.md
+[ADR 254]: adr/254-flares-go-out-when-the-warning-is-read-not-when-the-main-loop-comes-round.md
+[ADR 260]: adr/260-a-guard-a-stall-or-a-crash-closes-the-game-and-relaunches-within-a-limit.md
+[ADR 261]: adr/261-the-shutdown-runs-in-guarded-steps-and-a-forced-exit-tries-the-key-release.md
+[ADR 262]: adr/262-a-teams-seat-that-waits-alone-for-15-minutes-raises-an-alarm.md
+[ADR 263]: adr/263-in-half-the-rounds-wingman-flies-low-through-a-control-point-until-it-is-captured.md
+[ADR 264]: adr/264-a-sudden-fall-in-speed-waits-for-a-second-reading.md
 [ADR 230]: adr/230-the-pull-out-check-runs-on-every-new-picture-in-shadow.md
 [Design 001]: hldd/001-terrain-avoidance-hldd.md
 [Design 005]: hldd/005-target-tracking-hldd.md
@@ -1478,5 +1513,6 @@ for the structure described here.
 [SAF-001.5]: requirements/001-safety.md
 [SAF-007]: requirements/001-safety.md
 [SAF-014]: requirements/001-safety.md
+[SAF-015]: requirements/001-safety.md
 [FR-010]: requirements/002-functional.md
 [FR-011]: requirements/002-functional.md

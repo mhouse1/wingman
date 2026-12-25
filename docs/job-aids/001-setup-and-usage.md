@@ -48,7 +48,7 @@ Default hotkeys are defined in `wingman/controller.py`.
 | `o` | Start ACS_MISSION manually (takes over from a running mission) |
 | `end` | Cancel current mission |
 | `backspace` | Exit script |
-| `x` | Toggle weapon loop |
+| `x` | Toggle weapon loop (battle only) |
 | `p` | Padlock camera (sets 10s cooldown on padlock loop) |
 | `v` | Capture screenshot with grid overlay (saved to `tests/test-output`) |
 | `b` | Simulate respawn detection (testing) |

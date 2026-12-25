@@ -103,7 +103,7 @@ def test_any_other_jet_drops_flares_with_the_special_lit():
 
 
 def test_the_log_names_the_held_flares(caplog):
-    with caplog.at_level("INFO", logger="wingman.tick_handlers"):
+    with caplog.at_level("INFO", logger="wingman.flare_trigger"):
         _alert(waits=True, ready=True)
     assert "flares held: the special weapon is lit (ADR 198)" in caplog.text
 

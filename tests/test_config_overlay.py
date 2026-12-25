@@ -11,7 +11,7 @@ import yaml
 
 from wingman.config_local import local_path, merge, overlay_keys, read_overlay
 from wingman.config_schema import ConfigError
-from wingman.main import _terrain_service_config, load_config
+from wingman.main import load_config
 
 _SHIPPED = pathlib.Path("wingman/config.yaml")
 
@@ -80,8 +80,5 @@ def test_only_a_live_run_asks_for_the_overlay():
     assert "load_config(args.config, local_overlay=_live_run)" in src
 
 
-def test_terrain_mapping_is_enabled_only_on_veda():
-    shipped = {"enabled": True, "trial_share": 0.5}
-    assert _terrain_service_config(shipped, "impulse") == {
-        "enabled": False, "trial_share": 0.5}
-    assert _terrain_service_config(shipped, "veda") == shipped
+# ADR 249: the terrain service runs wherever its map data is, not on VEDA alone
+# (tests/test_fleet_wiring.py, test_the_terrain_service_runs_wherever_its_map_data_is).

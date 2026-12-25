@@ -203,14 +203,14 @@ def test_start_builds_the_recorder_from_its_config(monkeypatch, tmp_path):
     assert rec._out_root == tmp_path and rec._poll_s == 0.05
 
 
-def test_main_starts_it_on_the_nested_display_and_stops_it_in_cleanup():
+def test_main_starts_it_on_the_nested_display():
+    """Its stop is in test_session_shutdown.py."""
     src = (REPO / "wingman" / "main.py").read_text(encoding="utf-8")
     calls = [n for n in ast.walk(ast.parse(src))
              if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "start_takeover_recorder"]
     assert len(calls) == 1
     assert ast.unparse(calls[0].args[1]) == "nested_display"
     assert "GAME_BATTLE_MANUAL" in ast.unparse(calls[0].args[2])
-    assert src.count("takeover_recorder.stop()") == 1
 
 
 def test_the_capture_budget_never_prunes_the_recordings():

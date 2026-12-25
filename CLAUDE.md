@@ -28,7 +28,12 @@ Use `uv` for dependency management (`uv sync --all-groups`). Always prefer `make
 ```bash
 make r          # DEBUG log to wingman.log
 make r NESTED=0 # force the on-screen lane for one run
+make alpha      # ADR 256 team alpha: member on the fleet peer, leader here (also make bravo, make charlie)
 ```
+
+`make alpha`, `make bravo` and `make charlie` refuse, starting nothing, while a session runs on
+either machine. They deploy this tree to the peer first (`DEPLOY=0` skips it),
+and stopping the leader does not stop the member: z it in its own game.
 
 By default the game runs on a nested X display (`nested.enabled` in
 `wingman/config.yaml`, ADR 099) so the operator can use the machine while a
@@ -36,6 +41,16 @@ session runs. There are no nested-specific run targets — every run target read
 the config. `DISPLAY` has four consumers and they do not all want the same
 value; see `docs/hldd/009-nested-display-isolation-hldd.md` before changing
 anything in the capture or injection path.
+
+**Team report** (ADR 258, VEDA only; run it after a team session, once both seats have ended):
+```bash
+make team-report                     # the latest team session of any team; pulls the peers first
+make team-report TEAM=alpha          # that team's latest
+make team-report RUN=20261223_205610 # the team session that wingman session is in, either seat's
+```
+
+A session's rounds appear once wingman has exited and its files are pulled; until then the
+partner's rounds are listed as unpaired. `PULL=0` skips the pull.
 
 **Tests:**
 ```bash
@@ -83,6 +98,7 @@ make calibrate                   # recalibrate all crop regions interactively
 make calibrate-crop CROP=respawn # recalibrate one named region
 make add-crops                   # calibrate new images from test_screenshots/to_be_added/
 make screenshot                  # snipping tool: drag a region anywhere on screen; Enter captures, Backspace exits
+make show                        # open the newest `v` screenshot in VS Code; N=3 opens the last three
 ```
 
 ## Architecture
@@ -98,14 +114,29 @@ The main loop runs in `wingman/main.py` (`main()`). Each 1.5-second tick capture
 - `wingman/transition_queue.py` — `TransitionQueue`: every FSM transition, in order, for the main loop's state-change pass (CR-018-14). `make fsm` regenerates the FSM diagram in `docs/architecture.md` from the table.
 - `wingman/config_local.py` — the untracked `config.local.yaml` overlay (CR-018-16).
 - `wingman/analyzer.py` — `GameStateAnalyzer`: runs the `transitions`-based FSM over the table in `state.py`, the EasyOCR thread pool, incoming template matching, respawn detection, and health/ammo OCR. Thread-local EasyOCR readers avoid races; `_ocr_init_lock` serializes first-time model download. Exposes `trigger_event()` for FSM transitions.
+- `wingman/ocr_pool.py` — ADR 253: the OCR pool's workers and each reader's torch threads, sized to the machine at start (two threads a reader where the battle pass fits beside `ocr_pool.reserve_cpus`, else one). torch keeps the count per thread, so every reader is built by `new_reader`, which sets it first; building one any other way fails `tests/test_ocr_pool.py`.
+- `wingman/flare_trigger.py` — ADR 254: `FlareTrigger` drops the flare burst from a thread of its own as soon as a detection is cached (polled every `incoming_detection.flare_trigger_poll_s`), with the grace and holds the main loop had. The main loop's pickup (`AmmoEventsHandler.deploy_flares_on_new_incoming`) answers the same edge with the roll, the special weapon and the drone: one detection, one burst, one roll.
 - `wingman/controller.py` — keyboard/mouse injection, click-to-crop helpers. Also houses `REGION_*` string constants used as log labels.
 - `wingman/hotkeys.py` — `register_hotkeys()`: the operator's global hotkeys. `main` registers them once through `Controller.register_hotkeys()`; constructing a `Controller` registers nothing (CR-018-13).
 - `wingman/pointer_isolation.py` — detaches and reattaches the nested display's host-pointer devices through libXi (ADR 156). `_linux_click` uses it for the duration of a click when the server reports the pointer over no window, so clicks land wherever the operator's mouse is and their mouse keeps working in the game window. Detach only: disabling those devices crashes Xwayland.
+- `wingman/input_layer.py` — `InputLayer`: the key bookkeeping every behaviour needs, above the Actuator: the programmatic-key counts and release grace (`own_press`), the bounded tap, `climb_key`, simulate-mode intents and `THROTTLE_YIELDS` (Code Review 023 R1). It is given its inputs as callables and never reads `Controller`; `Controller` forwards its old names (`_climb_key`, `_execute_key_press`, `_may_hold_key`, …) to it. Write new behaviour against it, not against `ctrl`.
+- `wingman/stall_guard.py` — `StallGuard` (ADR 141 D4, ADR 264): two separate HUD readings under 300 KPH release the airbrake and hold the afterburner, whatever flies. `SlowSpells` keeps each round's count of slow spells and the seconds in them, `slow_spells` in the run file.
 - `wingman/hold_model.py` — `HoldModel`: how long a steering key must stay down, given the quarter second the picture takes to answer a key, with no I/O; `PictureClock` says when the picture in hand was first grabbed. The controller's target holds (`_sustained_roll_hold`, `_sustained_pitch_hold`) time themselves from it when `tracking.hold_model.enabled` is on.
 - `wingman/actuator.py` — `Actuator`: the only code that calls the keyboard backend's `press`/`release`/`press_and_release` (CR-018-09). Every press names its owner; `tests/test_actuator.py` fails if any other module calls `keyboard_module.press` or `.release`.
 - `wingman/performance.py` — `PerformanceTracker`: records per-crop OCR timings and incoming→flare latency into bucketed histograms; writes `run_*.json` to `docs/performance/current/`.
 - `wingman/replay.py` — `ScreenshotReplayCapture` (injects pre-recorded screenshots in place of live frames), `ReplayAssertionEngine` (records FSM state + timing for validator), `LivePathCaptureEngine` (captures real monitor frames during ADR045 live-screen test lane). Driven by YAML path configs under `tests/replay_paths/`.
 - `wingman/compass.py` — `CompassReader`: the compass heading from the orange N on the minimap's rim (Design 017). Logged as `hdg=` on the tick line.
+- `wingman/fleet.py` — Design 023's fleet link: the outbox a peer fills after each session, VEDA's pull and push commands, and the snapshot and apply of a pushed working tree. `scripts/fleet.py` is its command line and the `make r` steps. Off unless `fleet.enabled` is set in `config.local.yaml`; host names and addresses never go in tracked files (the repository is public).
+- `wingman/lobby_errands.py` — `LobbyErrands`: the lobby's errands (ADR 166's squadron leaderboard, an ADR 256 team's invite) seen by main and the analyzer as one; one runs at a time, each may hold PLAY, and `build` wires both. Main reads only `errands`.
+- `wingman/teams.py` — ADR 256: teams of two wingmen in one party, each seat a `WINGMAN_ACCOUNT` (`main` for `make r1`). Team alpha is `make r` and `make r3`, team bravo `make r1` and `make r2`, team charlie `make r4` and `make r3`, and `make alpha` / `make bravo` / `make charlie` start both seats through `scripts/team.py` (D10), naming the team in `WINGMAN_TEAM` because acct3 sits in two (D12); a plain `make rN` names none, so it flies solo and invites nobody (D13); the roster, the accounts' in-game names and `teams.enabled` are the operator's, in `config.local.yaml`. The leader invites its member from each solo lobby (INVITE TO PARTY, the member's INVITE, back by the page's arrow, never ESC); the member holds PLAY for the invite and accepts it whatever `accept_invite` says. Neither takes anyone else's invite (D11, `InvitePolicy`): the leader rejects every one, and the member accepts only the one whose dialog names its leader, read by the squares of the name. Neither seat clicks PLAY alone: a party's lobby shows READY, so either holds PLAY whenever it shows, letting go only after five failed tries or visits in a row. Each account turns its own ALLOW PARTY INVITES FROM to ALL PLAYERS by the setting's arrows: the leader on every try, the member on a visit from its first solo lobby of each session. The accounts' boxed names are found by the shape of their squares, not by OCR.
+- `wingman/team_rounds.py` — ADR 258: each round's `team`, `seat` and `party` tags (the party is the lobby button the round started from, READY or PLAY) and `pair_rounds`, which matches the two seats' rounds by their start. The live recorder, the Postgres ingest and `scripts/team-report.py` all use it; `make team-backfill` tags older rounds off their logs.
+- `wingman/session_end.py` — ADR 260: why a session ends (`EndReason`), what that closes and whether `make r` relaunches (`decide`, `carry_out`), and the limit on relaunches after a failure (`RecoveryLimit`). A new way out of the main loop gets a row in its table; nothing else closes the game at the end of a session.
+- `wingman/shutdown.py` — ADR 261: the shutdown as named steps, each guarded (`SessionShutdown`, `run_steps`), with the key release first, and the watchdogs that force an exit. Whatever `main()` starts for a session gets a field in `SessionParts` and a step.
+- `wingman/team_wait.py` — ADR 262: `TeamWaitAlarm`, the ERROR, cue and run-file entry of a team's seat that has waited alone for `teams.alone_alarm_s`. It never flies the seat alone.
+- `wingman/point_run.py` — ADR 263: `PointRun`, a per-round trial (`pursuit_mode.air_superiority.point_run.share`): in half the Air Superiority rounds, low through a control point the team does not hold, and round again until the score bar shows it captured. A capture needs a pass within about 200 m of the point's own height, which is not the ground's (Performance 019). The pursuit loop calls `scan`, `steer`, `aim_y` and `take_pull`; the module presses no key.
+- `wingman/objective_log.py` — `MarkedObjectiveLog`: the two log lines of the marker the pursuit flies at.
+- `wingman/session_compare.py` — ADR 252 D5 and ADR 258 D8: means and differences with an interval that resamples whole sessions, never rounds, and a verdict only from four sessions or more. Any comparison of rounds uses it, `make fleet-compare` included once it is built.
+- `wingman/machine_card.py` — Design 023's machine card (hardware, power, tree hash, config hash, data) in the run file's `host` block. The log carries only its hash (`FLEET: host=… card=…`).
 - `wingman/full_map.py` — `FullMapReader`: the aircraft's position in the arena, in arena radii, read from the game's full map (the `m` key). Dormant: only the survey mission opened the map, and ADR 160 removed it. `m` pressed on another game screen is not safe (Design 017, fifteenth flight).
 
 **FSM states** (defined in `state.py`):

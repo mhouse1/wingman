@@ -255,6 +255,7 @@ def _linux_click(x: int, y: int, count: int = 1, detach: bool = False) -> None:
                         pos[0], pos[1],
                         "" if _on_target(pos) else " — STILL OFF TARGET")
                 seen.append(pos)
+                _note_own_click(display_name)
                 _xtest.fake_input(d, _X.ButtonPress, detail=1)
                 d.sync()
                 time.sleep(0.05)
@@ -890,6 +891,68 @@ def _linux_key_event(key: str, event_type) -> None:
     logger.error("Linux key event for %r failed after retry: %s", key, last_err)
 
 
+# When the operator last used a display (ADR 260). A session that ends on a failure
+# closes the game and relaunches it, which must not happen under the operator's
+# hands. On the game's display wingman's own input is recorded beside theirs, and the
+# counts cannot separate the two: X repeats a held key, so the listener there hears
+# far more presses than wingman sends. So two things count as theirs:
+#
+# - a key wingman never presses, SAF-001's rule for takeover on that display;
+# - a mouse click that does not follow one of wingman's own.
+_BUTTONPRESS = 4                # Xlib's X.ButtonPress
+# How long after a click of wingman's a recorded click is taken to be that one. A
+# recorded press has been measured arriving up to 9.74 s late (2026-08-30).
+_CLICK_ECHO_S = 15.0
+_own_click_ts: "dict[str, float]" = {}
+_operator_input_ts: "dict[str, float]" = {}
+
+
+def _note_own_click(display_name: str) -> None:
+    _own_click_ts[display_name] = time.time()
+
+
+def operator_input_age_s(display_name: str) -> "float | None":
+    """Seconds since the operator last pressed a key or clicked on `display_name`,
+    or None when they have not, as far as its listener heard."""
+    ts = _operator_input_ts.get(display_name)
+    return None if ts is None else max(0.0, time.time() - ts)
+
+
+def _operator_keycodes(d) -> "frozenset[int]":
+    """The keycodes on `d` that only a person presses: every key with a symbol, less
+    those wingman injects and the Alt of its window toggle (ADR 220). Its probe key
+    has no symbol (_probe_keycode).
+
+    Empty when they cannot be read: this runs while the listener starts, and the
+    takeover path (SAF-001) must not fail for a bookkeeping question."""
+    try:
+        from Xlib import XK as _XK
+        first, last = d.display.info.min_keycode, d.display.info.max_keycode
+        symbols = d.get_keyboard_mapping(first, last - first + 1)
+        bound = {first + i for i, syms in enumerate(symbols) if any(syms)}
+        own = {d.keysym_to_keycode(_XK.string_to_keysym(_XKEY_ALIASES.get(k, k)))
+               for k in (*_injected_keys, "alt")}
+        return frozenset(bound - own)
+    except Exception as e:
+        logger.warning("XKey: the operator's keys cannot be told from wingman's on this "
+                       "display (%s) - only their clicks count as theirs (ADR 260)", e)
+        return frozenset()
+
+
+def _note_if_operator(display_name: str, event, operator_keycodes) -> None:
+    """Remember a recorded key or click that cannot be wingman's own."""
+    now = time.time()
+    if event.type == _KEYPRESS:
+        # Wingman's window toggle is Alt and Enter; the modifier travels in the event.
+        theirs = (event.detail in operator_keycodes
+                  and not getattr(event, "state", 0) & _ALT_MASK)
+    else:
+        theirs = (event.type == _BUTTONPRESS
+                  and now - _own_click_ts.get(display_name, 0.0) > _CLICK_ECHO_S)
+    if theirs:
+        _operator_input_ts[display_name] = now
+
+
 class _XKeyEvent:
     """Minimal keyboard event passed to hotkey callbacks, mirroring keyboard.KeyboardEvent.
 
@@ -1329,6 +1392,7 @@ class _LinuxXTestKeyboard:
                         continue
                     self._grabbed[keycode] = (key_name, callback)
                     logger.debug("XKey: registered %r (keycode=%d)", key_name, keycode)
+                operator_keycodes = _operator_keycodes(d_setup)      # ADR 260
                 d_setup.close()
 
                 # d_rec: owns the recording context (create + enable, blocks)
@@ -1345,11 +1409,12 @@ class _LinuxXTestKeyboard:
                         "ext_requests": (0, 0, 0, 0),
                         "ext_replies": (0, 0, 0, 0),
                         "delivered_events": (0, 0),
-                        "device_events": (_X.KeyPress, _X.KeyPress),
+                        # One range each: KeyRelease lies between the two (ADR 260).
+                        "device_events": (kind, kind),
                         "errors": (0, 0),
                         "client_started": False,
                         "client_died": False,
-                    }],
+                    } for kind in (_KEYPRESS, _BUTTONPRESS)],
                 )
 
                 self._contexts[display_name] = (d_ctrl, ctx)
@@ -1388,7 +1453,8 @@ class _LinuxXTestKeyboard:
                 # rule holds for every closure in this loop rather than relying on
                 # a call-ordering argument that a later edit could invalidate.
                 def _record_handler(reply, _ef=_ef, d_rec=d_rec, display_name=display_name,
-                                    tally=tally, started=started, heard=heard):
+                                    tally=tally, started=started, heard=heard,
+                                    operator_keycodes=operator_keycodes):
                     if reply.category != _record.FromServer:
                         if reply.category == _RECORD_START_OF_DATA:
                             started.set()
@@ -1398,6 +1464,7 @@ class _LinuxXTestKeyboard:
                         event, data = _ef.parse_binary_value(
                             data, d_rec.display, None, None
                         )
+                        _note_if_operator(display_name, event, operator_keycodes)
                         if event.type != _X.KeyPress:
                             continue
                         heard.set()
@@ -1474,16 +1541,13 @@ class _LinuxXTestKeyboard:
                 else:
                     logger.error("XKey listener thread died: %s", e)
                 iter_done.set()  # let this iteration's _stop_watcher exit instead of leaking
-                if d_rec is not None:
-                    try:
-                        d_rec.close()
-                    except Exception as close_err:
-                        logger.debug("XKey: d_rec.close() failed during reconnect: %s", close_err)
-                if d_ctrl is not None:
-                    try:
-                        d_ctrl.close()
-                    except Exception as close_err:
-                        logger.debug("XKey: d_ctrl.close() failed during reconnect: %s", close_err)
+                for d_name, d in (("d_rec", d_rec), ("d_ctrl", d_ctrl)):
+                    if d is not None:
+                        try:
+                            d.close()
+                        except Exception as close_err:
+                            logger.debug("XKey: %s.close() failed during reconnect: %s",
+                                         d_name, close_err)
                 self._contexts.pop(display_name, None)
                 if _expected:
                     break       # the display is gone because we closed it

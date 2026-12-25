@@ -1012,6 +1012,62 @@ summary is in `maps-summary.json` beside the data.
   - Countdown's water plane is treated as covering the whole map at 12 m. Where the valleys lie below
     it, warnings come early by up to their depth.
 
+## The seventh arena: Colossus (2026-12-21)
+
+The game's 2026-12-18 content build (`expectedSourceMapInfo client-aircombat-archive-49874b0f_2026-12-18_14-36`)
+added COLOSSUS. Wingman first flew it on 2026-12-21 at 08:02, with no data for it, so `terrain_service` logged
+nothing there. Its data is in `test_screenshots/terrain/content-2026-12-18_14-36/colossus-day/`. The other six maps'
+day scenes and minimaps are byte-identical in that build, so their data stays in the 2026-10-28 folder.
+
+| Map (game name) | Triangles | Water plane | Ring spacing | Variants |
+|---|---|---|---|---|
+| colossus (COLOSSUS) | 938,118 | 0.0 (a `waterplane` mesh) | 102 px on a 2,048 px texture | none: a day scene only |
+
+- **Colliders (measured).** 1,846 colliders. 268 are inactive pipes, ladders and platforms under `map_geo`, the
+  first inactive colliders on any map. Inactive objects have no collider in Unity's physics, so
+  `extract_colliders.py` now leaves out any collider whose object, or an ancestor, is inactive. Crucible
+  re-extracted gives the same 2,113,617 triangles.
+- **The render matches the minimap by eye.** The central island and the statue line up, and so does the 7.2 km
+  bridge east of centre at 555 to 573 m. The bridge's span is an overhang (ADR 215), with air under it.
+- **Scale (measured).** The texture is half the size of the others' but covers the same ±10 km, so it takes the
+  shared 34 m/px with no `mpp_at_320px`. Method: the real `TerrainService.fix` over the 142 black-box crops of
+  the day's seven Colossus deaths that had a compass reading.
+
+  | Scale, m/px at 320 | 24 | 28 | 30 | 32 to 34 | 36 | 38 |
+  |---|---|---|---|---|---|---|
+  | Fixed | 0 | 11 | 112 | 140 | 136 | 78 |
+
+  As a control, the session's Icebound Snow death fixed 25 of 26 crops at 22 to 26 and none at 34.
+- **Registration (measured).** The one no-kill-card death, at 08:13:06, fixed into the statue at
+  (-1,681, 468): 1,581 m against a mesh top of 1,111 to 2,130 m.
+- **Record and scene.** No log has a fix on Colossus yet, so `scripts/airspace-record.py` now writes an empty
+  record for every configured arena. `export_scene.py` then draws the geometry, and `make airspace` shows it,
+  before the first fix.
+- **Live check (passed, 2026-12-22).**
+
+  | Session | Code | Colossus rounds | `TERRAIN:` fixes on Colossus | Deaths (crashes) on Colossus |
+  |---|---|---|---|---|
+  | `make r4`, 2026-12-21 05:37 to 08:33, 30 rounds (`logs/wingman_20261221_083552.log`) | before: no COLOSSUS entry | 6 | 0 (the other maps: 95 to 170 a round) | 15 (4) |
+  | `make r4`, 2026-12-21 08:36 to 11:33, 30 rounds (`logs/wingman_20261221_113415.log`) | COLOSSUS entry, shared 34 m/px | 0: the rotation served none | none | none |
+  | `make r3`, 2026-12-21 11:34 to 12:24, 7 rounds, ended by a `z` in `GAME_STARTING` (not wingman's) | the same | 0: Countdown, then Stormbreak | none | none |
+
+  | session ending 2026-12-21 22:14 (`logs/wingman_20261221_221443.log`) | the same | 7 | 92 to 175 a round, 982 in all | 17 (11) |
+  | session from 2026-12-21 22:48 (live on 12-22 at 01:46) | the same | 4 | 178 to 211 a round | 19 (6) |
+
+  In the 08:36 session Colossus was one of the maps ADR 219 can name when it re-identifies a
+  round. Over 30 rounds it re-identified none, so no other map was misread as Colossus.
+
+  Verdict (measured). Colossus rounds fix at the other maps' rate, 92 to 211 a round against 84 to 234.
+  The match is about as sure as on the other maps: mean score 0.85, against 0.91 on Stormbreak and Countdown,
+  and mean margin over the runner-up 0.48, against 0.52 (n = 585 and 659). No round in either session was
+  re-identified. The 22:48 airspace rebuild gave Colossus 526 samples, 11 crash samples, 4 re-arms,
+  one ring site by the statue and 2 golden paths. `KNOWN AIR: COLOSSUS ... record loaded, 2 golden paths`
+  from 00:31. The crash counts are small samples: the four sessions on Colossus so far are too few to
+  judge crashes by.
+
+  Passes when Colossus rounds fix at about the other maps' rate, with no ADR 219 re-identification
+  to another map.
+
 ## Open decisions
 
 - **Unpacking the game's files.** Decided 2026-11-07 (operator: "proceed with the map unpack"). The read is

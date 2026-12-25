@@ -14,6 +14,10 @@ session that ended without a stats file is rebuilt from its log. The ingest
 never deletes a round and keeps no state: it reads every file each time, so the
 next run makes up for a missed one.
 
+Every row names the host that flew it (Design 023). VEDA's own folders are host
+`veda`; each `fleet/<host>/` folder, which `make fleet-pull` fills from a peer's
+outbox, is `<host>`. A peer's run file that names another host is skipped.
+
 The steps from a file to rows are pure functions (tests/test_round_scores.py).
 The load runs psql inside the stack's Postgres container (`docker compose exec
 -T`), so the project needs no database driver and Postgres publishes no port.
@@ -41,7 +45,9 @@ import yaml
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
+from wingman import session_compare, team_rounds  # noqa: E402
 from wingman.config_local import merge, read_overlay  # noqa: E402
+from wingman.fleet import HOST_NAME, RESERVED_HOST_NAMES  # noqa: E402
 from wingman.config_schema import ConfigError, assert_valid_config, schema_default  # noqa: E402
 
 CONFIG = REPO / "wingman" / "config.yaml"
@@ -51,6 +57,8 @@ LOGS_DIR = REPO / "logs"
 # LOGS_DIR. The after-session ingest runs before that rotation, so its resource
 # samples are read from here.
 CURRENT_LOG = REPO / "wingman.log"
+# Design 023: a peer's finished files, pulled from its outbox, under fleet/<host>/.
+FLEET_DIR = REPO / "fleet"
 CHANGES = REPO / "grafana" / "changes.yaml"
 SCHEMA = REPO / "grafana" / "schema.sql"
 COMPOSE = REPO / "grafana" / "compose.yaml"
@@ -67,7 +75,10 @@ TZ = ZoneInfo("America/New_York")
 LOG_MATCH_S = 5.0
 
 COLUMNS = ("run_id", "mission_index", "started_at", "ended_at", "score", "kills",
-           "deaths", "assists", "wingman_version", "tags", "manual_takeovers")
+           "deaths", "assists", "wingman_version", "tags", "manual_takeovers", "host", "pair")
+# Each table's key. Every key holds `host` (Design 023): two hosts fly the same account
+# prefixes, so two sessions on two hosts can share a run_id or a start second.
+ROUND_KEY = ("run_id", "mission_index", "host")
 
 _ACCOUNT_RE = re.compile(r"_(acct\d+)$")
 _STAMP_RE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),(\d{3})")
@@ -98,7 +109,8 @@ _JET_NAME = "JET NAME: "
 _JET_NAME_RE = re.compile(r"JET NAME: ([A-Z0-9][A-Z0-9 ./-]*)$")
 _RANKING = "SQUADRON RANKING: rank"
 _RANKING_RE = re.compile(r"SQUADRON RANKING: rank (\d+), trophies ([\d,]+)")
-RANKING_COLUMNS = ("run_id", "read_at", "rank", "trophies", "tags")
+RANKING_COLUMNS = ("run_id", "read_at", "rank", "trophies", "tags", "host")
+RANKING_KEY = ("run_id", "read_at", "host")
 # ResourceSampler's lines (wingman/resource_monitor.py, Performance 008): one
 # `RESOURCE elapsed=…` line per interval, the session-end `RESOURCE SUMMARY`
 # block with its `  VERDICT:` line, and STANDBY's malloc_trim line.
@@ -112,17 +124,25 @@ _TRIM_RE = re.compile(r"STANDBY: malloc_trim released (\d+) MB")
 RESOURCE_FIGURES = ("rss_mb", "anon_mb", "mi_use_mb", "mi_free_mb", "shmem_mb", "peak_rss_mb",
                     "swap_mb", "threads", "fds", "ocr_med", "ocr_p95", "n_ocr", "pool_depth",
                     "game_rss_mb", "game_swap_mb", "sys_swap_mb", "load1", "load5", "load15",
-                    "sys_used_mb", "vscode_anon_mb")
-_FLOAT_FIGURES = {"ocr_med", "ocr_p95", "load1", "load5", "load15"}
-RESOURCE_COLUMNS = ("session_start", "elapsed_s", "at") + RESOURCE_FIGURES
-SESSION_COLUMNS = ("session_start", "run_id", "verdict", "trim_released_mb", "complete", "tags")
+                    "sys_used_mb", "vscode_anon_mb", "cpu_temp_c", "cpu_mhz")
+_FLOAT_FIGURES = {"ocr_med", "ocr_p95", "load1", "load5", "load15", "cpu_temp_c"}
+RESOURCE_COLUMNS = ("session_start", "elapsed_s", "at") + RESOURCE_FIGURES + ("host",)
+RESOURCE_KEY = ("session_start", "elapsed_s", "host")
+SESSION_COLUMNS = ("session_start", "run_id", "verdict", "trim_released_mb", "complete", "tags",
+                   "host")
+SESSION_KEY = ("session_start", "host")
 # PerformanceTracker's run file (docs/performance/{current,release}/run_*.json):
 # each crop's OCR timing and the missile-warning-to-flares reaction, which the
 # runtime trend HTML charted by version (tests/runtime_performance_tracking.py).
 # One row per session and figure; `reaction` is the warning-to-flares time.
 REACTION = "reaction"
 TIMING_COLUMNS = ("run_id", "figure", "started_at", "ended_at", "wingman_version",
-                  "n", "mean", "p50", "p95", "p99", "tags")
+                  "n", "mean", "p50", "p95", "p99", "host", "tags")
+TIMING_KEY = ("run_id", "figure", "host")
+# Design 023: each run file's machine card (its `host` block) and its tick summary, one row
+# per session, for the dashboard's Fleet panels.
+CARD_COLUMNS = ("run_id", "host", "started_at", "ended_at", "wingman_version", "card", "tick")
+CARD_KEY = ("run_id", "host")
 # The token the first psql call prints for each session whose resource samples
 # are loaded from a finished log, so the ingest need not read that log again.
 _COMPLETE_TOKEN = "resource-complete:"
@@ -145,22 +165,38 @@ class Round:
     # The round's manual takeovers. Above 0, the operator flew part of it: the
     # dashboard charts it apart from wingman's own rounds (operator, 2026-10-29).
     manual_takeovers: int = 0
+    host: str = VEDA_HOST
+    # ADR 258: the round a team's two seats flew together, named after the leader's; the
+    # same on both rows. None for a round with no partner's round.
+    pair: "str | None" = None
 
     @property
-    def key(self) -> "tuple[str, int]":
-        return self.run_id, self.mission_index
+    def key(self) -> "tuple[str, int, str]":
+        return self.run_id, self.mission_index, self.host
 
 
 # -- the switch -------------------------------------------------------------------
 
-def _switch(config_path: Path) -> "tuple[bool | None, str]":
-    """(whether the dashboard is switched on, the problem when the config does not
-    validate). The shipped config merged with the machine's overlay, validated
-    as a live run validates it (CR-018-16); None when it does not validate."""
+def merged_config(config_path: "Path | None" = None) -> dict:
+    """The shipped config merged with the machine's overlay (CR-018-16)."""
+    config_path = CONFIG if config_path is None else config_path
     with open(config_path, encoding="utf-8") as fh:
         cfg = yaml.safe_load(fh) or {}
     overlay = read_overlay(config_path)
-    merged = merge(cfg, overlay) if overlay else cfg
+    return merge(cfg, overlay) if overlay else cfg
+
+
+def pair_within_s(cfg: dict) -> float:
+    """ADR 258: how close two seats' starts must be to be one round."""
+    return float((cfg.get("teams") or {}).get("pair_within_s",
+                                              schema_default("teams.pair_within_s")))
+
+
+def _switch(config_path: Path) -> "tuple[bool | None, str]":
+    """(whether the dashboard is switched on, the problem when the config does not
+    validate). The merged config, validated as a live run validates it (CR-018-16);
+    None when it does not validate."""
+    merged = merged_config(config_path)
     try:
         assert_valid_config(merged, source=str(config_path))
     except ConfigError as exc:
@@ -192,6 +228,7 @@ class Ranking:
     rank: int
     trophies: int
     tags: dict = field(default_factory=dict)
+    host: str = VEDA_HOST
 
 
 # -- rows from a stats file -------------------------------------------------------
@@ -267,6 +304,150 @@ def rows_from_stats(data: dict) -> "list[Round]":
     return rows
 
 
+def with_team_tags(rows: "list[Round]", backfill: dict, host: str) -> "list[Round]":
+    """ADR 258: the team, seat and party of each round flown before its session tagged them,
+    off the backfill. A round that carries its own tags keeps them."""
+    return [replace(r, tags={**r.tags, **team_rounds.round_tags(
+        r.tags, backfill, host, r.run_id, r.mission_index)}) for r in rows]
+
+
+def with_pairs(rows, within_s: float) -> "list[Round]":
+    """ADR 258: `rows` with `pair` set on both seats' rows of each round a team flew
+    together."""
+    seats = [team_rounds.SeatRound(r.key, r.tags[team_rounds.TEAM], r.tags[team_rounds.SEAT],
+                                   r.tags.get(team_rounds.PARTY, team_rounds.UNKNOWN),
+                                   r.started_at.timestamp())
+             for r in rows if r.started_at is not None
+             and team_rounds.TEAM in r.tags and team_rounds.SEAT in r.tags]
+    names = {}
+    for leader, member in team_rounds.pair_rounds(seats, within_s):
+        run_id, index, _host = leader.key
+        names[leader.key] = names[member.key] = f"{run_id}:{index}"
+    return [replace(r, pair=names.get(r.key)) for r in rows]
+
+
+# -- the teams' standings (ADR 259) -------------------------------------------------
+
+# The team_standings table's columns, in the order `standings` fills them.
+STANDING_COLUMNS = (
+    "team", "rounds", "left_out", "sessions",
+    "score", "score_low", "score_high", "score_firm", "score_verdict",
+    "leader", "member", "kills", "deaths", "assists",
+    "adjusted", "adjusted_low", "adjusted_high", "adjusted_firm", "adjusted_verdict", "jets")
+# VEDA's rounds in a jet outside a team before a team's round in it is jet-adjusted: the
+# team_rounds view leaves `adjusted` NULL below it.
+BASELINE_ROUNDS = 5
+_TEAM_ROUNDS_SQL = ("SELECT row_to_json(t) FROM (\n"
+                    "    SELECT team, session, leader_jet, member_jet, leader_baseline,\n"
+                    "           member_baseline, leader_score, member_score, team_score,\n"
+                    "           kills, deaths, assists, adjusted\n"
+                    "    FROM team_rounds ORDER BY started_at) t;\n")
+
+
+def _by_session(rounds, figure: str) -> "list[list[float]]":
+    """The rounds' `figure`, one list per leader's session, for session_compare."""
+    groups: "dict[str, list[float]]" = {}
+    for r in rounds:
+        if r[figure] is not None:
+            groups.setdefault(r["session"], []).append(float(r[figure]))
+    return list(groups.values())
+
+
+def _mean(rounds, figure: str) -> "float | None":
+    values = [r[figure] for r in rounds if r[figure] is not None]
+    return sum(values) / len(values) if values else None
+
+
+def _verdicts(sessions: "dict[str, list]") -> "dict[str, str]":
+    """Each team against the one with the highest mean, in session_compare's terms, from
+    {team: its values by session}. Teams with no value are left out."""
+    means = {team: session_compare.mean_interval(groups).mean
+             for team, groups in sessions.items() if groups}
+    if not means:
+        return {}
+    top = max(means, key=means.get)
+    words = {"lower": f"lower than {top}", "no change shown": f"no difference from {top} shown"}
+    out = {}
+    for team in means:
+        if team != top:
+            shown = session_compare.verdict(
+                session_compare.difference(sessions[team], sessions[top]))
+            out[team] = words.get(shown, shown)
+    beaten = bool(out) and all(v == words["lower"] for v in out.values())
+    out[top] = "best" if beaten else "leads, not shown to be best"
+    return out
+
+
+def _jets(flown) -> str:
+    """The pairs of jets a team flew, the most flown first, with their rounds."""
+    pairs: "dict[tuple, int]" = {}
+    for r in flown:
+        key = (r["leader_jet"] or "not read", r["member_jet"] or "not read")
+        pairs[key] = pairs.get(key, 0) + 1
+    return "; ".join(f"{a} and {b} ({n})"
+                     for (a, b), n in sorted(pairs.items(), key=lambda p: -p[1]))
+
+
+def _no_baseline(rounds) -> str:
+    """Why none of a team's rounds could be jet-adjusted, naming the jets."""
+    jets = {r[f"{seat}_jet"] or "a jet not read" for r in rounds
+            for seat in ("leader", "member") if r[f"{seat}_baseline"] < BASELINE_ROUNDS}
+    return f"no baseline for {', '.join(sorted(jets))}"
+
+
+def standings(rounds: "list[dict]", teams=()) -> "list[dict]":
+    """One STANDING_COLUMNS row per team from `team_rounds` rows, the highest team score
+    first; `teams` are listed even with no round. A round counts when both seats' scores
+    were read and neither was taken over. Every interval and verdict resamples the leader's
+    whole sessions (wingman/session_compare.py), as `make team-report`'s team total does."""
+    flown = {team: [] for team in sorted({*teams, *(r["team"] for r in rounds)})}
+    for r in rounds:
+        flown[r["team"]].append(r)
+    scores = {team: _by_session(rs, "team_score") for team, rs in flown.items()}
+    adjusted = {team: _by_session(rs, "adjusted") for team, rs in flown.items()}
+    score_verdicts, adjusted_verdicts = _verdicts(scores), _verdicts(adjusted)
+    out = []
+    for team, all_rounds in flown.items():
+        counted = [r for r in all_rounds if r["team_score"] is not None]
+        fitted = [r for r in counted if r["adjusted"] is not None]
+        score = session_compare.mean_interval(scores[team])
+        adj = session_compare.mean_interval(adjusted[team])
+        if not counted:
+            adjusted_verdict = "no rounds yet"
+        elif not fitted:
+            adjusted_verdict = _no_baseline(counted)
+        else:
+            adjusted_verdict = adjusted_verdicts[team] + (
+                f" ({len(fitted)} of {len(counted)} rounds)" if len(fitted) < len(counted) else "")
+        out.append(dict(zip(STANDING_COLUMNS, (
+            team, len(counted), len(all_rounds) - len(counted), len(scores[team]),
+            *((score.mean, score.low, score.high, score.firm) if score else (None, None, None, False)),
+            score_verdicts.get(team, "no rounds yet"),
+            *(_mean(counted, f) for f in ("leader_score", "member_score", "kills", "deaths",
+                                          "assists")),
+            *((adj.mean, adj.low, adj.high, adj.firm) if adj else (None, None, None, False)),
+            adjusted_verdict, _jets(counted)), strict=True)))
+    return sorted(out, key=lambda s: (s["score"] is None, -(s["score"] or 0.0), s["team"]))
+
+
+def standings_script(rows: "list[dict]") -> str:
+    """One transaction that replaces the team_standings table with `rows`."""
+    text = _csv([s[c] for c in STANDING_COLUMNS] for s in rows)
+    return ("BEGIN;\nDELETE FROM team_standings;\n"
+            f"COPY team_standings ({', '.join(STANDING_COLUMNS)}) FROM STDIN WITH (FORMAT csv);\n"
+            f"{text}\\.\nCOMMIT;\n")
+
+
+def rank_teams(cfg: dict, compose: "list[str]") -> str:
+    """Work the standings out from the rounds just loaded and store them. The ingest's
+    words for them."""
+    rounds = [json.loads(line) for line in psql(_TEAM_ROUNDS_SQL, compose).splitlines() if line]
+    rows = standings(rounds, (cfg.get("teams") or {}).get("roster") or {})
+    psql(standings_script(rows), compose)
+    return ", ".join(f"{s['team']} {s['score']:.0f} over {s['rounds']}" if s["rounds"]
+                     else f"{s['team']} no rounds" for s in rows) or "none"
+
+
 def rankings_from_stats(data: dict) -> "list[Ranking]":
     """One row per reading of the squadron leaderboard in a stats file (ADR 166)."""
     run_id = str(data.get("run_id", ""))
@@ -292,6 +473,7 @@ class Timing:
     p95: "float | None" = None
     p99: "float | None" = None
     tags: dict = field(default_factory=dict)
+    host: str = VEDA_HOST
 
 
 def _seconds(block: dict, key: str) -> "float | None":
@@ -326,6 +508,81 @@ def timings_from_run(data: dict) -> "list[Timing]":
             _seconds(block, "mean"), _seconds(block, "p50"), _seconds(block, "p95"),
             _seconds(block, "p99"), tags))
     return rows
+
+
+@dataclass(frozen=True)
+class Card:
+    """One row of the `session_cards` table: a run file's machine card (Design 023)."""
+
+    run_id: str
+    host: str
+    started_at: datetime
+    ended_at: "datetime | None"
+    wingman_version: "str | None"
+    card: dict = field(default_factory=dict)
+    tick: "dict | None" = None
+
+
+def card_from_run(data: dict, host: str) -> "Card | None":
+    """The run file's `host` block and `tick` summary as a card row. None for a file
+    without a run_id, a start or a host block."""
+    run_id, start, card = data.get("run_id"), data.get("start_ts"), data.get("host")
+    if not run_id or not isinstance(start, (int, float)) or not isinstance(card, dict):
+        return None
+    end = data.get("end_ts")
+    tick = data.get("tick") if isinstance(data.get("tick"), dict) else None
+    return Card(str(run_id), host, datetime.fromtimestamp(start, timezone.utc),
+                datetime.fromtimestamp(end, timezone.utc) if isinstance(end, (int, float)) else None,
+                str(data["version"]) if data.get("version") else None, card, tick)
+
+
+def run_host(data: dict) -> "str | None":
+    """The host a run file says ran it: its fleet name, else its hostname; None when it
+    names neither (a run file from before ADR 095)."""
+    block = data.get("host") if isinstance(data.get("host"), dict) else {}
+    name = block.get("fleet_name") or block.get("hostname")
+    return str(name).split(".")[0].lower() if name else None
+
+
+def with_host(items: list, host: str) -> list:
+    """`items` (rows of any table) with `host` set, and in `tags.host` where they have tags."""
+    out = []
+    for item in items:
+        changes = {"host": host}
+        if hasattr(item, "tags"):
+            changes["tags"] = {**item.tags, "host": host}
+        out.append(replace(item, **changes))
+    return out
+
+
+@dataclass(frozen=True)
+class Source:
+    """One host's folders: VEDA's own, or a peer's under fleet/<host>/ (Design 023)."""
+
+    host: str
+    stats_dirs: tuple
+    logs_dir: Path
+    current_log: "Path | None" = None     # a peer's live log never leaves the peer
+
+
+def sources(fleet_dir: Path = None) -> "list[Source]":
+    """VEDA's folders, then each peer's that `make fleet-pull` filled."""
+    fleet_dir = FLEET_DIR if fleet_dir is None else fleet_dir
+    found = [Source(VEDA_HOST, STATS_DIRS, LOGS_DIR, CURRENT_LOG)]
+    if Path(fleet_dir).is_dir():
+        for d in sorted(Path(fleet_dir).iterdir()):
+            if (d.is_dir() and HOST_NAME.match(d.name) and d.name != VEDA_HOST
+                    and d.name not in RESERVED_HOST_NAMES):
+                found.append(Source(d.name, (d / "performance",), d / "logs"))
+    return found
+
+
+def foreign_run_ids(runs, host: str) -> "dict[str, str]":
+    """run_id -> the other host its run file names, for each run file in a host's
+    folders that names another host. Its session is skipped, so a misplaced file is
+    never charted under the wrong machine."""
+    return {str(d.get("run_id")): named for d in runs
+            if d.get("run_id") and (named := run_host(d)) not in (None, host)}
 
 
 # -- rows from a log --------------------------------------------------------------
@@ -435,6 +692,7 @@ class ResourceSample:
     elapsed_s: int
     at: datetime
     figures: dict = field(default_factory=dict)     # RESOURCE_FIGURES name -> value or None
+    host: str = VEDA_HOST
 
 
 @dataclass(frozen=True)
@@ -450,6 +708,7 @@ class ResourceSession:
     # session wrote its run file. A complete session's log is not read again.
     complete: bool = False
     tags: dict = field(default_factory=dict)
+    host: str = VEDA_HOST
 
 
 def _figure(name: str, text: str):
@@ -607,8 +866,8 @@ def _csv(records) -> str:
 def rounds_csv(rows) -> str:
     """The rows as COPY … (FORMAT csv) input, in COLUMNS order."""
     return _csv((r.run_id, r.mission_index, r.started_at, r.ended_at, r.score, r.kills,
-                 r.deaths, r.assists, r.wingman_version, r.tags, r.manual_takeovers)
-                for r in rows)
+                 r.deaths, r.assists, r.wingman_version, r.tags, r.manual_takeovers, r.host,
+                 r.pair) for r in rows)
 
 
 def changes_csv(changes) -> str:
@@ -617,56 +876,63 @@ def changes_csv(changes) -> str:
 
 def rankings_csv(rankings) -> str:
     """The squadron readings as COPY … (FORMAT csv) input, in RANKING_COLUMNS order."""
-    return _csv((r.run_id, r.read_at, r.rank, r.trophies, r.tags) for r in rankings)
+    return _csv((r.run_id, r.read_at, r.rank, r.trophies, r.tags, r.host) for r in rankings)
 
 
 def resources_csv(samples) -> str:
     """The resource samples as COPY … (FORMAT csv) input, in RESOURCE_COLUMNS order."""
-    return _csv((s.session_start, s.elapsed_s, s.at, *(s.figures.get(n) for n in RESOURCE_FIGURES))
-                for s in samples)
+    return _csv((s.session_start, s.elapsed_s, s.at, *(s.figures.get(n) for n in RESOURCE_FIGURES),
+                 s.host) for s in samples)
 
 
 def sessions_csv(sessions) -> str:
     """The resource sessions as COPY … (FORMAT csv) input, in SESSION_COLUMNS order."""
     return _csv((s.session_start, s.run_id, s.verdict, s.trim_released_mb,
-                 "true" if s.complete else "false", s.tags) for s in sessions)
+                 "true" if s.complete else "false", s.tags, s.host) for s in sessions)
 
 
 def timings_csv(timings) -> str:
     """The run timings as COPY … (FORMAT csv) input, in TIMING_COLUMNS order."""
     return _csv((t.run_id, t.figure, t.started_at, t.ended_at, t.wingman_version, t.n,
-                 t.mean, t.p50, t.p95, t.p99, t.tags) for t in timings)
+                 t.mean, t.p50, t.p95, t.p99, t.host, t.tags) for t in timings)
 
 
-def _upsert(table: str, columns, key: int, text: str) -> str:
-    """COPY `text` into a temporary copy of `table`, then upsert it on the first
-    `key` columns, printing how many rows were new."""
+def cards_csv(cards) -> str:
+    """The machine cards as COPY … (FORMAT csv) input, in CARD_COLUMNS order."""
+    return _csv((c.run_id, c.host, c.started_at, c.ended_at, c.wingman_version, c.card,
+                 c.tick) for c in cards)
+
+
+def _upsert(table: str, columns, key, text: str) -> str:
+    """COPY `text` into a temporary copy of `table`, then upsert it on the `key`
+    columns, printing how many rows were new."""
     cols = ", ".join(columns)
-    updates = ", ".join(f"{c} = EXCLUDED.{c}" for c in columns[key:])
+    updates = ", ".join(f"{c} = EXCLUDED.{c}" for c in columns if c not in key)
     return (
         f"CREATE TEMP TABLE incoming_{table} (LIKE {table} INCLUDING DEFAULTS) ON COMMIT DROP;\n"
         f"COPY incoming_{table} ({cols}) FROM STDIN WITH (FORMAT csv);\n"
         f"{text}\\.\n"
         "WITH loaded AS (\n"
         f"    INSERT INTO {table} ({cols}) SELECT {cols} FROM incoming_{table}\n"
-        f"    ON CONFLICT ({', '.join(columns[:key])}) DO UPDATE SET {updates}\n"
+        f"    ON CONFLICT ({', '.join(key)}) DO UPDATE SET {updates}\n"
         "    RETURNING (xmax = 0) AS inserted)\n"
         "SELECT count(*) FILTER (WHERE inserted) FROM loaded;\n")
 
 
 def load_script(rows_text: str, changes_text: str, rankings_text: str = "",
                 resources_text: str = "", sessions_text: str = "",
-                timings_text: str = "") -> str:
+                timings_text: str = "", cards_text: str = "") -> str:
     """One transaction: the rows into a temporary table, then upserted by (run_id,
-    mission_index), which prints how many were new; the squadron readings the
-    same way by (run_id, read_at), the resource samples by (session_start,
-    elapsed_s), their sessions by session_start, and the run timings by (run_id,
-    figure); the `changes` table replaced by the change log. A round, a reading,
-    a sample or a timing is never deleted."""
+    mission_index, host), which prints how many were new; the squadron readings
+    the same way by (run_id, read_at, host), the resource samples by
+    (session_start, elapsed_s, host), their sessions by (session_start, host), the
+    run timings by (run_id, figure, host) and the machine cards by (run_id, host);
+    the `changes` table replaced by the change log. A round, a reading, a sample,
+    a timing or a card is never deleted."""
     cols = ", ".join(COLUMNS)
-    updates = ", ".join(f"{c} = EXCLUDED.{c}" for c in COLUMNS[2:])
+    updates = ", ".join(f"{c} = EXCLUDED.{c}" for c in COLUMNS if c not in ROUND_KEY)
     rcols = ", ".join(RANKING_COLUMNS)
-    rupdates = ", ".join(f"{c} = EXCLUDED.{c}" for c in RANKING_COLUMNS[2:])
+    rupdates = ", ".join(f"{c} = EXCLUDED.{c}" for c in RANKING_COLUMNS if c not in RANKING_KEY)
     return (
         "BEGIN;\n"
         "CREATE TEMP TABLE incoming (LIKE rounds INCLUDING DEFAULTS) ON COMMIT DROP;\n"
@@ -674,7 +940,7 @@ def load_script(rows_text: str, changes_text: str, rankings_text: str = "",
         f"{rows_text}\\.\n"
         "WITH loaded AS (\n"
         f"    INSERT INTO rounds ({cols}) SELECT {cols} FROM incoming\n"
-        f"    ON CONFLICT (run_id, mission_index) DO UPDATE SET {updates}\n"
+        f"    ON CONFLICT ({', '.join(ROUND_KEY)}) DO UPDATE SET {updates}\n"
         "    RETURNING (xmax = 0) AS inserted)\n"
         "SELECT count(*) FILTER (WHERE inserted) FROM loaded;\n"
         "CREATE TEMP TABLE incoming_rankings (LIKE squadron_rankings INCLUDING DEFAULTS)"
@@ -683,12 +949,13 @@ def load_script(rows_text: str, changes_text: str, rankings_text: str = "",
         f"{rankings_text}\\.\n"
         "WITH loaded AS (\n"
         f"    INSERT INTO squadron_rankings ({rcols}) SELECT {rcols} FROM incoming_rankings\n"
-        f"    ON CONFLICT (run_id, read_at) DO UPDATE SET {rupdates}\n"
+        f"    ON CONFLICT ({', '.join(RANKING_KEY)}) DO UPDATE SET {rupdates}\n"
         "    RETURNING (xmax = 0) AS inserted)\n"
         "SELECT count(*) FILTER (WHERE inserted) FROM loaded;\n"
-        + _upsert("resource_samples", RESOURCE_COLUMNS, 2, resources_text)
-        + _upsert("resource_sessions", SESSION_COLUMNS, 1, sessions_text)
-        + _upsert("run_timings", TIMING_COLUMNS, 2, timings_text)
+        + _upsert("resource_samples", RESOURCE_COLUMNS, RESOURCE_KEY, resources_text)
+        + _upsert("resource_sessions", SESSION_COLUMNS, SESSION_KEY, sessions_text)
+        + _upsert("run_timings", TIMING_COLUMNS, TIMING_KEY, timings_text)
+        + _upsert("session_cards", CARD_COLUMNS, CARD_KEY, cards_text)
         + "DELETE FROM changes;\n"
         "COPY changes (at, label, ref) FROM STDIN WITH (FORMAT csv);\n"
         f"{changes_text}\\.\n"
@@ -741,81 +1008,137 @@ def read_runs(dirs) -> "list[dict]":
     return runs
 
 
+def _db_state(tokens) -> "tuple[dict, dict]":
+    """(host -> starts of its sessions loaded from a stats file, host -> starts of
+    its resource sessions loaded complete), from the first psql call's tokens:
+    `<host>|<run_id>` and `resource-complete:<host>|<epoch>`."""
+    known: "dict[str, list[datetime]]" = {}
+    complete: "dict[str, list[datetime]]" = {}
+    for token in tokens:
+        if token.startswith(_COMPLETE_TOKEN):
+            host, _sep, epoch = token[len(_COMPLETE_TOKEN):].partition("|")
+            if epoch.isdigit():
+                complete.setdefault(host, []).append(
+                    datetime.fromtimestamp(int(epoch), timezone.utc))
+        else:
+            host, _sep, run_id = token.partition("|")
+            if run_id:
+                known.setdefault(host, []).extend(loaded_starts([run_id]))
+    return known, complete
+
+
 def ingest(dry_run: bool = False, project: "str | None" = None,
            env_file: "str | None" = None) -> int:
-    sessions = read_stats(STATS_DIRS)
-    rows: "dict[tuple[str, int], Round]" = {}
-    rankings: "dict[tuple[str, datetime], Ranking]" = {}
-    from_stats = 0
-    for data in sessions:
-        session_rows = rows_from_stats(data)
-        from_stats += bool(session_rows)
-        rows.update((r.key, r) for r in session_rows)
-        rankings.update(((r.run_id, r.read_at), r) for r in rankings_from_stats(data))
-
-    known = [s for s in (session_start(str(d.get("run_id", ""))) for d in sessions) if s]
     compose = _compose(project, env_file)
-    complete: "list[datetime]" = []
+    known_db: "dict[str, list[datetime]]" = {}
+    complete_db: "dict[str, list[datetime]]" = {}
     if not dry_run:
         out = psql(SCHEMA.read_text(encoding="utf-8")
-                   + "\nSELECT DISTINCT run_id FROM rounds;\n"
-                   f"SELECT '{_COMPLETE_TOKEN}' || floor(extract(epoch FROM session_start))::bigint\n"
+                   + "\nSELECT DISTINCT host || '|' || run_id FROM rounds;\n"
+                   f"SELECT '{_COMPLETE_TOKEN}' || host || '|' || "
+                   "floor(extract(epoch FROM session_start))::bigint\n"
                    "FROM resource_sessions WHERE complete;\n", compose)
-        tokens = out.split()
-        known += loaded_starts(t for t in tokens if not t.startswith(_COMPLETE_TOKEN))
-        complete = [datetime.fromtimestamp(int(t[len(_COMPLETE_TOKEN):]), timezone.utc)
-                    for t in tokens if t.startswith(_COMPLETE_TOKEN)]
+        known_db, complete_db = _db_state(out.split())
 
-    from_logs = 0
-    for path, start in logs_to_rebuild(sorted(LOGS_DIR.glob("wingman_*.log")), known):
-        run_id = log_run_id(start)
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            log_rows = with_log_account(rows_from_log(fh, run_id), run_id)
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            rankings.update(((r.run_id, r.read_at), r)
-                            for r in with_log_account(rankings_from_log(fh, run_id), run_id))
-        from_logs += bool(log_rows)
-        rows.update((r.key, r) for r in log_rows)
+    rows: "dict[tuple, Round]" = {}
+    rankings: "dict[tuple, Ranking]" = {}
+    samples: "dict[tuple, ResourceSample]" = {}
+    resource_sessions: "dict[tuple, ResourceSession]" = {}
+    timings: "dict[tuple, Timing]" = {}
+    cards: "dict[tuple, Card]" = {}
+    from_stats = from_logs = 0
+    backfill = team_rounds.read_backfill()
+    per_host: "dict[str, int]" = {}
+    for src in sources():
+        runs = read_runs(src.stats_dirs)
+        foreign = foreign_run_ids(runs, src.host)
+        for run_id, named in sorted(foreign.items()):
+            print(f"round-scores: skipping {run_id} under {src.host}: its run file names "
+                  f"{named}", file=sys.stderr)
+        sessions = [d for d in read_stats(src.stats_dirs)
+                    if str(d.get("run_id", "")) not in foreign]
+        before = len(rows)
+        for data in sessions:
+            session_rows = with_team_tags(with_host(rows_from_stats(data), src.host),
+                                          backfill, src.host)
+            from_stats += bool(session_rows)
+            rows.update((r.key, r) for r in session_rows)
+            rankings.update(((r.run_id, r.read_at, r.host), r)
+                            for r in with_host(rankings_from_stats(data), src.host))
 
-    samples: "dict[tuple[datetime, int], ResourceSample]" = {}
-    resource_sessions: "dict[datetime, ResourceSession]" = {}
-    current = CURRENT_LOG if CURRENT_LOG.exists() else None
-    for path, start, finished in logs_for_resources(sorted(LOGS_DIR.glob("wingman_*.log")),
-                                                    current, complete):
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            log_samples, log_session = resources_from_log(fh, start, finished)
-        samples.update(((s.session_start, s.elapsed_s), s) for s in log_samples)
-        if log_session is not None:
-            resource_sessions[start] = with_log_account([log_session], log_run_id(start))[0]
+        # LOG_ACCOUNTS names VEDA's sessions only.
+        def accounts(items, run_id, host=src.host):
+            return with_log_account(items, run_id) if host == VEDA_HOST else items
 
-    timings: "dict[tuple[str, str], Timing]" = {}
-    for data in read_runs(STATS_DIRS):
-        timings.update(((t.run_id, t.figure), t) for t in timings_from_run(data))
+        known = [s for s in (session_start(str(d.get("run_id", ""))) for d in sessions) if s]
+        known += known_db.get(src.host, [])
+        rotated = sorted(src.logs_dir.glob("wingman_*.log")) if src.logs_dir.is_dir() else []
+        for path, start in logs_to_rebuild(rotated, known):
+            run_id = log_run_id(start)
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                log_rows = with_host(accounts(rows_from_log(fh, run_id), run_id), src.host)
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                rankings.update(((r.run_id, r.read_at, r.host), r) for r in
+                                with_host(accounts(rankings_from_log(fh, run_id), run_id),
+                                          src.host))
+            from_logs += bool(log_rows)
+            rows.update((r.key, r) for r in log_rows)
+        per_host[src.host] = len(rows) - before
+
+        current = src.current_log if src.current_log and src.current_log.exists() else None
+        for path, start, finished in logs_for_resources(rotated, current,
+                                                        complete_db.get(src.host, [])):
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                log_samples, log_session = resources_from_log(fh, start, finished)
+            samples.update(((s.session_start, s.elapsed_s, s.host), s)
+                           for s in with_host(log_samples, src.host))
+            if log_session is not None:
+                (session_row,) = with_host(accounts([log_session], log_run_id(start)), src.host)
+                resource_sessions[(start, src.host)] = session_row
+
+        for data in runs:
+            if str(data.get("run_id")) in foreign:
+                continue
+            timings.update(((t.run_id, t.figure, t.host), t)
+                           for t in with_host(timings_from_run(data), src.host))
+            card = card_from_run(data, src.host)
+            if card is not None:
+                cards[(card.run_id, card.host)] = card
 
     changes = load_changes(CHANGES.read_text(encoding="utf-8"))
-    ordered =sorted(rows.values(), key=lambda r: (r.ended_at, r.run_id, r.mission_index))
+    cfg = merged_config()
+    ordered = sorted(with_pairs(rows.values(), pair_within_s(cfg)),
+                     key=lambda r: (r.ended_at, r.run_id, r.mission_index, r.host))
     read = [r for r in ordered if r.score is not None]
     new = "none loaded (dry run)"
     if not dry_run:
         out = psql(load_script(rounds_csv(ordered), changes_csv(changes),
                                rankings_csv(sorted(rankings.values(),
-                                                   key=lambda r: (r.read_at, r.run_id))),
+                                                   key=lambda r: (r.read_at, r.run_id, r.host))),
                                resources_csv(sorted(samples.values(),
-                                                    key=lambda s: (s.session_start, s.elapsed_s))),
+                                                    key=lambda s: (s.session_start, s.elapsed_s,
+                                                                   s.host))),
                                sessions_csv(sorted(resource_sessions.values(),
-                                                   key=lambda s: s.session_start)),
+                                                   key=lambda s: (s.session_start, s.host))),
                                timings_csv(sorted(timings.values(),
-                                                  key=lambda t: (t.started_at, t.run_id, t.figure)))),
+                                                  key=lambda t: (t.started_at, t.run_id, t.figure,
+                                                                 t.host))),
+                               cards_csv(sorted(cards.values(),
+                                                key=lambda c: (c.started_at, c.run_id, c.host)))),
                    compose)
-        counts = [line for line in out.split() if line.isdigit()] + ["?"] * 5
+        counts = [line for line in out.split() if line.isdigit()] + ["?"] * 6
         new = (f"{counts[0]} new rows, {counts[1]} new squadron readings, "
-               f"{counts[2]} new resource samples, {counts[4]} new run timings")
-    timed_runs = len({run_id for run_id, _figure in timings})
+               f"{counts[2]} new resource samples, {counts[4]} new run timings, "
+               f"{counts[5]} new machine cards; team scores: {rank_teams(cfg, compose)}")
+    timed_runs = len({(run_id, host) for run_id, _figure, host in timings})
+    hosts = ", ".join(f"{h} {n}" for h, n in per_host.items())
     print(f"round-scores: {from_stats} sessions from stats files, {from_logs} from logs; "
-          f"{len(ordered)} rounds, {len(read)} read, score {sum(r.score for r in read):,}; "
+          f"{len(ordered)} rounds ({hosts}), {len(read)} read, "
+          f"score {sum(r.score for r in read):,}; "
+          f"{sum(r.pair is not None for r in ordered) // 2} team rounds paired; "
           f"{len(rankings)} squadron readings; {len(samples)} resource samples from "
           f"{len(resource_sessions)} sessions; {len(timings)} run timings from {timed_runs} "
-          f"run files; {len(changes)} changes; {new}")
+          f"run files; {len(cards)} machine cards; {len(changes)} changes; {new}")
     return 0
 
 

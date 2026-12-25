@@ -39,6 +39,8 @@ import os
 import threading
 import time
 
+from .machine_card import cpu_mhz, cpu_temp_c   # Design 023
+
 logger = logging.getLogger(__name__)
 
 _PROC = "/proc"
@@ -450,6 +452,8 @@ class ResourceSampler:
         obs["vscode_anon"] = _vscode_anon_mb()
         _la = read_loadavg()                      # ADR 095
         obs["load1"], obs["load5"], obs["load15"] = _la if _la else (None, None, None)
+        # Design 023: a hot or throttled machine flies as a slower one.
+        obs["cpu_temp_c"], obs["cpu_mhz"] = cpu_temp_c(), cpu_mhz()
         if self._first is None:
             self._first = dict(obs)
         if self._anchor is None and (now - self._session_start) >= self._warmup_s:
@@ -483,6 +487,7 @@ class ResourceSampler:
             f"game_swap_mb={_fmt(game_swap)} sys_swap_mb={_fmt(obs['sys_swap'])} "
             f"sys_used_mb={_fmt(obs['sys_used'])} vscode_anon_mb={_fmt(obs['vscode_anon'])}"
             f" load={_fmt(obs['load1'])}/{_fmt(obs['load5'])}/{_fmt(obs['load15'])}"
+            f" cpu_temp_c={_fmt(obs['cpu_temp_c'])} cpu_mhz={_fmt(obs['cpu_mhz'])}"
         )
         logger.info(line)
         return line

@@ -1,0 +1,68 @@
+{
+  "about": "ADR 251 D3: private Controller members used outside `class Controller`, per module and member. Lower with `make size-ratchet`; a new use is a hand edit with a line in `raised`.",
+  "unit": "accesses",
+  "accesses": {
+    "controller.py": {
+      "_capture": 1,
+      "_moving_to_emote": 2,
+      "_record_action_intent": 2,
+      "_simulate_os_input": 2,
+      "_target_range": 1,
+      "_target_tracker": 1
+    },
+    "hotkeys.py": {
+      "_analyzer": 17,
+      "_auto_respawn_restart": 2,
+      "_capture": 2,
+      "_capture_with_overlay": 1,
+      "_close_all_event": 2,
+      "_default_mission": 1,
+      "_disable_hotkeys": 2,
+      "_eject_stop": 1,
+      "_eject_stop_reason": 1,
+      "_exit_event": 2,
+      "_exit_script_hotkey": 1,
+      "_finish_round_event": 3,
+      "_finish_round_hotkey": 1,
+      "_handle_maneuver_key_press": 1,
+      "_last_acs_key_ts": 3,
+      "_last_b_press_time": 3,
+      "_last_cancel_key_ts": 3,
+      "_last_exit_press": 2,
+      "_last_finish_round_press": 3,
+      "_last_j20_key_ts": 3,
+      "_last_mission": 1,
+      "_last_mission_lock": 1,
+      "_on_auto_mission_hotkey": 1,
+      "_operator_stop_event": 3,
+      "_padlock_cooldown_until": 1,
+      "_padlock_engaged": 1,
+      "_set_last_mission": 1,
+      "_simulate_respawn_flag": 2,
+      "_start_default_mission": 1
+    },
+    "special_weapon.py": {
+      "_gun_cluster": 1,
+      "_gun_range_max_age_s": 1,
+      "_pursuing": 1,
+      "_target_range": 2
+    },
+    "weapon_range.py": {
+      "_analyzer": 1,
+      "_gun_cluster": 1,
+      "_gun_range_max_age_s": 1,
+      "_jet_on_record": 1,
+      "_target_range": 1
+    },
+    "wing_sweep.py": {
+      "_climb_emergency_requested": 1,
+      "_gun_cluster": 2,
+      "_gun_range_max_age_s": 1,
+      "_jet_on_record": 1,
+      "_jet_profiles": 1,
+      "_pursuing": 1,
+      "_target_range": 2
+    }
+  },
+  "raised": {}
+}

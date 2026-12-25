@@ -923,9 +923,9 @@ def test_toggle_weapon_loop_accepts_a_key_event(ctrl):
     """
     from types import SimpleNamespace
     ctrl.toggle_weapon_loop()                                              # direct call
-    assert ctrl._weapon_loop_active is True
+    assert ctrl.weapon_loop.active is True
     ctrl.toggle_weapon_loop(SimpleNamespace(name="x", is_injected=False))  # hotkey call
-    assert ctrl._weapon_loop_active is False
+    assert ctrl.weapon_loop.active is False
 
 
 def test_every_injectable_key_resolves_to_a_keysym():

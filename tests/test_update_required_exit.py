@@ -7,11 +7,10 @@ until the operator stopped it at 17:38. Only a game update clears the dialog, so
 wingman ends the session, closes the game, and exits without the ADR 202 code so
 make r does not relaunch into the same dialog.
 
-The pixels are tested in tests/test_stall_crops_ocr.py (slow, real OCR); these
-pin the gate and the wiring.
+The pixels are tested in tests/test_stall_crops_ocr.py (slow, real OCR), and main()'s
+exit in tests/test_main_exits.py; these pin the gate and the handler.
 """
 
-import re
 import time
 from pathlib import Path
 
@@ -80,12 +79,3 @@ def test_the_handler_sets_the_flag_and_clicks_nothing():
     # Before the cooldown, which would otherwise swallow repeat detections.
     assert handler.index('if crop == "STALL_UPDATE_REQUIRED":') < \
         handler.index("popup_click_allowed")
-
-
-def test_the_loop_breaks_and_the_shutdown_closes_the_game_without_cycling():
-    assert re.search(r"if update_required\.is_set\(\):\n(.*\n){1,6}?\s+"
-                     r"update_required_exit = True\n\s+break", MAIN_SRC)
-    close = MAIN_SRC[MAIN_SRC.index("elif update_required_exit:"):]
-    close = close[:close.index("elif finish_round_exit:")]
-    assert "_close_session()" in close
-    assert "should_restart" not in close and "cycle_restart" not in close

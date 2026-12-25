@@ -396,6 +396,10 @@ class SquadronRanking:
     def holds_play(self) -> bool:
         return self.active() or self.due()
 
+    def holds_lobby(self) -> bool:
+        """The leaderboard is up: the lobby's 45 s ESC waits (ADR 256's errands)."""
+        return self.active()
+
     def start(self, navigation: Navigation, on_done) -> threading.Thread:
         """Run the navigation on a thread of its own; `on_done(reading, why,
         navigation)` gets its answer. Active first: `holds_play` must not drop for

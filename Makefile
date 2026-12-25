@@ -40,13 +40,16 @@
 #   make y           -> run ADR37 replay integration smoke test (placeholder screenshots)
 #   make ti          -> run integration tests (PATH1 + PATH2 real-OCR, alias for make ocr)
 #   make newpaths    -> capture screenshots for PATH1 or PATH2 using live Wingman play
+#   make team-report -> ADR 258: how the latest team session went, both seats (VEDA only)
 #   make leak-check  -> ADR 092 leak gate over logs/ (0 pass, 1 fail, 2 insufficient)
 #   make invite      -> toggle whether Wingman accepts or rejects party invites
 #   make hud         -> toggle the live HUD picture (live_hud.png and its feh window)
+#   make rounds 30   -> restart the game every 30 rounds on this machine (ADR 202); no number: show it
 #   make p1          -> capture screenshots for PATH1 using live Wingman play
 #   make p2          -> capture screenshots for PATH2 using live Wingman play
 
-.PHONY: hooks upgrade-linux test-fast fsm hud-digits hud-digits-eval fast-pullout-lead size-ratchet session-report sr airspace-build trial-shares airspace grafana-check grafana grafana-ingest grafana-down leak-check leak-check-gate test test1 test2 docker-build docker-test docker-shell require-veda tp tp-full runtime-perf-csv-release runtime-perf-csv-preview runtime-perf-release runtime-perf-preview clean wrelease s d c t f n p squash q nb g updater r invite hud clip launch-game wait-game setup-capture capture-frame find-game move-game-window undecorate-game-window debug-crops y newpaths p1 p2 p3 rr-path1 rr-validate-path1 rr-path1-gate rr-live-path1 rr-live-validate-path1 rr-live-path1-gate calibrate recalibrate calibrate-crop add-crops screenshot ti preflight tree v frame install-launchers uninstall-launchers
+.PHONY: team-report team-backfill fleet-check fleet-pull fleet-deploy fleet-backfill fleet-status install-fleet-timer
+.PHONY: hooks upgrade-linux test-fast fsm hud-digits hud-digits-eval fast-pullout-lead size-ratchet session-report sr airspace-build trial-shares airspace grafana-check grafana grafana-ingest grafana-down leak-check leak-check-gate test test1 test2 docker-build docker-test docker-shell require-veda tp tp-full runtime-perf-csv-release runtime-perf-csv-preview runtime-perf-release runtime-perf-preview clean wrelease s d c t f n p squash q nb g updater r invite hud rounds clip launch-game wait-game setup-capture capture-frame find-game move-game-window undecorate-game-window debug-crops y newpaths p1 p2 p3 rr-path1 rr-validate-path1 rr-path1-gate rr-live-path1 rr-live-validate-path1 rr-live-path1-gate calibrate recalibrate calibrate-crop add-crops screenshot show ti preflight tree v frame install-launchers uninstall-launchers
 
 PYTHON ?= python
 HAS_UV := $(shell if command -v uv >/dev/null 2>&1; then echo 1; else echo 0; fi)
@@ -317,8 +320,9 @@ hud-digits-eval:
 fast-pullout-lead:
 	$(PYTHON_RUN) scripts/fast-pullout-lead.py $(if $(LOG),$(LOG),)
 
-# ADR 229: lower tests/size_ratchet.json to today's sizes after code shrinks.
-# It never raises a ceiling or adds an entry; tests/test_size_ratchet.py fails on growth.
+# ADR 229/251: lower tests/size_ratchet.json and tests/controller_port.json to today's
+# values after code shrinks. It never raises a ceiling or adds an entry. The tests fail
+# on growth, and on a shrink not banked by this target in the same change (ADR 251 D5).
 size-ratchet:
 	@$(PYTHON_RUN) scripts/size-ratchet.py --lower
 
@@ -391,15 +395,62 @@ sr: session-report
 # airspace-build runs it first because the ADR 202 loop runs airspace-build,
 # detached, after every session, so a loop already running picks it up. A
 # failure is printed and ignored, and the airspace rebuild still runs.
+#
+# Design 023: on a fleet peer both skip. A peer flies VEDA's shares and records, which
+# `make fleet-deploy` carries; each host learning from its own half of the rounds would
+# drift apart after one session. `fleet.py learns` fails only on a configured peer.
 trial-shares:
-	@$(PYTHON_RUN) scripts/trial-shares.py || echo "trial-shares: failed, ignored (ADR 211, ADR 221)"
+	@if $(PYTHON_RUN) scripts/fleet.py learns; then \
+	  $(PYTHON_RUN) scripts/trial-shares.py || echo "trial-shares: failed, ignored (ADR 211, ADR 221)"; \
+	else echo "trial-shares: skipped on a fleet peer, which flies VEDA's shares (Design 023)"; fi
 
 airspace-build: trial-shares
-	@$(PYTHON_RUN) scripts/airspace-record.py --with-live
-	@$(PYTHON_RUN) scripts/airspace-golden.py --show 0
-	@for r in test_screenshots/terrain/content-*/*/*-airspace.npz; do \
-	  $(PYTHON_RUN) test_screenshots/terrain/tools/export_scene.py $$r --html | grep -E "^wrote .*glb"; \
-	done
+	@if ! $(PYTHON_RUN) scripts/fleet.py learns; then \
+	  echo "airspace-build: skipped on a fleet peer, which flies VEDA's records (Design 023)"; \
+	else \
+	  $(PYTHON_RUN) scripts/airspace-record.py --with-live && \
+	  $(PYTHON_RUN) scripts/airspace-golden.py --show 0 && \
+	  for r in test_screenshots/terrain/content-*/*/*-airspace.npz; do \
+	    $(PYTHON_RUN) test_screenshots/terrain/tools/export_scene.py $$r --html | grep -E "^wrote .*glb"; \
+	  done; \
+	fi
+
+# Design 023: the fleet link between VEDA and its peers (scripts/fleet.py). Each target
+# reads `fleet:` from wingman/config.yaml and config.local.yaml, and says so when it is off.
+# `make r` runs the rest: VEDA pushes its tree at each session start and pulls when the loop
+# ends; a peer applies VEDA's last push at each start and fills its outbox at each end.
+fleet-check:
+	@$(PYTHON_RUN) scripts/fleet.py check
+
+fleet-pull: require-veda
+	@$(PYTHON_RUN) scripts/fleet.py pull
+
+fleet-deploy: require-veda
+	@$(PYTHON_RUN) scripts/fleet.py deploy $(if $(HOST),--host $(HOST),)
+
+fleet-backfill:
+	@$(PYTHON_RUN) scripts/fleet.py backfill
+
+fleet-status:
+	@$(PYTHON_RUN) scripts/fleet.py status
+
+install-fleet-timer: require-veda
+	@$(PYTHON_RUN) scripts/fleet.py install-timer
+
+# ADR 258: how a team's session went, from both seats' run files (scripts/team-report.py).
+# It pulls the peers' finished sessions first (PULL=0 skips it), then reports on the latest
+# team session, printed and written to docs/performance/current/team-report.md.
+#   make team-report                        the latest, any team
+#   make team-report TEAM=alpha             that team's latest
+#   make team-report RUN=20261223_205610    the team session that wingman session is in
+# team-backfill tags the rounds flown before ADR 258 off their logs; running it again is safe.
+team-report: require-veda
+	@if [ "$(PULL)" != "0" ]; then $(PYTHON_RUN) scripts/fleet.py pull \
+	  || echo "team-report: the pull failed; reporting on what is already here"; fi
+	@$(PYTHON_RUN) scripts/team-report.py report $(RUN) $(if $(TEAM),--team $(TEAM),)
+
+team-backfill: require-veda
+	@$(PYTHON_RUN) scripts/team-report.py backfill
 
 airspace:
 	@$(PYTHON_RUN) scripts/airspace-view.py $(if $(LOG),--replay $(LOG) --speed $(or $(SPEED),8) $(if $(START),--start $(START)))
@@ -606,10 +657,12 @@ endif
 # rebuilt (`make airspace-build`), detached at low priority so the relaunch does not wait;
 # the output goes to test_screenshots/terrain/airspace-after-session.txt.
 #
-# ADR 202: wingman exits 75 when session_cycle ended the session after its
-# rounds and has closed the game and waited. The loop then runs the game launch
-# steps again, for the same prefix, and starts wingman again. Any other exit
-# ends the loop: 'z' of the operator's own, Ctrl-C, SIGTERM, a crash.
+# ADR 202, ADR 260: wingman exits 75 once it has closed the game and waited, after
+# session_cycle's rounds or after a guard, a startup stall or a crash ended the
+# session (at most three of those in two hours). The loop then runs the game launch
+# steps again, for the same prefix, and starts wingman again. Any other exit ends
+# the loop: 'z' of the operator's own, Ctrl-C, SIGTERM, a failure that left the game
+# open.
 # CYCLE_MAKE, not $(MAKE): a recipe line naming $(MAKE) runs even under make -n,
 # and this recipe is one line, so `make -n r3` started wingman (2026-11-23).
 CYCLE_MAKE := $(MAKE)
@@ -622,8 +675,10 @@ r: $(GAME_LAUNCH_DEPS)
 	      || { status=$$?; echo "Session cycle (ADR 202): relaunch failed ($$status)"; break; }; \
 	  fi; \
 	  first=0; \
+	  $(PYTHON_RUN) scripts/fleet.py session-start || true; \
 	  $(WINGMAN_ACCOUNT_ENV) $(WINGMAN_ENV) $(WINGMAN_NESTED_ENV) $(WINGMAN_PREFIX_ENV) $(WINGMAN_NICE) $(PYTHON_RUN) -m wingman.main --log-file wingman.log $(RECORD_FLAG); \
 	  status=$$?; \
+	  $(PYTHON_RUN) scripts/fleet.py session-end --status $$status || true; \
 	  if [ $$status -ne 75 ]; then $(PYTHON_RUN) scripts/round-scores.py after-session; fi; \
 	  if [ -d test_screenshots/terrain ]; then ( nice -n 15 $(CYCLE_MAKE) --no-print-directory airspace-build \
 	    > test_screenshots/terrain/airspace-after-session.txt 2>&1 & ); fi; \
@@ -636,6 +691,21 @@ invite:
 # hud.write_live_png in config.local.yaml; the next wingman launch reads it.
 hud:
 	$(PYTHON_RUN) scripts/toggle-hud.py $(if $(CONFIG),--config "$(CONFIG)",)
+
+# ADR 202: how many rounds a session flies before the game restarts, written to
+# config.local.yaml for this machine (`make rounds 30`). The next session reads it,
+# the `make r` loop's relaunch included. The number is captured as 'p' captures its
+# message; a word that is not a number fails here, before make reaches it as a goal.
+ifeq ($(firstword $(MAKECMDGOALS)),rounds)
+  _ROUNDS := $(wordlist 2,$(words $(MAKECMDGOALS)),$(MAKECMDGOALS))
+  ifneq ($(_ROUNDS),)
+.DEFAULT:
+	@:
+  endif
+endif
+
+rounds:
+	@$(PYTHON_RUN) scripts/set-rounds.py $(_ROUNDS) $(if $(CONFIG),--config "$(CONFIG)",)
 
 # The game's display has its own clipboard (ADR 099), so desktop Ctrl-C never
 # reaches it. This puts TEXT there for Ctrl-V in the game (Job Aid 013).
@@ -801,6 +871,23 @@ r4: WINE_PREFIX := $(ACCT4_PREFIX)
 r4: WINGMAN_ENV += WINGMAN_ACCOUNT=acct4
 r4: ensure-virtual-desktop r
 
+# ADR 256: a team's two seats from one command: `make alpha` (r and r3), `make
+# bravo` (r1 and r2) or `make charlie` (r4 and r3), the leader's target first, as
+# teams.roster in wingman/config.local.yaml seats them. scripts/team.py checks both
+# machines and refuses while a session runs on either; deploys this tree to
+# the fleet peer (DEPLOY=0 skips it); starts the member there in the systemd
+# user unit wingman-<target>; and prints the leader's target, which then flies
+# here in the foreground as its own target would, ADR 202 loop included.
+# WINGMAN_TEAM tells each seat its team, since acct3 is the member of two; by hand,
+# `make r3 WINGMAN_TEAM=charlie` does the same. A plain `make rN` names no team, so it
+# flies solo and invites nobody (D13).
+# HOST= names the peer when fleet.pull.hosts lists more than one; `make alpha
+# v` records the leader's session. CYCLE_MAKE, not $(MAKE): under `make -n
+# alpha` neither team.py nor the leader runs (see r above).
+alpha bravo charlie:
+	@leader=$$($(PYTHON_RUN) scripts/team.py start $@ $(if $(HOST),--host $(HOST),) $(if $(filter 0,$(DEPLOY)),--no-deploy,)) || exit $$?; \
+	exec $(CYCLE_MAKE) --no-print-directory $$leader WINGMAN_TEAM=$@ $(filter v,$(MAKECMDGOALS))
+
 install-launchers:
 	@scripts/install-launchers.sh install --desktop --pin
 
@@ -828,7 +915,7 @@ nested-status:
 nested-stop:
 	@$(PYTHON_RUN) scripts/nested-display.py stop
 
-.PHONY: g1 g2 g3 g4 r1 r2 r3 r4 ensure-virtual-desktop sync-settings-1 sync-settings-2 sync-settings-3 sync-settings-4 sync-account-settings export-keybindings deploy-keybindingsstop-game nested-setup nested-focus nested-status nested-stop
+.PHONY: g1 g2 g3 g4 r1 r2 r3 r4 alpha bravo charlie ensure-virtual-desktop sync-settings-1 sync-settings-2 sync-settings-3 sync-settings-4 sync-account-settings export-keybindings deploy-keybindingsstop-game nested-setup nested-focus nested-status nested-stop
 
 # Launch MetalStorm via umu-run + GE-Proton (no Heroic UI click needed).
 # Always kills any stale instance and relaunches fresh so the window comes to front.
@@ -1135,3 +1222,13 @@ add-crops:
 #   tests/test-output/screenshot_*.png, as often as you like; Backspace exits.
 screenshot:
 	uv run --active python tests/screenshot.py
+
+# ADR 257: open the newest `v` (or `make screenshot`) picture in VS Code. `make show N=3`
+#   opens the last three, newest first: VS Code shows the first one it is given.
+#   The time is in the name, so name order is age order.
+N ?= 1
+show:
+	@files=$$(ls tests/test-output/ 2>/dev/null | grep '^screenshot_.*\.png$$' | LC_ALL=C sort -r | head -n $(N) | sed 's|^|tests/test-output/|'); \
+	if [ -z "$$files" ]; then echo "No screenshots in tests/test-output/ yet: press v in a run."; exit 1; fi; \
+	echo "$$files"; \
+	code $$files

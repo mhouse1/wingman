@@ -10,6 +10,7 @@ import pytest
 
 from wingman.agreement_trial import AgreementTrial
 from wingman.closing_brake import ClosingBrake
+from wingman.flare_roll import ChaseRollTrial
 from wingman.golden_follow import GoldenFollowTrial
 from wingman.lead_aim import LeadAimTrial
 from wingman.lead_ring import RingAimTrial
@@ -67,6 +68,7 @@ def _subclasses(rng):
         (PursuitHoldTrial(0.5, rng=rng), ("hold", "evade")),
         (RingAimTrial(0.5, rng=rng), ("ring", "marker")),
         (LeadAimTrial(0.5, rng=rng), ("lead", "marker")),
+        (ChaseRollTrial(0.5, rng=rng), ("short", "full")),
         (GoldenFollowTrial(0.5, rng=rng), ("follow", "control")),
         (ClosingBrake(0.5, 3.0, 100.0, 50.0, 2.0, 5.0, rng=rng), ("brake", "control")),
         (TurnBrake(0.5, 0.3, 0.1, 2.0, 1.0, 3.0, rng=rng), ("brake", "control")),
@@ -315,6 +317,7 @@ import re  # noqa: E402
 from wingman import mission_stats  # noqa: E402
 from wingman.known_air import KnownAirTrial  # noqa: E402
 from wingman.overhang_way_out import OverhangWayOut  # noqa: E402
+from wingman.point_run import PointRunTrial  # noqa: E402
 from wingman.round_trial import TRIAL_SPECS, round_arm_events, trial_spec  # noqa: E402
 
 
@@ -359,11 +362,13 @@ def test_each_trial_class_draws_the_arms_its_row_names(monkeypatch):
         "hold_target": PursuitHoldTrial(0.5, rng=rng),
         "gun_aim": RingAimTrial(0.5, rng=rng),
         "lead_aim": LeadAimTrial(0.5, rng=rng),
+        "chase_roll": ChaseRollTrial(0.5, rng=rng),
         "golden_follow": GoldenFollowTrial(0.5, rng=rng),
         "close_brake": ClosingBrake(0.5, 3.0, 100.0, 50.0, 2.0, 5.0, rng=rng),
         "turn_brake": TurnBrake(0.5, 0.3, 0.1, 2.0, 1.0, 3.0, rng=rng),
         "known_air": KnownAirTrial(0.5, rng=rng),
         "overhang": OverhangWayOut(0.5, rng=rng),
+        "point_run": PointRunTrial(0.5, rng=rng),
         "pullout_floor": _make_ctrl(monkeypatch).pullout_rock_trial,
     }
     for tag, trial in by_tag.items():

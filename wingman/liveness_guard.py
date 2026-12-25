@@ -22,6 +22,12 @@ long battle produces few state changes but plenty of OCR, and a quiet lobby
 produces little OCR but transitions normally. Only losing both at once is a
 stall, which is exactly what the livelock looked like.
 
+A lobby wingman keeps on purpose is progress too (`holds`: a squadron visit, or a seat
+of an ADR 256 team waiting for its partner). On 2026-12-23 the soft limit logged an
+ERROR 300 s into such a wait. No seat flies alone (ADR 256 D9), so a team's wait has no
+end of its own, and relaunching this seat would not bring the partner back:
+`team_wait.TeamWaitAlarm` reports a long one instead (ADR 262).
+
 A finished session with an honest summary is far more useful than a process
 that logs for eight hours and flies for one.
 """
@@ -35,12 +41,13 @@ logger = logging.getLogger(__name__)
 class LivenessGuard:
     """Self-throttled progress watchdog. Call `note_progress` and `check`."""
 
-    def __init__(self, cfg: "dict | None" = None, clock=time.time):
+    def __init__(self, cfg: "dict | None" = None, clock=time.time, holds=None):
         cfg = cfg or {}
         self._enabled = bool(cfg.get("enabled", True))
         self._soft_s = float(cfg.get("stall_limit_s", 300.0))
         self._hard_s = float(cfg.get("hard_limit_s", 900.0))
         self._clock = clock
+        self._holds = holds         # () -> bool: True while a lobby is kept on purpose
         self._last_progress = clock()
         self._soft_fired = False
         self._hard = False
@@ -70,6 +77,8 @@ class LivenessGuard:
         if not self._enabled:
             return False
         try:
+            if self._holds is not None and self._holds():
+                self.note_progress("a lobby kept on purpose")
             stalled = self.stalled_for(now)
             if stalled >= self._hard_s and not self._hard:
                 self._hard = True

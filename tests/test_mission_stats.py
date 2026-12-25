@@ -6,6 +6,7 @@ import pytest
 
 from wingman.mission_stats import MissionStatsTracker
 from wingman.round_performance import RoundPerformance
+from wingman.stall_guard import SlowSpells
 
 
 # ---------------------------------------------------------------------------
@@ -458,6 +459,21 @@ class TestJsonSerialisation:
         assert data["run_id"] == "test_run_002"
         assert len(data["missions"]) == 1
         assert data["missions"][0]["outcome"] == "click_to"
+
+    def test_each_round_records_its_slow_spells(self, tmp_path):
+        """ADR 264: the count and the seconds are filled while the round is flown."""
+        spells = SlowSpells(floor_kph=300.0, confirm=2)
+        t = MissionStatsTracker(version="test", output_dir=str(tmp_path), slow_spells=spells)
+        t._startup_done = True
+        for battle, speeds in ((0.0, (500, 280, 250, 310)), (100.0, (500, 600))):
+            _enter_battle(t, ts=battle)
+            for i, speed in enumerate(speeds):
+                spells.note(speed, battle + 1.5 * i)
+            _leave_battle(t, ts=battle + 50.0)
+        t.finalize(run_id="test_run_003")
+        data = json.loads((tmp_path / "current" / "run_test_run_003_stats.json").read_text())
+        assert [m["slow_spells"] for m in data["missions"]] == [
+            {"count": 1, "seconds": 3.0}, {"count": 0, "seconds": 0.0}]
 
     def test_run_id_defaults_to_session_timestamp(self, tmp_path):
         t = _tracker(tmp_path)

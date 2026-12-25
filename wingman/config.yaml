@@ -79,6 +79,7 @@ jet_profile:
     mig23:
       match: MIG-23
       special_weapon: {ability: flare_burst, trigger: incoming}
+      wing_sweep: true
     jas39:
       match: JAS39
       special_weapon: {ability: cloak, trigger: ready}
@@ -88,6 +89,19 @@ jet_profile:
     tornado:
       match: TORNADO
       special_weapon: {ability: towed_decoy, trigger: incoming}
+      wing_sweep: true
+    # ADR 248 (operator, 2026-12-22): the swing-wing jets sweep their wings on `w`,
+    # back for a far pursuit and a climb, spread for a lock warning and a target
+    # under 2 km (wing_sweep below). The Tornado and MiG-23 above have it too.
+    f14:
+      match: F-14
+      wing_sweep: true
+    f111:
+      match: F-111
+      wing_sweep: true
+    su22:
+      match: SU-22
+      wing_sweep: true
     # Design 021 hit counter rev 7: the Su-47's gun hits are multiples of 21
     # (21, 42, 63, 84, 105 with no missile near, 2026-11-14) and its missile
     # hits 155 to 172, so its gun steps run past the default 60.
@@ -355,6 +369,13 @@ crops:
     coords:
     - [0.2792, 0.569]
     - [0.315, 0.6263]
+  # ADR 248: the wing glyph above the W key cap, the jet's silhouette (a cross
+  # with the wings spread, a delta swept). The slot is x 1446-1501, y 1088-1143 on
+  # 1920x1200; the box keeps a margin round it so the glyph never touches its edge.
+  WING_SWEEP:
+    coords:
+    - [0.75, 0.905]
+    - [0.7844, 0.96]
   # ADR 173 D2b: the gun heat bar under the crosshair (Design 021: x 760-1160, fill
   # at y 810-815 over a green bracket at 816-818 on 1920x1200).
   GUN_HEAT:
@@ -425,6 +446,48 @@ crops:
     - [0.0417, 0.0067]
     - [0.1484, 0.045]
     text: [INVITEPLAYERS, INVITEPLAY, VITEPLAYERS]
+  # ADR 256, teams. The lobby's PARTY panel, its whole column: PARTY (n/5) and
+  # INVITE TO PARTY move down with each member and with event banners (ADR 196 D2),
+  # so they are looked for by OCR here (screenshot_20261223_154804: INVITE TO PARTY
+  # at 1630,186 px alone, screenshot_20261102_231819: at 1631,239 px with two).
+  TEAM_PARTY_PANEL:
+    coords:
+    - [0.82, 0.06]
+    - [0.995, 0.45]
+  # INVITE PLAYERS (test_screenshots/STALL_INVITE_PLAYERS.png): its list, section
+  # headers, statuses and each row's INVITE button; the names' column, where a boxed
+  # name's squares are found; and the back arrow left of the title (50-72,15-47 px).
+  # The page comes at two scales: names at 778-910 px on that screen, at 545-770 px
+  # on the 2026-12-23 live one (test_screenshots/teams/20261223_171748_alpha_not-
+  # listed.png). The names' column spans both and stops short of the trophies,
+  # which sit at 955 px in both.
+  TEAM_INVITE_LIST:
+    coords:
+    - [0.26, 0.055]
+    - [0.995, 0.995]
+  TEAM_INVITE_NAMES:
+    coords:
+    - [0.26, 0.055]
+    - [0.495, 0.995]
+  TEAM_BACK:
+    coords:
+    - [0.022, 0.008]
+    - [0.042, 0.045]
+  # INVITE PLAYERS' ALLOW PARTY INVITES FROM, top left: where its bar is looked for,
+  # a black bar about 7.8 times as wide as tall with an arrow at each end (46-303,
+  # 165-198 px on the 2026-12-23 page, 65-432,209-256 on the 2026-10-11 one). It stops
+  # above INVITE SQUADRON (295 px down on the one, 395 on the other), whose click
+  # messages the whole squadron.
+  TEAM_ALLOW_INVITES:
+    coords:
+    - [0.01, 0.07]
+    - [0.25, 0.24]
+  # ADR 256 D11: the INVITED dialog's sender, the line under "You have been invited to a
+  # party by" (test_screenshots/INVITED.png). A team's member accepts only its leader's.
+  TEAM_INVITER:
+    coords:
+    - [0.2, 0.296]
+    - [0.8, 0.374]
   STALL_SELECT_GAME_MODE:
     # 2026-12-04 15:57: REVEAL_ALL's blind second click landed on the lobby's
     # mode tile above PLAY and opened this screen; ESC (BACK) closes it.
@@ -573,9 +636,9 @@ crops:
 #               MetalStorm running so the operator can keep flying by hand,
 #               even mid-battle; wingman waits in standby. A second press
 #               closes everything. Ctrl-C during standby leaves it all up.
-# Guard-triggered exits and the startup-stall exit are unaffected: they mean
-# "restart wingman" or "come and look", so the client and its display stay up.
-# close_game: false disables standby too — nothing would be left to close.
+# A guard's exit, the startup stall and a crash close the game only to relaunch it
+# (session_cycle.recovery, ADR 260); otherwise the client and its display stay up.
+# close_game: false disables standby and those relaunches too.
 finish_round_then_exit:
   close_game: true            # false stops wingman only, leaving game + display
   game_term_grace_s: 5.0      # SIGTERM to SIGKILL, matching launch-game's settle
@@ -592,6 +655,17 @@ session_cycle:
   enabled: true
   rounds: 30                  # 2 for the 2026-11-23 trial; 30 is about 3.5 h
   wait_s: 120
+  # ADR 260: the liveness guard, the memory guard, the startup stall and a crash
+  # used to end make r's loop with nobody there. They now close the game and relaunch
+  # as the cycle does, at most max_relaunches times in window_s (counted across
+  # sessions); after that they stop as before, with the game left open. Never over
+  # the operator: not while they hold the lobby or the round, nor within
+  # operator_quiet_s of a key or a click of theirs on the game's window. 0
+  # relaunches turns it off.
+  recovery:
+    max_relaunches: 3
+    window_s: 7200
+    operator_quiet_s: 900
 # ADR 238 (Design 022 Phase 7): the score popup right of the reticle (a running
 # total over the latest event's label: DESTROYED, CAPTURED, HOLDING, DEFENDED)
 # read on the OCR pool at most every min_interval_s in battle, and each step of
@@ -715,6 +789,17 @@ respawn_detection:
   text_hsv_lower: [0, 0, 180]
   text_hsv_upper: [180, 50, 255]
   mode: dual
+# ADR 253: the OCR pool, sized to the machine (wingman/ocr_pool.py). Each pool thread owns an
+# EasyOCR reader, and torch gave each reader a team of one thread per physical core; the battle
+# pass reads eight crops together, so eight such teams ran at once. torch_threads 0 gives each
+# reader two threads when the CPUs left after reserve_cpus (the game and the rest of wingman)
+# can run the pass's eight jobs at once, and one thread when they cannot; more than two read
+# these small crops no faster. A positive value is used as given. A machine that needs other
+# values sets them in its untracked config.local.yaml: none go here (the repository is public).
+ocr_pool:
+  workers: 13
+  torch_threads: 0
+  reserve_cpus: 4
 health:
   death_no_digits_s: 6.0
   max_plausible: 500
@@ -744,6 +829,22 @@ health:
   respawn_stall_capture: {enabled: true, capture_after_s: 30.0, recapture_interval_s: 20.0,
     max_per_session: 12}
 fuel: {stale_after_s: 6.0, rearm_margin_pct: 5}
+# ADR 248 (operator, 2026-12-22): on a jet whose profile sets wing_sweep (the
+# swing-wing jets), `w` sweeps the wings back for a far pursuit and a climb and
+# spreads them for a LOCK WARNING or INCOMING and a pursued target under 2 km.
+# The state is read off the WING_SWEEP glyph, never counted: the glyph's width
+# over its length was 0.45-0.67 swept and 0.896-1.03 spread on 1,537 demonstration
+# frames of five airframes, hence split_ratio 0.78. A target between
+# spread_under_km and swept_from_km changes nothing, and a near reading holds for
+# near_hold_s, so a target around 2 km makes one spread and sweep-back pair at most
+# in that time. Nothing sweeps back under
+# sweep_from_kph of HUD speed: the operator swept back only from about 620 kph in
+# the demonstrations. The game ignores `w` for
+# about 3 s after a press (the slot's grey fill), hence min_interval_s; a press the
+# glyph has not answered by retry_s is repeated, up to max_presses.
+wing_sweep: {enabled: true, confirm_reads: 2, stale_after_s: 5.0, split_ratio: 0.78,
+  spread_under_km: 2.0, swept_from_km: 2.5, far_reads: 2, near_hold_s: 10.0, sweep_from_kph: 650,
+  min_interval_s: 3.5, retry_s: 4.5, max_presses: 2}
 # ADR 173: the special weapon's ring (crop SPECIAL_WEAPON) and when `q` goes out.
 # A sector of the ring is lit when its brightest pixels reach min_value at no more
 # than max_saturation and stand inside_margin above the disc inside the ring and
@@ -935,6 +1036,9 @@ incoming_detection:
   incoming_debounce_ms: 500
   incoming_template_scales: [1.0]
   incoming_template_sources: [test_screenshots/INCOMING.png]
+  # ADR 254: the flare burst goes out from a thread of its own as soon as a detection
+  # is cached, not when the main loop next looks; 0 leaves it to the main loop.
+  flare_trigger_poll_s: 0.025
 # SAF-001 / ADR 059: a respawn ENDS manual takeover and the last mission resumes
 # automatically. The operator took the aircraft to fly the life they were in;
 # once it is over there is nothing left to hold, and requiring a keypress after
@@ -1227,10 +1331,15 @@ behavior_tree:
   # FR-011 / ADR 164: every alert also holds roll-right, a barrel roll that leaves
   # the flight path alone, until flare_roll_after_s after the burst's last flare
   # (the operator's 2 s); a fault cap at flare_roll_max_s. Independent of enabled.
+  # ADR 250 (Design 022, operator 2026-12-22): in a `short` round, drawn with
+  # chase_roll.share, a roll begun while the chase had its target within view_s
+  # (Design 022's 2 s) lets go of the key at max_s, the operator's length. Its
+  # wait goes on with the key up, so the same warning starts no second roll.
   missile_evade: {afterburner_clear_s: 4.0, afterburner_max_s: 20.0,
     enabled: true, clear_seconds: 3.0, min_clear_samples: 2, max_manoeuvre_s: 6.0,
     max_hold_s: 15.0, pitch_down: false,
-    flare_roll_after_s: 2.0, flare_roll_max_s: 15.0}
+    flare_roll_after_s: 2.0, flare_roll_max_s: 15.0,
+    chase_roll: {share: 0.5, max_s: 1.5, view_s: 2.0}}
   # ADR 134 D8: a real hysteresis band, not one shared threshold. Burn from
   # wherever fuel is down to min_fuel_pct, then let it recharge (ADR 075) up
   # to rearm_fuel_pct before holding again — the operator's explicit design
@@ -1246,7 +1355,8 @@ behavior_tree:
   # (note_stall_prevention), same shape as afterburner_cruise above — runs
   # regardless of which tactic currently owns the airframe, including
   # Climb's own emergency airbrake hold (a near-stall is a physical fact,
-  # not a tactical decision).
+  # not a tactical decision). confirm_reads counts separate HUD readings,
+  # not ticks, and also makes a slow spell in the run file (ADR 264).
   stall_prevention: {enabled: true, min_speed_kph: 300, confirm_reads: 2}
   climb:
     enabled: true
@@ -1729,6 +1839,38 @@ squadron_ranking:
   squadron: Mobius Squadron
   capture: true
 
+# ADR 256: teams of two wingmen flying in one party. Each team in `roster` has a
+# leader and a member, each a WINGMAN_ACCOUNT: acct1 for `make r`, acct2 to acct4
+# for `make r2` to `make r4`, and main for `make r1`, which sets none. The leader
+# invites the member from INVITE PLAYERS in each solo lobby, every retry_after_s,
+# and waits up to join_wait_s after each INVITE for it to join. The member waits in
+# each solo lobby for the invite, and accepts it whatever accept_invite says (ADR 196).
+# Neither clicks PLAY alone: a party's lobby shows READY, and PLAY is held while it
+# shows (operator, 2026-12-23). Neither takes anyone else's invite (D11): the leader
+# rejects every one, and the member only takes one whose dialog (TEAM_INVITER) names
+# its leader. An account may sit in more than one team: `make alpha`, `make bravo` and
+# `make charlie` name theirs in WINGMAN_TEAM (D12). A plain `make rN` names none, so it
+# flies solo and invites nobody (D13). A seat that has waited alone for alone_alarm_s
+# logs an ERROR, sounds the cue and notes it in the run file, and goes on waiting
+# (ADR 262); 0 turns the alarm off.
+# `names` spells each account's in-game name as the game does, boxed letters and
+# all. The roster and the names are the operator's: set them, and `enabled`, in
+# wingman/config.local.yaml. `capture` keeps the INVITE PLAYERS frame of each try
+# in test_screenshots/teams/.
+teams:
+  enabled: false
+  names: {}
+  roster: {}
+  join_wait_s: 90.0
+  retry_after_s: 60.0
+  alone_alarm_s: 900.0
+  step_timeout_s: 8.0
+  capture: true
+  # ADR 258, `make team-report`: two seats' rounds are one when they start this close (1 to
+  # 5 s on 2026-12-23), and sessions this close together are one team session.
+  pair_within_s: 60.0
+  session_gap_s: 900.0
+
 # ADR 167: each round's jet, read off the lobby as PLAY is clicked. `capture` keeps
 # the label each name was read from, and the whole frame when none came of it, in
 # test_screenshots/jet_name/. ADR 168: `recheck_s` is how often the label is read
@@ -1741,6 +1883,12 @@ jet_name:
 # the session stats files (`make grafana`). Off here, so a clone runs none of
 # it; the operator switches it on per machine in config.local.yaml.
 score_dashboard:
+  enabled: false
+
+# Design 023: the fleet link between VEDA and its peers (make fleet-check, fleet-pull).
+# Off here. Each host turns it on, with its peers' names and addresses, in its untracked
+# config.local.yaml: the repository is public.
+fleet:
   enabled: false
 
 # Code Review 019 cycle 11 (operator, 2026-10-15: "shadow first"): relative
@@ -2244,6 +2392,35 @@ pursuit_mode:
   air_superiority:
     enabled: true
     actuate: true
+    # ADR 263 (wingman/point_run.py): in `share` of the rounds wingman flies low
+    # through a point its team does not hold, red or neutral, checks on the score
+    # bar that it is captured, and comes round again when it is not.
+    # The other rounds fly as before. share 0 = off: nothing is read, drawn or
+    # tagged. A run starts on a marker within start_within_m and then keeps the
+    # steering over a target and, while weapons remain, over the resupply. The
+    # nose goes below the marker, by max_below_deg at most and no steeper than
+    # max_dive_deg, until the aircraft is above_m over the point's height; that
+    # is meant to happen level_m before it. A marker lost within pass_within_m is
+    # being flown through, and just before the point the nose comes up to
+    # climb_deg. Not captured, the aircraft flies on for away_m, over_m over the
+    # point's height, and turns back flat. The run is given up after max_passes,
+    # after max_s, or with neither marker nor pin for lost_s; a point given up on
+    # starts no other run for rest_s.
+    point_run:
+      share: 0.5
+      start_within_m: 4500
+      level_m: 1000
+      above_m: 200
+      max_dive_deg: 25
+      max_below_deg: 8
+      pass_within_m: 1500
+      climb_deg: 15
+      over_m: 400
+      away_m: 1400
+      max_passes: 3
+      max_s: 90
+      lost_s: 10
+      rest_s: 30
   # Operator, 2026-10-09: "at round end it prints how many air superiority targets,
   # resupply, and priority targets are captured ... it should not read the score
   # bar, only track when wingman flies through the targets". The session's totals
@@ -2829,6 +3006,9 @@ telemetry:
   max_speed_mph: 2000
   max_altitude_ft: 60000
   max_speed_change_mph_s: 300
+  max_speed_fall_kph_s: 300    # ADR 264: a faster fall is a lost digit until a second
+                               # reading agrees (the airbrake takes off 100 to 300).
+                               # 0 turns it off.
   plausibility_margin: 1.5
   max_gate_dt_s: 1.5
   reseed_after_rejections: 3
@@ -2996,6 +3176,12 @@ terrain_service:
       minimap: test_screenshots/terrain/content-2026-10-28_08-50/arctic-3-day/arctic-3-minimap.png
       height: test_screenshots/terrain/content-2026-10-28_08-50/arctic-3-day/arctic-3-snow-height-16m.npz
       mpp_at_320px: 24     # zoomed in: Design 017, 2026-11-26: 1% of 398 snow crops fixed at 34, 57% at 24
+    # New in the 2026-12-18 content build (first flown 2026-12-21); the other six maps' scenes
+    # are byte-identical in that build. Day scene only, no lighting variants. The shared scale:
+    # 140 of 142 black-box crops from 2026-12-21 fixed at 32 to 34, none at 24.
+    COLOSSUS:
+      minimap: test_screenshots/terrain/content-2026-12-18_14-36/colossus-day/colossus-minimap.png
+      height: test_screenshots/terrain/content-2026-12-18_14-36/colossus-day/colossus-height-16m.npz
 # ADR 090 — bound the unfixed Performance 008 leak. Soft limit stops at the
 # next lobby (no mission in flight); hard limit stops immediately, because an
 # OOM kill can take the whole desktop session down with it.

@@ -718,7 +718,10 @@ def main(argv=None) -> int:
     print(f"manual flight (Phase 0): {manual['lines']} TERRAIN lines, {manual['fixes']} with a fix, "
           f"{manual['samples']} accepted samples")
     report = {"logs": used, "counts": dict(counts), "manual": dict(manual), "arenas": {}}
-    for arena in sorted(per_arena):
+    # Every configured arena gets a record, an empty one before its first fix, so a new map's
+    # scene (export_scene.py) and `make airspace` show its geometry from the start (Colossus,
+    # 2026-12-21: flown before terrain_service knew it, so no TERRAIN: fix in any log).
+    for arena in sorted(set(per_arena) | set(height_of)):
         d = per_arena[arena]
         height_path = height_of[arena]
         height = HeightMap.load(height_path)

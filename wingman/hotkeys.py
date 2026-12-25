@@ -146,14 +146,11 @@ def register_hotkeys(ctrl, keyboard_module) -> None:
                 # Home, which wingman never presses, so this cannot match
                 # today; it stays for a rebinding to a key wingman presses
                 # (CR-020-09).
-                with ctrl._programmatic_key_lock:
-                    if (ctrl._programmatic_key_counts.get(MISSION_J20_KEY, 0) > 0
-                            or time.time() < ctrl._prog_release_grace_until.get(
-                                MISSION_J20_KEY, 0.0)):
-                        logger.debug(
-                            "Controller: '%s' key is wingman's own injected press (echo), ignoring",
-                            MISSION_J20_KEY)
-                        return
+                if ctrl.input_layer.own_press(MISSION_J20_KEY) is not None:
+                    logger.debug(
+                        "Controller: '%s' key is wingman's own injected press (echo), ignoring",
+                        MISSION_J20_KEY)
+                    return
                 now = time.time()
                 if now - ctrl._last_j20_key_ts < 0.5:  # debounce: ignore key-repeat
                     return
@@ -377,11 +374,8 @@ def register_hotkeys(ctrl, keyboard_module) -> None:
                 # guard the loop's own padlock_camera() presses echo back through
                 # this hook and set the 10s cooldown on every tick, halving the
                 # effective cadence from 6s to ~12s (observed 2026-07-30).
-                with ctrl._programmatic_key_lock:
-                    if ctrl._programmatic_key_counts.get(PADLOCK_CAMERA, 0) > 0:
-                        return
-                    if time.time() < ctrl._prog_release_grace_until.get(PADLOCK_CAMERA, 0.0):
-                        return
+                if ctrl.input_layer.own_press(PADLOCK_CAMERA) is not None:
+                    return
                 cooldown = 10.0
                 ctrl._padlock_cooldown_until = time.time() + cooldown
                 # ADR 140 D3: a genuine manual press, outside padlock_camera()'s

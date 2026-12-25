@@ -2,7 +2,7 @@
 
 | Status | Date       | Wingman Version |
 |--------|------------|-----------------|
-| Draft  | 2026-10-02 | 1.9.0           |
+| Accepted | 2026-10-02 | 1.9.0         |
 
 Extends [ADR 099](099-nested-display-lane-for-unattended-operation.md). Evidence:
 [Anomaly 010](../anomaly/010-enter-frames-the-game-window-after-alt-tab.md).
@@ -73,5 +73,11 @@ after 2.0 s, the focused window received `KeyRelease` 64, and a held `e`
       chord untouched, the timer restarting per press, wingman's held keys
       untouched, every host-shortcut modifier covered, a failing display, a
       prompt stop.
-- [ ] Live: the log shows `XKey: released Alt_L on :3` after the operator
+- [x] Live: the log shows `XKey: released Alt_L on :3` after the operator
       Alt+Tabs away, and an Enter in the game window afterwards does not frame it.
+      Recorded 2026-12-23 from VEDA's logs of 2026-12-15 to 2026-12-23: 174
+      releases, and in the 55 cases where an Enter followed in the same session,
+      the first one never framed the window ([Anomaly 010](../anomaly/010-enter-frames-the-game-window-after-alt-tab.md), "Live check").
+
+The gap named under Consequences, an Alt+Tab away and back within 1.5 s, is
+repaired by [ADR 220](220-a-framed-game-window-is-put-back-to-borderless.md).

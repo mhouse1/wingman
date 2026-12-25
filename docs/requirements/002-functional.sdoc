@@ -273,7 +273,13 @@ when a hard-emergency climb takes the airframe. A burst that never reports
 its last flare shall not hold it longer than
 behavior_tree.missile_evade.flare_roll_max_s after it began, unless the
 warning is still being detected. The roll shall hold whether or not the
-pursuit has its target in view (ADR 184).
+pursuit has its target in view (ADR 184), with one exception. In a round
+where ADR 250's per-round trial draws its short arm, a hold that begins
+while the pursuit has had its target in view within
+behavior_tree.missile_evade.chase_roll.view_s shall release the roll control
+behavior_tree.missile_evade.chase_roll.max_s after it began. Until the
+interval above has passed, further detections shall extend that interval
+and shall not start a second hold.
 <<<
 RATIONALE: >>>
 Operator, 2026-10-27; ADR 164. The roll is a continuous barrel roll about
@@ -299,6 +305,10 @@ pinned by tests/test_flare_roll.py. ADR 181 (operator, 2026-11-15) had
 withheld the roll with a target in view; ADR 184 (operator, 2026-11-16)
 restores it there and holds it until the warning has been gone
 flare_roll_after_s, because the roll had stopped happening on most alerts.
+ADR 250 (Design 022, operator 2026-12-22) shortens a hold begun in a chase
+in half the rounds, as a trial judged on score: after a warning in a chase,
+wingman died within 10 s more often than the operator, who rolls briefly.
+The hold's timing is RollWait (wingman/flare_roll.py).
 <<<
 
 [REQUIREMENT]

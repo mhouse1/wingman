@@ -65,6 +65,7 @@ from .behavior_tree import (
     tree_status_text,
 )
 from .engage_nav import RING_LONG, RING_MID, RING_SHORT, EngageNavigator, bin_rings
+from .flare_trigger import FlareTrigger
 from .golden_follow import FOLLOW, descent_ring
 from .icon_steering import find_ring_icons
 from .known_air import escape_act, log_low_air
@@ -131,13 +132,14 @@ _BATTLE_STATES = BATTLE_STATES
 
 # The controller's per-round trial draws, called in this order at each round start
 # (the round tags they send are TRIAL_SPECS's): ADR 172's terrain agreement, Design
-# 021 Phase 3's gun ring, ADR 247's lead aim, ADR 179's closing brake, the turn
-# brake (operator, 2026-11-21), ADR 181's chase hold, ADR 222's pull-out rock,
-# ADR 204's start climb and ADR 205's golden-path follower.
+# 021 Phase 3's gun ring, ADR 247's lead aim, ADR 250's chase roll, ADR 179's
+# closing brake, the turn brake (operator, 2026-11-21), ADR 181's chase hold, ADR
+# 222's pull-out rock, ADR 204's start climb and ADR 205's golden-path follower.
 _ROUND_START_DRAWS = (
     "agreement_trial_new_round", "gun_aim_new_round", "lead_aim_new_round",
-    "closing_brake_new_round", "turn_brake_new_round", "pursuit_hold_new_round",
-    "pullout_rock_new_round", "start_climb_new_round", "golden_follow_new_round",
+    "flare_roll_new_round", "closing_brake_new_round", "turn_brake_new_round",
+    "pursuit_hold_new_round", "pullout_rock_new_round", "start_climb_new_round",
+    "golden_follow_new_round", "point_run_new_round",
 )
 
 # ADR 173: a low_flares special weapon without its own `flares_at` fires at the
@@ -948,7 +950,8 @@ class AmmoEventsHandler:
     """Flares, missiles, and the padlock target-spread counter.
 
     Owns: `last_flare_reload_ts`, `no_missiles_zero_streak`, `battle_started_ts`,
-    `missile_ignore_until`, `last_incoming_alert_ts`, and the padlock
+    `missile_ignore_until`, the `flare_trigger` (ADR 254: the burst, and
+    `last_incoming_alert_ts`), and the padlock
     `missiles_fired_since_padlock` / `last_missile_count_for_padlock` pair.
 
     The post-respawn suppression window that the respawn flow used to set by
@@ -1000,7 +1003,10 @@ class AmmoEventsHandler:
         self._zero_streak = 0
         self._battle_started_ts = 0.0
         self._ignore_until = 0.0
-        self._last_incoming_alert_ts = 0.0
+        # ADR 254: the flare half of each alert edge; main starts its thread.
+        self.flare_trigger = FlareTrigger(analyzer, ctrl, held_why=self._flares_held_why,
+                                          ignore_until=lambda: self._ignore_until,
+                                          perf=perf_tracker, stats=stats_tracker)
         self._fired_since_padlock = 0
         self._last_missile_count = None
         self._in_battle = False
@@ -1050,7 +1056,7 @@ class AmmoEventsHandler:
         """ADR 143: read by RespawnHandler to classify a died-armed death
         as a likely enemy-fire kill — was there a confirmed incoming-missile
         alert recently, not just historically this life."""
-        return self._last_incoming_alert_ts
+        return self.flare_trigger.last_alert_ts
 
     # -- tick ---------------------------------------------------------------
 
@@ -1080,78 +1086,14 @@ class AmmoEventsHandler:
         self._last_missile_count = missiles_snapshot
 
     def deploy_flares_on_new_incoming(self) -> bool:
-        """Deploy flares in a burst when a new incoming OCR detection arrives."""
-        incoming_detected, _, _ = self._analyzer.get_incoming_cache_result()
-        incoming_ts = self._analyzer.get_incoming_cache_timestamp()
-
-        if not (incoming_detected and incoming_ts > self._last_incoming_alert_ts):
+        """The main loop's pickup of a new alert edge. ADR 254: the trigger thread drops
+        the flares as soon as the warning is read; this drops them only if it has not
+        (no thread, or not yet), then answers the edge with the roll, the special weapon
+        and the drone. True when an edge was answered."""
+        self.flare_trigger.fire()
+        flares_done = self.flare_trigger.take_edge()
+        if flares_done is None:
             return False
-
-        if time.time() < self._ignore_until:
-            logger.debug("Missile alert suppressed — post-respawn grace period (%.1fs remaining)",
-                         self._ignore_until - time.time())
-            self._last_incoming_alert_ts = incoming_ts
-            return False
-
-        self._last_incoming_alert_ts = incoming_ts
-        held_why = ("LOCK WARNING, not INCOMING (ADR 201)" if self._lock_warning_only()
-                    else "the special weapon is lit (ADR 198)"
-                    if self._flares_held_by_special() else None)
-        if held_why:
-            # ADR 198/200: no flares. The roll, the evade and the jet's own
-            # presses still answer the alert.
-            logger.info("\033[95m🚀 INCOMING MISSILE DETECTED - flares held: "
-                        "%s\033[0m", held_why)
-            flares_done = threading.Event()
-            flares_done.set()
-            self._flare_roll(flares_done)
-            self.tick_special_weapon(incoming_edge=True)
-            self.tick_auxiliary_feature(incoming_edge=True)
-            return True
-        logger.info("\033[95m🚀 INCOMING MISSILE DETECTED - Deploying flares\033[0m")
-        if self._perf is not None:
-            now = time.time()
-            try:
-                self._perf.record_reaction(now - incoming_ts)
-            except Exception as e:
-                logger.warning("PerformanceTracker: record_reaction failed: %s", e)
-            # ADR 096: split that total into detector versus dispatch. Guarded
-            # separately so a diagnostic failure cannot cost the flare burst,
-            # and skipped when the marks are absent (pre-instrumentation logs).
-            try:
-                frame_ts, pass_ts, detect_done_ts = \
-                    self._analyzer.get_incoming_latency_marks()
-                if frame_ts and detect_done_ts and detect_done_ts >= pass_ts:
-                    self._perf.record_reaction_segments(
-                        capture_to_pass=max(0.0, pass_ts - frame_ts),
-                        detect=max(0.0, detect_done_ts - pass_ts),
-                        dispatch=max(0.0, now - detect_done_ts))
-                    logger.debug(
-                        "ADR096 reaction split: capture->pass %.3fs, detect %.3fs, "
-                        "dispatch %.3fs (total %.3fs)",
-                        pass_ts - frame_ts, detect_done_ts - pass_ts,
-                        now - detect_done_ts, now - frame_ts)
-            except Exception as e:
-                logger.debug("ADR096: reaction split unavailable: %s", e)
-        alert_ts = time.time()
-        if self._stats is not None:
-            self._stats.on_event("flare_burst_deployed", alert_ts)
-
-        flares_done = threading.Event()
-
-        def _flare_burst():
-            try:
-                for n in range(3):
-                    if n:
-                        time.sleep(0.3)
-                    self._ctrl.deploy_flares(hold_seconds=0.05, block=True, ignore_cancel=True)
-            finally:
-                # FR-011: the roll holds flare_roll_after_s from the last flare.
-                flares_done.set()
-            time.sleep(0.3)
-            logger.info("\033[95m🚀 Flare burst complete\033[0m")
-
-        threading.Thread(target=_flare_burst, daemon=True).start()
         self._flare_roll(flares_done)
         # ADR 173 D4: a jet whose special weapon answers an incoming missile (the
         # MiG-23's flare burst) spends it here, after the flares are under way.
@@ -1160,6 +1102,11 @@ class AmmoEventsHandler:
         # incoming missile of a life, if the missile count has not already sent it.
         self.tick_auxiliary_feature(incoming_edge=True)
         return True
+
+    def _flares_held_why(self) -> "str | None":
+        """Why this alert drops no flares (ADR 201, ADR 198), or None."""
+        return ("LOCK WARNING, not INCOMING (ADR 201)" if self._lock_warning_only()
+                else "the special weapon is lit (ADR 198)" if self._flares_held_by_special() else None)
 
     def _lock_warning_only(self) -> bool:
         """ADR 201: the alert is LOCK WARNING, not INCOMING: no flares."""

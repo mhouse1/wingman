@@ -147,3 +147,178 @@ CREATE TABLE IF NOT EXISTS run_timings (
     PRIMARY KEY (run_id, figure)
 );
 CREATE INDEX IF NOT EXISTS run_timings_started_at ON run_timings (started_at);
+
+-- Design 023 (2026-12-22): every row names the host that flew it, and every key holds
+-- it. VEDA and its peers fly the same account prefixes, so two hosts' sessions can share
+-- a run_id or a start second. Every row loaded before the fleet is VEDA's, which the
+-- default says. Each key is replaced once, when it does not hold `host` yet.
+ALTER TABLE rounds ADD COLUMN IF NOT EXISTS host text NOT NULL DEFAULT 'veda';
+ALTER TABLE squadron_rankings ADD COLUMN IF NOT EXISTS host text NOT NULL DEFAULT 'veda';
+ALTER TABLE resource_samples ADD COLUMN IF NOT EXISTS host text NOT NULL DEFAULT 'veda';
+ALTER TABLE resource_sessions ADD COLUMN IF NOT EXISTS host text NOT NULL DEFAULT 'veda';
+ALTER TABLE run_timings ADD COLUMN IF NOT EXISTS host text NOT NULL DEFAULT 'veda';
+DO $$
+DECLARE
+    t        record;
+    pk       name;
+    has_host boolean;
+BEGIN
+    FOR t IN SELECT * FROM (VALUES
+        ('rounds',            'run_id, mission_index, host'),
+        ('squadron_rankings', 'run_id, read_at, host'),
+        ('resource_samples',  'session_start, elapsed_s, host'),
+        ('resource_sessions', 'session_start, host'),
+        ('run_timings',       'run_id, figure, host')) AS v(tbl, cols)
+    LOOP
+        SELECT c.conname, bool_or(a.attname = 'host') INTO pk, has_host
+        FROM pg_constraint c
+        JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY (c.conkey)
+        WHERE c.conrelid = t.tbl::regclass AND c.contype = 'p'
+        GROUP BY c.conname;
+        IF pk IS NULL OR NOT has_host THEN
+            IF pk IS NOT NULL THEN
+                EXECUTE format('ALTER TABLE %I DROP CONSTRAINT %I', t.tbl, pk);
+            END IF;
+            EXECUTE format('ALTER TABLE %I ADD PRIMARY KEY (%s)', t.tbl, t.cols);
+        END IF;
+    END LOOP;
+END
+$$;
+
+-- Design 023: the CPU package temperature and mean frequency at each sample, so the
+-- dashboard can show a machine throttling. NULL before the sampler logged them.
+ALTER TABLE resource_samples ADD COLUMN IF NOT EXISTS cpu_temp_c real;
+ALTER TABLE resource_samples ADD COLUMN IF NOT EXISTS cpu_mhz integer;
+
+-- Design 023: each run file's machine card (its `host` block: the machine, its power,
+-- the code's tree, the config's hash and the data that flew) and the main loop's tick
+-- summary. One row per session; the Fleet panels compare hosts with it.
+CREATE TABLE IF NOT EXISTS session_cards (
+    run_id          text        NOT NULL,
+    host            text        NOT NULL,
+    started_at      timestamptz NOT NULL,  -- the time axis
+    ended_at        timestamptz,
+    wingman_version text,
+    card            jsonb       NOT NULL DEFAULT '{}'::jsonb,
+    tick            jsonb,                 -- NULL before the run file kept it
+    PRIMARY KEY (run_id, host)
+);
+CREATE INDEX IF NOT EXISTS session_cards_started_at ON session_cards (started_at);
+
+-- ADR 255: each round's score against its airframe (the account and the jet), in points
+-- of VEDA's average airframe, so hosts compare whatever jets they drew. VEDA's rounds set
+-- every expectation: an airframe's mean is pulled toward its jet's with the weight of 16
+-- rounds and a jet's toward VEDA's mean with the weight of 5, so an airframe or jet VEDA
+-- never flew takes the level above it. Wingman's own read rounds with a jet only.
+CREATE OR REPLACE VIEW jet_adjusted_rounds AS
+WITH flown AS (
+    SELECT r.host, r.run_id, r.mission_index, r.ended_at, r.tags, r.score,
+           coalesce(r.tags->>'account', '') AS account, j.jet
+    FROM rounds r
+    JOIN jet_names j ON j.spelling = r.tags->>'jet'
+    WHERE r.manual_takeovers = 0 AND r.score IS NOT NULL
+), veda_mean AS (
+    SELECT avg(score) AS mean FROM flown WHERE host = 'veda'
+), jet_expected AS (
+    SELECT jet, (sum(score) + 5 * (SELECT mean FROM veda_mean)) / (count(*) + 5) AS expected
+    FROM flown WHERE host = 'veda'
+    GROUP BY jet
+), airframe_expected AS (
+    SELECT f.account, f.jet,
+           (coalesce(sum(f.score) FILTER (WHERE f.host = 'veda'), 0)
+              + 16 * coalesce(max(je.expected), (SELECT mean FROM veda_mean)))
+             / (count(*) FILTER (WHERE f.host = 'veda') + 16) AS expected
+    FROM flown f
+    LEFT JOIN jet_expected je USING (jet)
+    GROUP BY f.account, f.jet
+)
+SELECT f.host, f.run_id, f.mission_index, f.ended_at, f.account, f.jet, f.tags, f.score,
+       a.expected,
+       f.score * (SELECT mean FROM veda_mean) / nullif(a.expected, 0) AS adjusted
+FROM flown f
+JOIN airframe_expected a USING (account, jet);
+
+-- ADR 258: the round a team's two seats flew together, named after the leader's row
+-- (`run_id:mission_index`), the same on both rows. NULL: no partner's round. The team, the
+-- seat and the party are tags (`team`, `seat`, `party`), which the tags box filters by.
+ALTER TABLE rounds ADD COLUMN IF NOT EXISTS pair text;
+CREATE INDEX IF NOT EXISTS rounds_pair ON rounds (pair) WHERE pair IS NOT NULL;
+
+-- ADR 259: one row per round a team's two seats flew together, for the team panels and the
+-- standings below. `team_score` is both seats' scores, NULL when either went unread or was
+-- taken over by hand. `adjusted` is ADR 255's jet-adjusted score with one difference: a
+-- round a team flew together sets no expectation, because a jet flown only in a team would
+-- be measured against that team's own rounds and its lead would vanish. It is NULL unless
+-- VEDA flew both seats' jets for 5 rounds or more outside a team (the baselines).
+CREATE OR REPLACE VIEW team_rounds AS
+WITH veda AS (
+    SELECT a.account, a.jet, a.score
+    FROM jet_adjusted_rounds a
+    JOIN rounds r USING (host, run_id, mission_index)
+    WHERE a.host = 'veda' AND r.pair IS NULL
+), veda_mean AS (
+    SELECT avg(score) AS mean FROM veda
+), jet_expected AS (
+    SELECT jet, count(*) AS rounds,
+           (sum(score) + 5 * (SELECT mean FROM veda_mean)) / (count(*) + 5) AS expected
+    FROM veda
+    GROUP BY jet
+), airframe AS (
+    SELECT account, jet, count(*) AS rounds, sum(score) AS total
+    FROM veda
+    GROUP BY account, jet
+), seats AS (
+    SELECT r.pair, r.run_id, r.started_at, r.ended_at, r.tags, n.jet,
+           CASE WHEN r.manual_takeovers = 0 THEN r.score END AS score,
+           r.kills, r.deaths, r.assists,
+           coalesce(j.rounds, 0) AS baseline,
+           CASE WHEN r.manual_takeovers = 0 AND j.rounds >= 5 THEN
+               r.score * (SELECT mean FROM veda_mean)
+                 / nullif((coalesce(a.total, 0) + 16 * j.expected)
+                            / (coalesce(a.rounds, 0) + 16), 0)
+           END AS adjusted
+    FROM rounds r
+    LEFT JOIN jet_names n ON n.spelling = r.tags->>'jet'
+    LEFT JOIN jet_expected j ON j.jet = n.jet
+    LEFT JOIN airframe a ON a.jet = n.jet AND a.account = coalesce(r.tags->>'account', '')
+    WHERE r.pair IS NOT NULL
+)
+SELECT l.pair, l.tags->>'team' AS team, l.run_id AS session, l.started_at, l.ended_at,
+       l.tags AS leader_tags, m.tags AS member_tags,
+       l.jet AS leader_jet, m.jet AS member_jet,
+       l.baseline AS leader_baseline, m.baseline AS member_baseline,
+       l.score AS leader_score, m.score AS member_score,
+       l.score + m.score AS team_score,
+       l.kills + m.kills AS kills, l.deaths + m.deaths AS deaths,
+       l.assists + m.assists AS assists,
+       l.adjusted + m.adjusted AS adjusted
+FROM seats l
+JOIN seats m ON m.pair = l.pair AND m.tags->>'seat' = 'member'
+WHERE l.tags->>'seat' = 'leader';
+
+-- ADR 259: how each team stands over every round on record, worked out by
+-- scripts/round-scores.py on each load, because the interval and the verdict are
+-- wingman/session_compare.py's (whole sessions resampled) and not SQL's. Replaced on each
+-- load. `firm` is false when the interval is only the range of the session means.
+CREATE TABLE IF NOT EXISTS team_standings (
+    team             text PRIMARY KEY,
+    rounds           integer NOT NULL,   -- flown together, read and with no takeover
+    left_out         integer NOT NULL,   -- flown together, unread or taken over
+    sessions         integer NOT NULL,   -- the leader's sessions those rounds are from
+    score            real,               -- both seats' score a round; NULL: no round yet
+    score_low        real,               -- NULL: a single session has no interval
+    score_high       real,
+    score_firm       boolean NOT NULL,
+    score_verdict    text    NOT NULL,
+    leader           real,
+    member           real,
+    kills            real,               -- both seats', a round
+    deaths           real,
+    assists          real,
+    adjusted         real,               -- NULL: no round with a baseline for both jets
+    adjusted_low     real,
+    adjusted_high    real,
+    adjusted_firm    boolean NOT NULL,
+    adjusted_verdict text    NOT NULL,
+    jets             text    NOT NULL    -- the leader's and the member's, most flown first
+);

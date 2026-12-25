@@ -106,6 +106,32 @@ def test_stall_clears_when_progress_resumes():
     assert g.check() is False
 
 
+def test_a_lobby_kept_on_purpose_is_progress(caplog):
+    """ADR 256: a team's member waits up to 480 s in its lobby for the leader's invite, with
+    no state change and no tracked OCR. On 2026-12-23 the soft limit logged an ERROR at
+    300 s into the wait (Impulse, 17:22:15)."""
+    held = [True]
+    clock = _Clock()
+    g = LivenessGuard({"enabled": True, "stall_limit_s": 300.0, "hard_limit_s": 900.0},
+                      clock=clock, holds=lambda: held[0])
+    for _ in range(100):                     # 1,000 s held, checked every 10 s
+        clock.advance(10)
+        assert g.check() is False
+    assert g.should_stop() is False
+    assert "LIVENESS GUARD" not in caplog.text
+    held[0] = False                          # the wait ends: the stall counts from here
+    clock.advance(299)
+    assert g.check() is False
+    clock.advance(2)
+    assert g.check() is True
+
+
+def test_a_guard_without_holds_is_unchanged():
+    g, clock = _guard()
+    clock.advance(301)
+    assert g.check() is True
+
+
 # --- blackout ESC ceiling ---------------------------------------------------
 
 class _Analyzer:

@@ -389,6 +389,12 @@ class _AmmoCtrlStub:
     def lead_aim_new_round(self):
         self.lead_aim_rounds += 1
 
+    # ADR 250: and the chase roll trial.
+    flare_roll_rounds = 0
+
+    def flare_roll_new_round(self):
+        self.flare_roll_rounds += 1
+
     # ADR 179: and the closing brake trial.
     closing_brake_rounds = 0
 
@@ -645,6 +651,7 @@ class TestRoundStarts:
         assert c.agreement_rounds == 1           # ADR 172
         assert c.gun_aim_rounds == 1             # Design 021 Phase 3, the same
         assert c.lead_aim_rounds == 1            # ADR 247, the same
+        assert c.flare_roll_rounds == 1          # ADR 250, the same
         assert c.closing_brake_rounds == 1       # ADR 179, the same
 
     def test_moves_between_battle_states_stay_in_the_round(self):
