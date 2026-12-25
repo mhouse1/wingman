@@ -194,7 +194,10 @@ def test_the_host_box_comes_first_and_shows_veda_until_changed():
     (host, *_rest) = _dashboard()["templating"]["list"]
     assert host["name"] == "host"
     assert host["current"]["value"] == "veda"
-    assert host["includeAll"] and host["allValue"] == "%" and not host["multi"]
+    assert host["includeAll"] and not host["multi"]
+    # Grafana puts a custom All into the SQL as it stands, so it brings its own quotes: with a
+    # bare % every panel failed on All (2026-12-25).
+    assert host["allValue"] == "'%'"
 
 
 def test_every_panel_but_the_fleet_ones_keeps_to_the_picked_host():
@@ -226,7 +229,7 @@ def test_a_resource_session_is_its_start_and_its_host():
 
 def test_the_fleet_panels_compare_hosts_from_the_cards_and_shared_hours():
     fleet = {p["title"]: p for p in _dashboard()["panels"] if p["title"].startswith("Fleet:")}
-    assert len(fleet) == 9          # four are the teams': two of ADR 258, two of ADR 259
+    assert len(fleet) == 10     # with the teams' four (ADRs 258, 259) and ADR 265's watch
     tick = fleet["Fleet: tick p95 per session by host"]["targets"][0]["rawSql"]
     assert "FROM session_cards" in tick and "host AS metric" in tick
     shared = fleet["Fleet: wingman by host and jet in shared hours"]["targets"][0]["rawSql"]

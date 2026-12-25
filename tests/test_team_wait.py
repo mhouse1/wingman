@@ -141,7 +141,8 @@ def test_zero_turns_it_off():
 
 # --- the wiring ------------------------------------------------------------------------
 
-def _build(monkeypatch, account="acct3", team="alpha", live=True, alarms=None, **section):
+def _build(monkeypatch, account="acct3", team="alpha", live=True, alarms=None, ctrl=None,
+           **section):
     cfg = {"teams": {"enabled": True, "names": {"acct1": "One", "acct3": "Three"},
                      "roster": {"alpha": {"leader": "acct1", "member": "acct3"}}, **section},
            "sound": {"manual_cue": "a.mp3"}}
@@ -149,7 +150,7 @@ def _build(monkeypatch, account="acct3", team="alpha", live=True, alarms=None, *
     monkeypatch.setenv("WINGMAN_TEAM", team)
     analyzer = mock.MagicMock()
     analyzer.crops = {name: mock.sentinel.crop for name in teams.CROPS}
-    return lobby_errands.build(cfg, analyzer, mock.MagicMock(), mock.MagicMock(),
+    return lobby_errands.build(cfg, analyzer, mock.MagicMock(), ctrl or mock.MagicMock(),
                                threading.Event(), mock.MagicMock(), live,
                                logging.getLogger("test"), alarms=alarms)
 
@@ -177,3 +178,18 @@ def test_a_session_with_no_seat_has_no_alarm(monkeypatch, over):
 
 def test_errands_without_an_alarm_are_watched_for_nothing():
     LobbyErrands().watch(LOBBY)
+
+
+def test_enter_ends_an_errand_under_way_where_it_is(monkeypatch):
+    """SAF-001.5: the operator has the lobby, on whatever page the errand was. Both errands
+    ask `stop` before every frame, and so before every click."""
+    given, build = [], teams.build
+    monkeypatch.setattr(teams, "build", lambda *args: (given.append(args[5]), build(*args))[1])
+    ctrl = mock.MagicMock()
+    for question in ("operator_stop_requested", "finish_round_requested", "lobby_manual_active"):
+        getattr(ctrl, question).return_value = False
+    errands = _build(monkeypatch, ctrl=ctrl)
+    stop, = given
+    assert not stop() and not errands.holds_lobby()
+    ctrl.lobby_manual_active.return_value = True
+    assert stop() and errands.holds_lobby()

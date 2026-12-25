@@ -561,7 +561,8 @@ def same_words(a: str, b: str) -> bool:
 
 
 class _Stopped(Exception):
-    """The operator stopped wingman, or a stop is pending: leave at once."""
+    """The operator stopped wingman or took the lobby, or a stop is pending: leave the
+    screen as it is, at once."""
 
 
 class InvitePlayersTrip:
@@ -617,7 +618,7 @@ class InvitePlayersTrip:
         try:
             return self._run()
         except _Stopped:
-            return STOPPED, "stopped: wingman is leaving"
+            return STOPPED, "stopped before it was done"
 
     def _run(self) -> "tuple[str, str]":
         raise NotImplementedError

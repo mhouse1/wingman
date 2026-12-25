@@ -1,8 +1,8 @@
 # ADR 264 — A Sudden Fall in Speed Waits for a Second Reading, and Each Round Records Its Slow Spells
 
-| Status | Date       | Wingman Version |
-|--------|------------|-----------------|
-| Draft  | 2026-12-25 | 1.10.0          |
+| Status   | Date       | Wingman Version |
+|----------|------------|-----------------|
+| Accepted | 2026-12-25 | 1.10.0          |
 
 Recommendations 1 and 2 of
 [Performance 020](../performance/020-how-often-wingman-flies-too-slowly-to-fight.md), accepted by the
@@ -53,7 +53,7 @@ the old code:
 - D1 changes little on Impulse. Its readings are about 3 s apart, and from 2.25 s on the older limit is the
   stricter one. The fewer false alarms there come from D2.
 - The guard is now a class of its own, `wingman/stall_guard.py`, given its keys and its speed reading
-  ([ADR 251](251-controller-behaviours-move-out-behind-a-frozen-port.md)).
+  ([ADR 251](251-the-ratchet-counts-code-and-branches-and-only-the-controller-touches-its-private-state.md)).
 - How wingman climbs has not changed. That waits for the verdict on the control point trial
   ([ADR 263](263-in-half-the-rounds-wingman-flies-low-through-a-control-point-until-it-is-captured.md)).
 
@@ -87,5 +87,7 @@ and 81 cannot be judged. Real ones are rare. Of 157,797 pairs of readings that b
    record reaches the run file.
 3. The table above, by the scripts in `test_screenshots/demonstrations/tools/slow_flight/` on VEDA
    (untracked).
-4. Live, outstanding: over the first full session, every round has `slow_spells`, alarms fall from about 39
-   an hour of battle to about 23, and no alarm follows a single low reading.
+4. Live, met: the first session wingman flew with it, VEDA 2026-12-25 08:31, 21 rounds. Every round has
+   `slow_spells`. There were 23 alarms, 3 of them false, and none followed a single reading. On the same
+   readings the old code raises 47, 22 of them false. Section 5 of
+   [Performance 020](../performance/020-how-often-wingman-flies-too-slowly-to-fight.md) has the details.

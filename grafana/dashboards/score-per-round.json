@@ -67,7 +67,7 @@
         "sort": 0,
         "multi": false,
         "includeAll": true,
-        "allValue": "%",
+        "allValue": "'%'",
         "current": {
           "text": "veda",
           "value": "veda"
@@ -747,6 +747,472 @@
       }
     },
     {
+      "id": 29,
+      "title": "Fleet: regression watch, the last 3 days against the 14 before",
+      "type": "table",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "wingman-pg"
+      },
+      "description": "ADR 265: what got worse. Each figure is a round's, over wingman's own rounds. The last 3 days of the host's flying are compared with the 14 before, jet for jet: Before is what the same jets did then. Worse or better is said only when the 95% interval of the change, resampling whole sessions, leaves out zero, so about 1 figure in 20 is flagged by chance. Too rare to say: under 5 seen and under 5 expected. The change is not put down to anything: look for a change marker on the charts below, or a change in the machine, the lobbies or the parties. It is worked out at each load, so the time range and the boxes at the top do not change it. What got worse comes first; scroll for the rest.",
+      "gridPos": {
+        "x": 0,
+        "y": 28,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "wingman-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT host AS \"Host\",\n       CASE figure WHEN 'score' THEN 'Score' WHEN 'kills' THEN 'Kills' WHEN 'deaths' THEN 'Deaths' WHEN 'crashes' THEN 'Crashes' WHEN 'slow_spells' THEN 'Stalls (slow spells)' WHEN 'arena_exits' THEN 'Arena exits' END AS \"Figure, a round\",\n       verdict AS \"Verdict\",\n       round(recent::numeric, CASE WHEN figure = 'score' THEN 0 WHEN figure = 'arena_exits' THEN 3 ELSE 2 END)::text AS \"Last 3 days\",\n       round(before::numeric, CASE WHEN figure = 'score' THEN 0 WHEN figure = 'arena_exits' THEN 3 ELSE 2 END)::text AS \"Before, same jets\",\n       to_char(100 * change / nullif(before, 0), 'FMSG990') || '%' AS \"Change\",\n       to_char(100 * low / nullif(before, 0), 'FMSG990') || '% to ' || to_char(100 * high / nullif(before, 0), 'FMSG990') || '%'\n         || CASE WHEN firm THEN '' ELSE ' *' END AS \"95% interval\",\n       recent_rounds AS \"Rounds\",\n       recent_sessions AS \"Sessions\",\n       before_rounds AS \"Rounds before\"\nFROM regressions\nORDER BY verdict <> 'worse', verdict <> 'better', host = 'veda' DESC, host, array_position(ARRAY['score', 'kills', 'deaths', 'crashes', 'slow_spells', 'arena_exits'], figure)"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Host"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 100
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Figure, a round"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 190
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Verdict"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 180
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "worse": {
+                        "text": "\u25bc worse",
+                        "color": "red",
+                        "index": 0
+                      },
+                      "better": {
+                        "text": "\u25b2 better",
+                        "color": "green",
+                        "index": 1
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "text"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Last 3 days"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "string"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Before, same jets"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "string"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {}
+    },
+    {
+      "id": 30,
+      "title": "Deaths a round",
+      "type": "timeseries",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "wingman-pg"
+      },
+      "description": "The game's own count of deaths, from the PERFORMANCE panel. The mean over wingman's own rounds in each $granularity, by host; a period with under 5 rounds on record is not drawn. ADR 265.",
+      "gridPos": {
+        "x": 0,
+        "y": 36,
+        "w": 6,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "wingman-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "SELECT date_trunc('$granularity', ended_at, '$tz') AS time,\n       host AS metric,\n       avg(deaths) AS value\nFROM rounds\nWHERE deaths IS NOT NULL AND manual_takeovers = 0 AND $__timeFilter(ended_at)\n  AND host LIKE ${host:sqlstring} AND tags @> ${tags:sqlstring}::jsonb\nGROUP BY 1, 2\nHAVING count(*) >= 5\nORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "showPoints": "always",
+            "pointSize": 5,
+            "spanNulls": true
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "veda"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "yellow"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "impulse"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 31,
+      "title": "Crashes a round",
+      "type": "timeseries",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "wingman-pg"
+      },
+      "description": "Deaths the kill card named nobody for: mostly flying into the ground, and sometimes a card that was missed. The mean over wingman's own rounds in each $granularity, by host; a period with under 5 rounds on record is not drawn. ADR 265.",
+      "gridPos": {
+        "x": 6,
+        "y": 36,
+        "w": 6,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "wingman-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "SELECT date_trunc('$granularity', ended_at, '$tz') AS time,\n       host AS metric,\n       avg(crashes) AS value\nFROM rounds\nWHERE crashes IS NOT NULL AND manual_takeovers = 0 AND $__timeFilter(ended_at)\n  AND host LIKE ${host:sqlstring} AND tags @> ${tags:sqlstring}::jsonb\nGROUP BY 1, 2\nHAVING count(*) >= 5\nORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "showPoints": "always",
+            "pointSize": 5,
+            "spanNulls": true
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "veda"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "yellow"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "impulse"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 32,
+      "title": "Stalls a round",
+      "type": "timeseries",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "wingman-pg"
+      },
+      "description": "Spells under 300 KPH, on two separate readings or more (ADR 264). Compare a host with itself only: one that reads the speed more often finds more of them. On record from 2026-12-17 on veda. The mean over wingman's own rounds in each $granularity, by host; a period with under 5 rounds on record is not drawn. ADR 265.",
+      "gridPos": {
+        "x": 12,
+        "y": 36,
+        "w": 6,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "wingman-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "SELECT date_trunc('$granularity', ended_at, '$tz') AS time,\n       host AS metric,\n       avg(slow_spells) AS value\nFROM rounds\nWHERE slow_spells IS NOT NULL AND manual_takeovers = 0 AND $__timeFilter(ended_at)\n  AND host LIKE ${host:sqlstring} AND tags @> ${tags:sqlstring}::jsonb\nGROUP BY 1, 2\nHAVING count(*) >= 5\nORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "showPoints": "always",
+            "pointSize": 5,
+            "spanNulls": true
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "veda"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "yellow"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "impulse"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 33,
+      "title": "Arena exits per 100 rounds",
+      "type": "timeseries",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "wingman-pg"
+      },
+      "description": "Times the game showed RETURN TO BATTLE, confirmed by reading it. The mean over wingman's own rounds in each $granularity, by host; a period with under 5 rounds on record is not drawn. ADR 265.",
+      "gridPos": {
+        "x": 18,
+        "y": 36,
+        "w": 6,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "wingman-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "SELECT date_trunc('$granularity', ended_at, '$tz') AS time,\n       host AS metric,\n       100 * avg(arena_exits) AS value\nFROM rounds\nWHERE arena_exits IS NOT NULL AND manual_takeovers = 0 AND $__timeFilter(ended_at)\n  AND host LIKE ${host:sqlstring} AND tags @> ${tags:sqlstring}::jsonb\nGROUP BY 1, 2\nHAVING count(*) >= 5\nORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "showPoints": "always",
+            "pointSize": 5,
+            "spanNulls": true
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "veda"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "yellow"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "impulse"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
       "id": 2,
       "title": "Score per round: wingman and manual takeover",
       "type": "timeseries",
@@ -757,7 +1223,7 @@
       "description": "Every read round at the time it ended. Wingman's own rounds are dots, one colour per account (no account, a round rebuilt from a log that names none), with the mean of their last $window read rounds over all accounts (blue line); rounds with a manual takeover are orange, with their own moving average. The operator expects the takeover rounds to score higher, and the two lines to close as wingman improves (2026-10-29). Hover a dot for its account, jet and K/D/A; the time in that tooltip is the nearest round's, not always the dot's. Where dots crowd, narrow the time range first.",
       "gridPos": {
         "x": 0,
-        "y": 28,
+        "y": 44,
         "w": 24,
         "h": 9
       },
@@ -1012,7 +1478,7 @@
       "description": "Wingman's own rounds by the jet on record (ADR 167 and 168), the jet with the most read rounds on the left. Each bar runs from the jet's lowest score to its highest, and the tick marks its mean. Hover a bar for its figures and its count of read rounds: a jet with few rounds can have a short bar for that reason alone. Rounds with no jet recorded and rounds with a manual takeover are left out. OCR's spellings of one jet, such as F-106 and F106 DELTA DART, count as one jet under its most common spelling (jet_names in grafana/schema.sql).",
       "gridPos": {
         "x": 0,
-        "y": 46,
+        "y": 62,
         "w": 24,
         "h": 9
       },
@@ -1148,7 +1614,7 @@
       "description": "Mobius Squadron's place on the game's squadron leaderboard at each reading. Wingman reads it in the lobby between rounds (ADR 166). A lower number is a better place. It is the squadron's own figure, so it does not depend on the account that read it, and the tags box does not apply. The axis runs from the worst place at the foot to the best at the top, so the line climbs as the squadron climbs and lines up with the trophies beside it. Grafana has no reversed axis, so the chart plots the rank negated: the axis labels carry a minus sign, and the tooltip shows the real place.",
       "gridPos": {
         "x": 0,
-        "y": 55,
+        "y": 71,
         "w": 12,
         "h": 9
       },
@@ -1197,7 +1663,7 @@
       "description": "Mobius Squadron's trophy count at each reading: the whole squadron's, every member included, not wingman's alone. It does not depend on the account that read it, and the tags box does not apply (ADR 166).",
       "gridPos": {
         "x": 12,
-        "y": 55,
+        "y": 71,
         "w": 12,
         "h": 9
       },
@@ -1245,7 +1711,7 @@
       "description": "Wingman's own read rounds for the accounts and jets picked in the Account and Jet boxes at the top, to follow one jet on one account over time. A dot is a round at the time it ended, in its account's colour; hover it for the account and jet. The legend lists only the line: with many accounts and jets it would crowd out the chart. The blue line is the mean of the last $window rounds of the whole selection, so pick one account and one jet to see that jet's own trend. Rounds with a manual takeover are left out. The tags box applies too. A jet with a few dozen rounds moves a lot on each new one: score per round has a standard deviation near 200.",
       "gridPos": {
         "x": 0,
-        "y": 64,
+        "y": 80,
         "w": 24,
         "h": 9
       },
@@ -1430,7 +1896,7 @@
       "description": "Wingman's own rounds by the jet on the lobby as PLAY was clicked (ADR 167), the best mean score first. Kills, deaths and assists are per round. \u00b1 95% is the margin on the mean: trust a gap between two jets only when their ranges do not overlap. A jet with under 10 read rounds comes after the rest, because so few prove little. A jet can fly on several accounts; narrow to one with the tags box. Rounds flown before 2026-10-31 have no jet recorded. OCR's spellings of one jet, such as F-106 and F106 DELTA DART, count as one jet under its most common spelling (jet_names in grafana/schema.sql).",
       "gridPos": {
         "x": 0,
-        "y": 73,
+        "y": 89,
         "w": 24,
         "h": 8
       },
@@ -1494,7 +1960,7 @@
       "description": "The chosen aggregate over every read round that ended in each period (America/New_York). An unread round adds nothing; Rounds per period counts it.",
       "gridPos": {
         "x": 0,
-        "y": 81,
+        "y": 97,
         "w": 12,
         "h": 9
       },
@@ -1535,7 +2001,7 @@
       "description": "Rounds read and not read in each period; together, the rounds flown.",
       "gridPos": {
         "x": 12,
-        "y": 81,
+        "y": 97,
         "w": 12,
         "h": 9
       },
@@ -1580,7 +2046,7 @@
       "description": "One row per $granularity: rounds flown and read, and the sum, mean, median, minimum and maximum of $metric over the read rounds.",
       "gridPos": {
         "x": 0,
-        "y": 90,
+        "y": 106,
         "w": 16,
         "h": 10
       },
@@ -1614,7 +2080,7 @@
       "description": "Each tag key and value among the rounds in range, with its count of rounds. Filter with the tags box, for example {\"account\": \"mobius0\"}.",
       "gridPos": {
         "x": 16,
-        "y": 90,
+        "y": 106,
         "w": 8,
         "h": 10
       },
@@ -1648,7 +2114,7 @@
       "description": "The main loop's 95th-percentile tick, one point per session at its start, one colour per host (Design 023). The loop aims at loop_interval_sec; a machine that cannot keep it shows here first. From each run file's tick summary, through the session_cards table.",
       "gridPos": {
         "x": 0,
-        "y": 100,
+        "y": 116,
         "w": 12,
         "h": 8
       },
@@ -1700,7 +2166,7 @@
       "description": "The CPU package temperature as each session ended, one point per session, one colour per host (Design 023). A hot or throttled machine flies as a slower one. From each run file's machine card.",
       "gridPos": {
         "x": 12,
-        "y": 100,
+        "y": 116,
         "w": 12,
         "h": 8
       },
@@ -1752,7 +2218,7 @@
       "description": "Wingman's own rounds from the hours in which two or more hosts flew, by jet and host (Design 023). Flying in the same hours shares the time of day and the queue, and comparing within a jet keeps the lobby jet out of the difference. Trust a gap only when the ranges do not overlap: score per round spreads by about 200. The tags box applies; the Host box does not.",
       "gridPos": {
         "x": 0,
-        "y": 108,
+        "y": 124,
         "w": 24,
         "h": 9
       },
@@ -1788,7 +2254,7 @@
       "description": "Each host's latest session in range against VEDA's (Design 023): the code's tree, the config's hash less the keys that differ per machine, and the trial shares; then its terrain maps, power and OS. Two hosts compare fairly only when all three read same. The card stays in this database; logs carry only its hash.",
       "gridPos": {
         "x": 0,
-        "y": 117,
+        "y": 133,
         "w": 24,
         "h": 7
       },
@@ -1933,7 +2399,7 @@
       "description": "The score of each round a team's two seats flew together, a dot for each seat (ADR 258). A round is paired when both seats started it from a party's lobby within teams.pair_within_s of each other. Unread rounds and rounds with a manual takeover are left out. The seats differ in host, account and jet, so a gap between them is not the seat's alone: `make team-report` gives the intervals. The Host box does not apply.",
       "gridPos": {
         "x": 0,
-        "y": 124,
+        "y": 140,
         "w": 12,
         "h": 10
       },
@@ -1982,7 +2448,7 @@
       "description": "Each round a team's two seats flew together, newest first: the leader's figures, the member's and the team's score (ADR 258). An empty score was not read. A round either seat's operator took over is left out. The tags box must match both seats, for example {\"team\": \"alpha\"}. The Host box does not apply: a round has two hosts.",
       "gridPos": {
         "x": 12,
-        "y": 124,
+        "y": 140,
         "w": 12,
         "h": 10
       },
@@ -2018,7 +2484,7 @@
       "description": "System used is the whole machine's memory in use (MemTotal less MemAvailable, as free counts it): it climbing while the lines under it stay flat means something else on the machine grew. Wingman's resident memory, the game's (summed over its processes, so read it as a trend, not a footprint), and VS Code's anonymous memory, which closing it gives back to the machine: 0 means the session ran without it (ADR 244), no line means the sample predates 2026-12-19. Glibc's split of wingman's heap: malloc live is memory wingman is using, malloc retained is memory it freed that the allocator kept. Live climbing means something holds objects; retained climbing means fragmentation. Click a name in the legend to show that line alone; the axis then fits it. From the RESOURCE line wingman logs every 5 minutes (wingman/resource_monitor.py, Performance 008), read from the session logs by the ingest. The figures are the machine's, not an account's, so the tags box does not apply.",
       "gridPos": {
         "x": 0,
-        "y": 37,
+        "y": 53,
         "w": 24,
         "h": 9
       },
@@ -2174,7 +2640,7 @@
       "description": "Wingman's live Python threads and open file descriptors. Threads climbing means daemon threads are not reaped; open files climbing means leaked X Display connections. From the RESOURCE line wingman logs every 5 minutes (wingman/resource_monitor.py, Performance 008), read from the session logs by the ingest. The figures are the machine's, not an account's, so the tags box does not apply.",
       "gridPos": {
         "x": 0,
-        "y": 134,
+        "y": 150,
         "w": 12,
         "h": 8
       },
@@ -2261,7 +2727,7 @@
       "description": "The median and 95th percentile of wingman's OCR reads in the 5 minutes before each sample. Rising with memory is how the leak degraded perception (Performance 008); the tick budget is 1.5 s. From the RESOURCE line wingman logs every 5 minutes (wingman/resource_monitor.py, Performance 008), read from the session logs by the ingest. The figures are the machine's, not an account's, so the tags box does not apply.",
       "gridPos": {
         "x": 12,
-        "y": 134,
+        "y": 150,
         "w": 12,
         "h": 8
       },
@@ -2347,7 +2813,7 @@
       "description": "One row per session with at least two samples (the summary needs two; a session wingman restarted within 5 minutes has one), any of them in the time range, newest first, figures in MB. Wingman and Game are each process's memory at the last sample; both start near 680 and 500 MB. The rates match the RESOURCE SUMMARY wingman logs at the end of a session: from the first sample after the 10-minute warm-up (the OCR readers load in the first 5 minutes) to the last, so they are blank for a session under 10 minutes. Orange is above the 50 MB/h the summary calls growth, red above its 1,000 MB/h severity bar. Trim released is what malloc_trim gave back when the session went to STANDBY. The verdict is the summary's own; a session that was killed has none. From the RESOURCE line wingman logs every 5 minutes (wingman/resource_monitor.py, Performance 008), read from the session logs by the ingest. The figures are the machine's, not an account's, so the tags box does not apply.",
       "gridPos": {
         "x": 0,
-        "y": 142,
+        "y": 158,
         "w": 24,
         "h": 10
       },
@@ -2444,7 +2910,7 @@
       "description": "Each session's mean OCR read time for each crop, one point per session at its start. The 1.5 s tick bounds them all; incoming is the one a missile warning waits on. From PerformanceTracker's run file of each session (docs/performance/current and release, run_*.json), loaded by the ingest; the figures the runtime trend HTML charted (tests/runtime_performance_tracking.py). The Version box narrows them to the versions picked. The figures are the machine's, not an account's, so the tags box does not apply.",
       "gridPos": {
         "x": 0,
-        "y": 152,
+        "y": 168,
         "w": 12,
         "h": 9
       },
@@ -2498,7 +2964,7 @@
       "description": "Each session's time from the incoming-missile warning on screen to the flare press: its mean and 95th percentile, one point per session at its start. From PerformanceTracker's run file of each session (docs/performance/current and release, run_*.json), loaded by the ingest; the figures the runtime trend HTML charted (tests/runtime_performance_tracking.py). The Version box narrows them to the versions picked. The figures are the machine's, not an account's, so the tags box does not apply.",
       "gridPos": {
         "x": 12,
-        "y": 152,
+        "y": 168,
         "w": 12,
         "h": 9
       },
@@ -2583,7 +3049,7 @@
       "description": "One row per wingman version with a session in the time range, newest first: the runtime trend HTML's figures. Each crop's time and warning to flares are means over every read or warning of the version's sessions, weighted by count, as the HTML weighted them. Warning to flares p95 is the median of the sessions' own 95th percentiles, since percentiles do not add up. Widen the time range to bring older versions in. From PerformanceTracker's run file of each session (docs/performance/current and release, run_*.json), loaded by the ingest; the figures the runtime trend HTML charted (tests/runtime_performance_tracking.py). The Version box narrows them to the versions picked. The figures are the machine's, not an account's, so the tags box does not apply.",
       "gridPos": {
         "x": 0,
-        "y": 161,
+        "y": 177,
         "w": 24,
         "h": 10
       },

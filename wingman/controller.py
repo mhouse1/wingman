@@ -53,6 +53,8 @@ from .weapon_range import WeaponRangeSwitch
 from .crop_region import CropCoords, crop_centre
 from .icon_steering import IconPoints, IconSteeringConfig, find_ring_icons
 from .jet_name import mission_for_jet, profile_for_jet
+from .arena import ArenaGuide, CentreSteer, EdgeTurn
+from .blind_search import BlindSearch
 from .air_superiority import find_control_point_marker, find_control_point_ring_icons
 from .objective_tally import AIR_SUPERIORITY as TALLY_AIR_SUPERIORITY
 from .objective_tally import RESUPPLY as TALLY_RESUPPLY
@@ -81,7 +83,10 @@ from .input_linux import (  # noqa: F401  — re-exported: conftest.py, move_gam
     _XKeyEvent,
     describe_key_source,
     maybe_install_linux_keyboard,
+    set_lobby_manual,
+    text_typed_at,
 )
+from .lobby_manual import ENTER_REPEAT_S, LobbyManual
 
 try:
     import keyboard as keyboard_module
@@ -277,30 +282,11 @@ from .keybindings import (                                          # noqa: F401
 TAKEOVER_KEYS = ((MANUAL_TAKEOVER_KEY, NOSE_UP_KEY, NOSE_DOWN_KEY,
                   ROLL_LEFT_KEY, ROLL_RIGHT_KEY) + tuple(ALT_FLIGHT_KEYS))
 
-# SAF-001.5: an Enter this soon after the previous one is auto-repeat, not a
-# second press. The same half second the other toggle hotkeys debounce with.
-LOBBY_ENTER_REPEAT_S = 0.5
-
 # AUTO_MISSION_KEY ('n'): how often and how long the key reads the screen for a
 # lit PLAY or READY. A lobby still loading shows the button greyed for up to
 # about 3 s (2026-12-06 frames, ADR 209 D5).
 LOBBY_KEY_POLL_S = 0.3
 LOBBY_KEY_SCAN_S = 5.0
-
-# SAF-001.5: the states in which the game shows the lobby screen, where Enter
-# turns lobby manual on. Not GAME_LOBBY alone: after the operator cancels
-# matchmaking the FSM reads GAME_STARTING for the ~6 s ADR 102 takes to see PLAY
-# come back, and GAME_WAITING lasts until CANCEL shows. Enter there claimed the
-# round (SAF-001.4), the claim lapsed in GAME_LOBBY, and wingman clicked PLAY
-# under the operator (2026-12-01 05:45:50 and 05:46:09; three Enters in
-# GAME_WAITING after them were ignored). A battle that begins under the hold is
-# still the operator's round, so the claim loses nothing here.
-LOBBY_MANUAL_STATES = frozenset({
-    GameState.GAME_LOBBY,
-    GameState.GAME_WAITING,
-    GameState.GAME_STARTING,
-    GameState.GAME_STARTING_STALLED,
-})
 
 # SAF-007: every key wingman injects anywhere must be in this list, or it is
 # left pressed when the process dies. ADR 099 gives it a second job — these are
@@ -704,11 +690,11 @@ class Controller:
         # round (take_claimed_round). Cleared by the handback key and when the
         # round is over or never began (note_round_state).
         self._manual_round_hold = threading.Event()
-        # SAF-001.5 (operator, 2026-11-30): Enter in GAME_LOBBY hands the
-        # operator the lobby — wingman clicks nothing there until Enter again.
-        # If a battle begins first, it becomes the round hold above.
-        self._lobby_manual_hold = threading.Event()
-        self._last_lobby_enter_ts = 0.0   # every Enter the toggle saw, for auto-repeat
+        # SAF-001.5 (operator, 2026-11-30): Enter outside a battle hands the
+        # operator the game — wingman clicks and presses nothing until Enter
+        # again. If a battle begins first, it becomes the round hold above.
+        self.lobby_manual = LobbyManual(text_typed_at, self._lobby_manual_started,
+                                        self._lobby_manual_ended)
         self._last_battle_enter_ts = 0.0  # every Enter in battle, for auto-repeat (SAF-001.4)
         self._game_battle_since = 0.0  # timestamp of last GAME_BATTLE entry; used by grace period guard
         self._ready_button_region = 0  # grid region number for the ready-button click; 0 = not configured
@@ -1338,12 +1324,12 @@ class Controller:
         # target sighted". Where the blind search would roll, it climbs with the
         # roll released until the altitude reaches search_climb_alt_m; then the
         # roll search resumes until a target is next seen. 0 = off.
-        self._search_climb_alt_m = float(_pm.get(
-            "search_climb_alt_m", schema_default("pursuit_mode.search_climb_alt_m")))
-        self._search_climb_max_deg = float(_pm.get(
-            "search_climb_max_deg", schema_default("pursuit_mode.search_climb_max_deg")))
-        self._search_climb_reached = False
-        self._search_climbing = False
+        # ADR 266: and it flies toward the centre of the map. The chase turns back from
+        # the arena's edge whatever it is flying at. main wires the position in.
+        self.arena = ArenaGuide.from_config(_pm.get("arena"))
+        self._edge_turn = EdgeTurn(self.arena)
+        self._blind_search = BlindSearch(_pm, CentreSteer(self.arena),
+                                         self._telemetry_snapshot, self._lock_wait_s)
         # HLDD 015 Icon-Directed Search (2026-09-26), shadow stage: score the
         # game's ring icon each steering tick and log the keys the law would
         # hold (ICONPTS). Presses nothing; the search above keeps flying.
@@ -1797,7 +1783,10 @@ class Controller:
         Controller has no global side effect. It reads this module's
         ``keyboard_module`` at call time, so a test that swaps the backend gets
         the handlers registered on its stub.
+
+        @relation(SAF-001.5, scope=function)
         """
+        set_lobby_manual(self._typing_at_the_game, (MANUAL_TAKEOVER_KEY, *ALT_FLIGHT_KEYS))
         _register_hotkeys(self, keyboard_module)
 
     def _release_manual_if_active(self) -> bool:
@@ -1895,64 +1884,41 @@ class Controller:
             self.end_manual_round_hold(f"the round is over or never began ({new_state.name})")
 
     def lobby_manual_active(self) -> bool:
-        """SAF-001.5: True while the operator holds the lobby (Enter on the
-        lobby screen). The lobby scan, the escape loop, the squadron visit and
-        the GAME_WAITING re-click ask this before acting.
+        """SAF-001.5: True while the operator holds the game outside a battle
+        (Enter). The lobby scan, the escape loop, the squadron visit, the
+        GAME_WAITING re-click and the end-of-round clicks ask this before acting.
 
         @relation(SAF-001.5, scope=function)
         """
-        return self._lobby_manual_hold.is_set()
+        return self.lobby_manual.active()
 
     def end_lobby_manual(self, reason: str) -> None:
         """SAF-001.5: wingman has the lobby again."""
-        if self._lobby_manual_hold.is_set():
-            self._lobby_manual_hold.clear()
-            logger.info("\033[93mController: lobby manual ends — %s; wingman "
-                        "resumes\033[0m", reason)
-            # Scan the lobby now, not at the quick-scan's next tick, so PLAY is
-            # clicked within one OCR batch of the operator's Enter.
-            if self._analyzer is not None:
-                self._analyzer.wake_lobby_scan()
+        self.lobby_manual.end(reason)
+
+    def _lobby_manual_started(self) -> None:
+        play_cue(self._manual_cue, "lobby manual")
+
+    def _lobby_manual_ended(self) -> None:
+        """Scan the lobby now, not at the quick-scan's next tick, so PLAY is
+        clicked within one OCR batch of the operator's Enter."""
+        if self._analyzer is not None:
+            self._analyzer.wake_lobby_scan()
+
+    def _typing_at_the_game(self) -> bool:
+        """SAF-001.5: under lobby manual a key pressed at the game's window is the
+        operator typing. Not once wingman has stopped: Backspace and 'z' then close
+        the game (ADR 169)."""
+        return self.lobby_manual_active() and not self._operator_stop_event.is_set()
 
     def _lobby_hold_takes_the_round(self) -> None:
         """SAF-001.5: a battle began while the operator held the lobby, so the
         round is theirs under SAF-001.4's hold."""
-        if self._lobby_manual_hold.is_set():
-            self._lobby_manual_hold.clear()
+        if self.lobby_manual.battle_began():
             self._manual_round_hold.set()
             logger.info("\033[93mController: the battle began during lobby manual — "
                         "the round is yours (SAF-001.4). '%s' hands the aircraft "
                         "back.\033[0m", MISSION_J20_KEY)
-
-    def _toggle_lobby_manual(self, game_state) -> bool:
-        """SAF-001.5: Enter on the lobby screen (LOBBY_MANUAL_STATES) starts lobby
-        manual; Enter again, in any state before a battle, ends it. True when the
-        press was the toggle's.
-
-        A press within LOBBY_ENTER_REPEAT_S of the previous one is the key's
-        auto-repeat (X repeats a held key at about 25 Hz) and changes nothing.
-        The clock restarts on every press, so a held key toggles once.
-
-        @relation(SAF-001.5, scope=function)
-        """
-        holding = self._lobby_manual_hold.is_set()
-        if not (game_state in LOBBY_MANUAL_STATES
-                or (holding and game_state is not None
-                    and game_state not in BATTLE_STATES)):
-            return False
-        now = time.time()
-        last, self._last_lobby_enter_ts = self._last_lobby_enter_ts, now
-        if now - last < LOBBY_ENTER_REPEAT_S:
-            return True
-        if holding:
-            self.end_lobby_manual(f"Enter again in {game_state.name}")
-        else:
-            self._lobby_manual_hold.set()
-            logger.info("\033[93mController: Enter — lobby manual (SAF-001.5): wingman "
-                        "clicks nothing in the lobby until Enter again. A battle you "
-                        "start is yours; '%s' hands it back.\033[0m", MISSION_J20_KEY)
-            play_cue(self._manual_cue, "lobby manual")
-        return True
 
     def _on_auto_mission_hotkey(self, _e=None):
         """AUTO_MISSION_KEY handler: read the screen now and click PLAY/READY.
@@ -2154,10 +2120,8 @@ class Controller:
             return False
         # SAF-001.4: Enter in a battle state takes the aircraft for the rest of
         # the round whether or not wingman is flying this instant, so that
-        # wingman does not take it back later in the round. In GAME_UNKNOWN it
-        # claims the coming round. SAF-001.5: on the lobby screen
-        # (LOBBY_MANUAL_STATES) it toggles lobby manual, and while that holds,
-        # Enter before a battle ends it.
+        # wingman does not take it back later in the round. SAF-001.5: in every
+        # other state it toggles lobby manual, which a battle turns into that hold.
         game_state = self._analyzer.game_state if self._analyzer is not None else None
         # A climb, evade, or spawn-guard hold is commanded flight even with no
         # mission thread (the tree selects them with mission=False after a
@@ -2172,7 +2136,7 @@ class Controller:
                             or self._spawn_guarding.is_set())
         # Never while wingman is flying: stopping commanded flight comes first.
         if (key_name == MANUAL_TAKEOVER_KEY and not commanded_flight
-                and self._toggle_lobby_manual(game_state)):
+                and self.lobby_manual.enter(game_state)):
             return True
         if key_name == MANUAL_TAKEOVER_KEY and game_state in BATTLE_STATES:
             # Enter is a toggle in battle (SAF-001.4): the first takes the
@@ -2181,7 +2145,7 @@ class Controller:
             # about 25 Hz), and must not undo the press that took it.
             now = time.time()
             last, self._last_battle_enter_ts = self._last_battle_enter_ts, now
-            if now - last < LOBBY_ENTER_REPEAT_S:
+            if now - last < ENTER_REPEAT_S:
                 return True
             if (game_state == GameState.GAME_BATTLE_MANUAL
                     and self._manual_round_hold.is_set()):
@@ -5773,39 +5737,12 @@ class Controller:
                 points.pitch_pts, intent, "+".join(keys) or "-", withheld,
                 points.blind_side(), act)
 
-    def _search_climb_active(self, last_seen_ts: "float | None",
-                             last_err: "float | None") -> bool:
-        """Whether the blind search climbs this tick instead of rolling.
-
-        Not within the search resume delay of a lock (the roll stays neutral
-        there, as before), not once search_climb_alt_m has been reached since a
-        target was last seen, and not without a fresh altitude: the roll search
-        flies then. Logs the start of a climb and reaching the altitude."""
-        if self._search_climb_alt_m <= 0 or self._search_climb_reached \
-                or self._analyzer is None:
-            return False
-        delay, _near = _resume_delay(
+    def _lock_wait_s(self, last_err: "float | None") -> float:
+        """How long after a lock at `last_err` the search leaves the roll neutral."""
+        return _resume_delay(
             self._pursuit_search_resume_delay_s, last_err,
             self._pursuit_search_resume_centre_err,
-            self._pursuit_search_resume_centre_delay_s)
-        if last_seen_ts is not None and time.time() - last_seen_ts < delay:
-            return False
-        try:
-            snap = self._analyzer.get_telemetry()
-        except Exception:
-            return False
-        if snap is None or not snap.altitude_fresh() or snap.altitude.stable_value is None:
-            return False
-        alt = snap.altitude.stable_value
-        if alt >= self._search_climb_alt_m:
-            self._search_climb_reached = True
-            logger.info("Controller: SEARCH CLIMB — %.0f m reached, the roll search resumes",
-                        alt)
-            return False
-        if not self._search_climbing:
-            logger.info("Controller: SEARCH CLIMB — no target, climbing from %.0f m to %.0f m",
-                        alt, self._search_climb_alt_m)
-        return True
+            self._pursuit_search_resume_centre_delay_s)[0]
 
     def _icon_down_withheld(self, guard: "str | None") -> str:
         """Why the icon's nose-down may not be pressed this tick: `guard` (the
@@ -6065,6 +6002,18 @@ class Controller:
         pursuit (ADR 148). The pursuit loop yields pitch and roll for as long as this
         holds, so the recovery is the only writer of those axes."""
         return self._pursuit_recovery.is_set() and self._pursuing.is_set()
+
+    _YIELD_ADRS = {"dive recovery": "ADR 148", "missile evade": "ADR 163",
+                   "arena edge turn": "ADR 266"}
+
+    def _chase_yields_to(self) -> "str | None":
+        """What has pitch and roll in place of the chase this cycle, or None. The ground is
+        certain and a missile is close, so both outrank the edge, which is a countdown."""
+        if self.pursuit_recovery_active():
+            return "dive recovery"
+        if self._missile_evading.is_set():
+            return "missile evade"
+        return "arena edge turn" if self._edge_turn.verdict() else None
 
     def is_pursuing(self) -> bool:
         """True while a pursue_and_engage sequence is in progress (HLDD 015),
@@ -6328,8 +6277,7 @@ class Controller:
                     lined_up_px=self._resupply_pass_lined_up_px,
                     min_size_px=self._resupply_pass_min_size_px)
                     if self._resupply_pass_enabled else None)
-                self._search_climb_reached = False
-                self._search_climbing = False
+                self._blind_search.target_seen()
                 switched_at = start if switched_here or weapon_already_switched else None
                 yielding = False   # ADR 148: a dive-recovery climb owns pitch and roll
                 goal_record = PursuitGoalRecord()   # ADR 228: PURSUITGOAL: lines
@@ -6415,9 +6363,9 @@ class Controller:
                         # roll while still steering towards targets"). Yielding to it
                         # (ADR 164) flew a 22 s roll straight into a cliff at 03:17:42
                         # with the nuke READY, because the LOCK WARNING never cleared.
-                        owner = ("dive recovery" if self.pursuit_recovery_active()
-                                 else "missile evade" if self._missile_evading.is_set()
-                                 else None)
+                        # ADR 266: last, the turn back from the arena's edge, by the bank
+                        # key alone. This loop holds it itself, below.
+                        owner = self._chase_yields_to()
                         if owner != yield_owner:
                             if owner is not None:
                                 self.release_tracking_holds(why=f"yield to {owner}")
@@ -6426,15 +6374,15 @@ class Controller:
                                 self._closing_brake.stop(f"yield to {owner}")
                                 logger.info(
                                     "Controller: pursue_and_engage — yielding pitch and "
-                                    "roll to the %s (%s)", owner,
-                                    {"dive recovery": "ADR 148",
-                                     "missile evade": "ADR 163"}[owner])
+                                    "roll to the %s (%s)", owner, self._YIELD_ADRS[owner])
                             else:
                                 logger.info(
                                     "Controller: pursue_and_engage — %s over, "
                                     "steering resumes", yield_owner)
                             yield_owner = owner
                             yielding = owner is not None
+                        if owner == "arena edge turn":
+                            self.hold_roll_for_icon(self._edge_turn.banking, "arena edge (ADR 266)")
                         # ADR 171: above where ACS flies, the descent has the pitch.
                         # A target or a marker below the nose is what took this
                         # aircraft to 2,978 KPH (2026-11-01), so nothing may
@@ -6920,7 +6868,7 @@ class Controller:
                         elif roll_goal == "target":
                             last_seen_ts = time.time()
                             last_visible_err = err
-                            self._search_climb_reached = False
+                            self._blind_search.target_seen()
                             if not yielding:
                                 self.orient_nose_to_target(
                                     err, ignore_cancel=True,
@@ -6950,22 +6898,24 @@ class Controller:
                                         icon_state["rung"],
                                         "bank %s (HLDD 015 step 3)" % icon_roll if icon_roll
                                         else "wings level (HLDD 015 step 2a)"))
-                            elif descent_action is not None:
-                                # ADR 171: with nothing to steer at, wings level: the
-                                # search roll under a pushed nose is a spiral.
-                                self.release_roll_hold(why="descent")
-                            elif (not resupply_search
-                                  and self._search_climb_active(search_seen_ts, search_seen_err)):
-                                search_climbing = True
-                                self.release_roll_hold(why="search climb")
                             else:
-                                self.roll_on_miss(
-                                    search_seen_ts, self._pursuit_search_resume_delay_s,
-                                    search_seen_err, self._pursuit_search_resume_centre_err,
-                                    self._pursuit_search_resume_centre_delay_s,
-                                    side=_last_known_side(
-                                        search_seen_ts, search_seen_err, steer_points))
-                        self._search_climbing = search_climbing
+                                # Nothing to steer at: toward the centre (ADR 266), else
+                                # wings level in a descent (ADR 171: the search roll under a
+                                # pushed nose is a spiral) or a search climb, else the roll.
+                                blind = self._blind_search.step(
+                                    search_seen_ts, search_seen_err,
+                                    descending=descent_action is not None,
+                                    may_climb=not resupply_search, may_turn=not point_held)
+                                search_climbing = blind.climb
+                                if blind.roll != "search":
+                                    self.hold_roll_for_icon(blind.roll, blind.why)
+                                else:
+                                    self.roll_on_miss(
+                                        search_seen_ts, self._pursuit_search_resume_delay_s,
+                                        search_seen_err, self._pursuit_search_resume_centre_err,
+                                        self._pursuit_search_resume_centre_delay_s,
+                                        side=_last_known_side(
+                                            search_seen_ts, search_seen_err, steer_points))
                         golden_pitch = (self._golden_follow_pitch(follow_cmd, guard)
                                         if follow_has_roll and not climbing_out else None)
                         pitch_in = roll_in._replace(
@@ -7058,7 +7008,7 @@ class Controller:
                                 angle = self._telemetry_path_angle_deg()
                                 self.hold_pitch_for_icon(
                                     "up" if angle is not None
-                                    and angle < self._search_climb_max_deg else None,
+                                    and angle < self._blind_search.max_deg else None,
                                     "search climb angle %s" % (
                                         "n/a" if angle is None else "%+.0f" % angle))
                             else:
@@ -8198,8 +8148,12 @@ class Controller:
         self._boundary_turn_stop.set()
 
     def boundary_turn_mode(self, max_s: "float | None" = None,
-                           lateral: "float | None" = None):
+                           lateral: "float | None" = None, from_fix: bool = False):
         """Bank and pull away from the arena edge (ADR 107).
+
+        ADR 266: with `from_fix` the aircraft's position asked for the turn, not the
+        arc on the minimap. It is the bank alone, and the turn guard, which holds off
+        false readings of the arc at a spawn, does not hold it.
 
         Holds ROLL_RIGHT and NOSE_UP together. Roll alone was ADR 101, and it
         was measured inert: on 2026-09-03 a full 8 s of held roll left the
@@ -8232,7 +8186,7 @@ class Controller:
         # aircraft orbits instead of flying into the arena. Checked here rather
         # than only in roll_right() because this tactic presses the roll key
         # through _climb_key and would bypass that gate entirely.
-        if self._turn_blocked("boundary turn"):
+        if not from_fix and self._turn_blocked("boundary turn"):
             return
         if self._boundary_turning.is_set():
             logger.debug("Controller: boundary turn already in progress")
@@ -8246,8 +8200,8 @@ class Controller:
         cap_s = float(max_s) if max_s is not None else self._boundary_turn_max_s
         self._boundary_turning.set()
         self._boundary_turn_stop.clear()
-        logger.info("\033[93m🗺  BOUNDARY TURN — banking and pulling away from "
-                    "the edge (cap %.0fs)\033[0m", cap_s)
+        logger.info("\033[93m🗺  BOUNDARY TURN — banking%s away from the edge (cap %.0fs)\033[0m",
+                    "" if from_fix else " and pulling", cap_s)
 
         # Positive lateral means the nearest boundary point is to the RIGHT, so
         # roll LEFT to turn away from it.
@@ -8278,7 +8232,7 @@ class Controller:
             # The limit is an addition to a safety tactic: if it cannot be read,
             # the turn flies with its full pull rather than not at all.
             try:
-                pull_limit = self._boundary_pull_limit()
+                pull_limit = None if from_fix else self._boundary_pull_limit()
             except Exception as exc:
                 log_suppressed(logger, "boundary_pull_limit", exc)
                 pull_limit = None
@@ -8288,7 +8242,7 @@ class Controller:
                 # targets is the interaction ADR 107 D8 refuses to ship.
                 self._climb_stop.set()
                 self._climb_key(roll_key, press=True, action="boundary")
-                self._climb_key(NOSE_UP_KEY, press=True, action="boundary")
+                self._climb_key(NOSE_UP_KEY, press=not from_fix, action="boundary")
                 while not self._boundary_turn_stop.wait(timeout=0.25):
                     if self._exit_event is not None and self._exit_event.is_set():
                         break
@@ -8403,10 +8357,11 @@ class Controller:
         if self._ejecting.is_set():
             logger.info("Controller: climb suppressed — eject in progress")
             return
-        # ADR 191 D6: a watch-only spawn guard holds ordinary climbs off from the
-        # respawn to the hand-off as well: on 2026-11-18 13:21:47 the floor climb
-        # pressed nose-up for 0.9 s before the watch had opened.
-        _respawn_watch = self._sg_watch_only and self._spawn_guarding.is_set()
+        # ADR 191 D6, for every spawn guard since ADR 266: ordinary climbs wait from
+        # the respawn to the hand-off. The tree's floor climb started on the tick that
+        # ended the guard, just before the guard's thread opened the watch below, on
+        # 286 of 4,825 respawns; 23% of those lives began facing out of the arena.
+        _respawn_watch = self._spawn_guarding.is_set()
         if not emergency and (_respawn_watch or self.start_watch_remaining_s() > 0.0):
             # ADR 191: the life's opening seconds look for a target level; only a
             # hard terrain or time-to-ground emergency takes the nose up in them.
@@ -8414,8 +8369,8 @@ class Controller:
             if now - self._start_watch_refused_log_ts >= 5.0:
                 self._start_watch_refused_log_ts = now
                 logger.info("Controller: climb held off — looking for a target for "
-                            "%.1fs more before climbing (ADR 191)",
-                            self.start_watch_remaining_s())
+                            "%.1fs more before climbing%s (ADR 191)", self.start_watch_remaining_s(),
+                            ", the spawn guard has the nose" if _respawn_watch else "")
             return
         if not emergency and time.time() < self._nose_recover_until:
             # ADR 204: the start climb's overshoot is being taken back; the 3000 m
@@ -9073,17 +9028,17 @@ class Controller:
         if self._sg_watch_only:
             logger.info("\033[95m🛫 SPAWN GUARD — watch only, no nose-up: the life "
                         "looks for a target first (ADR 191)\033[0m")
-            # ADR 191 D5: a climb the last life started still holds NOSE_UP
-            # through the respawn screen, so the new life spawns pitching up
-            # (2026-11-18 12:59:53: an 11.2 s climb stopped only at the hand-off,
-            # +90 deg 1.5 s later). Whatever it was for, that life is over.
-            if self._climbing.is_set():
-                logger.info("Controller: spawn guard — ending the last life's climb "
-                            "so the next one spawns level (ADR 191)")
-                self._climb_stop.set()
         else:
             logger.info("\033[95m🛫 SPAWN GUARD — holding nose up until the "
                         "respawn hands off (cap %.0fs)\033[0m", self._sg_max_hold_s)
+        # ADR 191 D5, on every life since ADR 266: a climb the last life started
+        # still holds NOSE_UP through the respawn screen (2026-11-18 12:59:53: an
+        # 11.2 s climb stopped only at the hand-off, +90 deg 1.5 s later). On top of
+        # the guard's own pulses it flew half a loop: 21% of those lives began
+        # facing out of the arena, against 7% with the guard's pulses alone.
+        if self._climbing.is_set():
+            logger.info("Controller: spawn guard — ending the last life's climb (ADR 266)")
+            self._climb_stop.set()
 
         def _run():
             try:
@@ -10980,7 +10935,17 @@ class Controller:
             region_name: Human-readable label used in log messages.
             detach_pointer: Linux only: hold the host pointer away for the click
                 even with the operator's mouse at rest over the window (ADR 213).
+
+        Under lobby manual no click goes out, whichever caller asks, as `_press_veto`
+        does for the keys. The callers look first, but a look is a second of OCR, and
+        Enter can come during it.
+
+        @relation(SAF-001.5, scope=function)
         """
+        if self.lobby_manual_active():
+            logger.info("Controller: %s not clicked — lobby manual (SAF-001.5)", region_name)
+            return
+
         def _do_click():
             if self._simulate_os_input:
                 label = region_name or f"({coords.x1:.2f},{coords.y1:.2f})"
@@ -11168,11 +11133,16 @@ class Controller:
         goes down, whichever writer asks. The writers' own checks stay; this is
         the one a new writer cannot forget. Flares are exempt by key, as in
         `_execute_key_press`: a defensive reflex that commands no flight axis.
+        Under lobby manual the keys are the operator's too: a press of wingman's
+        lands in the chat box they are typing in.
 
         @relation(SAF-001, scope=function)
+        @relation(SAF-001.5, scope=function)
         """
         if key != DEPLOY_FLARES_KEY and self._manual_takeover_active():
             return "manual takeover (SAF-001)"
+        if key != DEPLOY_FLARES_KEY and self.lobby_manual_active():
+            return "lobby manual (SAF-001.5)"
         return None
 
     def _flight_writers(self) -> "tuple[_Writer, ...]":
@@ -11739,7 +11709,7 @@ class Controller:
         failure asks too, before it closes the game (ADR 260)."""
         if self._manual_takeover_active() or self._manual_round_hold.is_set():
             return "manual takeover"
-        if self._lobby_manual_hold.is_set():
+        if self.lobby_manual_active():
             return "lobby manual"
         return None
 
@@ -11808,7 +11778,7 @@ class Controller:
 
         def _chase_lines():
             for line in (self._target_lead.summary_lines() + self._roll_timing.summary_lines()
-                         + self._point_run.summary_lines()):
+                         + self._point_run.summary_lines() + self.arena.summary_lines()):
                 logger.info(line)
 
         _guarded("chase_summary", _chase_lines)

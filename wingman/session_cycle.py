@@ -86,6 +86,11 @@ class SessionCycle:
             return True
         return False
 
+    def waits_for(self, operator_holds: bool) -> bool:
+        """The cycle's stop closes the game, so it waits while the operator holds the
+        lobby (SAF-001.5). Their own ``z`` does not."""
+        return self.pending and operator_holds
+
     def should_restart(self, finish_round_exit: bool) -> bool:
         """True when the session ended on the cycle's own stop."""
         return self.pending and finish_round_exit

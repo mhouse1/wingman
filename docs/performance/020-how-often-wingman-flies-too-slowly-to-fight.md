@@ -90,12 +90,33 @@ readings of 2026-12-17 to 12-25, it would have held:
   Impulse's. Impulse's seconds come out about 10% low, because its readings are further apart.
 - Compare rounds within one machine and within sessions, never a session before with a session after.
 
-## 5. How it was measured
+## 5. The first session with the change
+
+VEDA, 2026-12-25 08:31 to 10:56: 21 rounds, of which wingman flew 1.48 h. The old code is replayed on the
+same readings:
+
+| | Old code | New code |
+|---|---:|---:|
+| Alarms on a misread speed | 22 | 3 |
+| Alarms on a real speed | 23 | 20 |
+| Alarms that cannot be judged | 2 | 0 |
+| Wrong speed in use, seconds an hour of battle | 81.0 | 35.3 |
+| Real spells missed, of 20 | 0 | 0 |
+
+- **The record.** The 21 rounds hold 23 spells and 136 s, which is 1.1 spells and 6.5 s a round. In 18 of them
+  the count and the seconds equal the ones from the readings that can be trusted. The other three each hold
+  one false alarm.
+- **The three false alarms** are the cases ADR 264 leaves. Two are misreads in a row that agree: 58 and 58 at
+  08:42:47, 9 and 9 at 10:04:38. The third is a misread first reading after a respawn at 09:42:11, 98 for 898.
+- The session before it, 07:01, was flown by hand, and its five rounds rightly hold zero.
+- Impulse has not flown the change yet.
+
+## 6. How it was measured
 
 Speeds are the ones both HUD readers agreed on, less any that no neighbouring reading supports. The
 operator's rounds are left out of the figures per round. Intervals are 95% and resample whole sessions.
 
-Section 4 and ADR 264's table feed every logged reading to the filter at the time it was read, and tick the
+Sections 4 and 5 and ADR 264's table feed every logged reading to the filter at the time it was read, and tick the
 guard when wingman ticked. Replayed this way, the old filter makes the choice it made live for 99.97% of
 VEDA's readings and 99.2% of Impulse's. Each alarm is judged by the reading behind it, so the replay's 979 false
 alarms differ a little from section 2's 1,036.

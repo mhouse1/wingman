@@ -396,7 +396,11 @@ class BoundaryCondition:
                 min_clear_frac: float = 0.35,
                 blind_ticks: int = 3,
                 entry_ratio: float = 0.25,
-                scale_fn=None):
+                scale_fn=None, edge_fn=None):
+        # ADR 266: () -> True (turn), False (no need) or None (position unknown). While it
+        # knows, it decides: of 68 turns the arc started, 8 began within 2 km of the edge.
+        self._edge_fn = edge_fn
+        self.clear_by_position = False
         self._turn_frac = turn_frac
         # ADR 171: () -> a factor of 1 or more on every distance below, for a fast
         # jet that needs the turn sooner; None, or a failing read, is 1.
@@ -428,7 +432,16 @@ class BoundaryCondition:
         self._min_dist = None
         self._blind = 0
 
+    def _ask_position(self) -> "bool | None":
+        """ADR 266: the position's verdict, which ends any turn the arc started."""
+        verdict = self._edge_fn() if self._edge_fn is not None else None
+        if verdict is not None:
+            self._reset()
+            self.clear_by_position = not verdict
+        return verdict
+
     def __call__(self, snapshot) -> bool:
+        self.clear_by_position = False
         if not self._turn_frac:
             return False
         # A respawn is a NEW aircraft. Any latched turn state describes where the
@@ -454,6 +467,9 @@ class BoundaryCondition:
         if self._yields_to_fn is not None and self._yields_to_fn():
             self._reset()
             return False
+        near_edge = self._ask_position()
+        if near_edge is not None:
+            return near_edge
         dist = getattr(snapshot, "boundary_dist", None)
         forward = getattr(snapshot, "boundary_forward", None)
         # ADR 120: the NEAREST recent reading, for deciding "am I clear".
@@ -540,14 +556,14 @@ def make_boundary_condition(turn_frac: "float | None",
                             min_clear_frac: float = 0.35,
                             blind_ticks: int = 3,
                             entry_ratio: float = 0.25,
-                            scale_fn=None) -> BoundaryCondition:
+                            scale_fn=None, edge_fn=None) -> BoundaryCondition:
     """ADR 139 D3: thin factory kept so every existing call site — production
     and test — is unchanged. See ``BoundaryCondition`` for the logic."""
     return BoundaryCondition(turn_frac, recede_frac, yields_to_fn=yields_to_fn,
                              release_frac=release_frac,
                              min_clear_frac=min_clear_frac,
                              blind_ticks=blind_ticks, entry_ratio=entry_ratio,
-                             scale_fn=scale_fn)
+                             scale_fn=scale_fn, edge_fn=edge_fn)
 
 
 class ClimbCondition:
@@ -1158,6 +1174,8 @@ class _BuildContext:
     climb_hard_emergency_fn: "Callable[[], bool] | None" = None
     # ADR 171: the mission in play's speed scale on BoundaryTurn's distances.
     boundary_scale_fn: "Callable[[], float] | None" = None
+    # ADR 266: the position's verdict on the arena's edge (BoundaryCondition).
+    boundary_edge_fn: "Callable[[], bool | None] | None" = None
     # ADR 143: RespawnHandler reads this to classify a died-armed death as a
     # likely terrain crash — was the hard emergency active recently, not
     # just this instant (a death detected a tick or two after the dive
@@ -1416,22 +1434,22 @@ def _build_boundary_slot(ctx: "_BuildContext"):
     if boundary_fns is not None:
         boundary_kwargs = {"start_fn": boundary_fns[0],
                            "is_running_fn": boundary_fns[1]}
+    condition = make_boundary_condition(
+        float(boundary_cfg["turn_frac"]),
+        float(boundary_cfg.get("recede_frac", 0.06)),
+        yields_to_fn=ctx.climb_hard_emergency_fn,
+        release_frac=boundary_cfg.get("release_frac"),
+        min_clear_frac=float(boundary_cfg.get("min_clear_frac", 0.35)),
+        blind_ticks=int(boundary_cfg.get("blind_ticks", 3)),
+        entry_ratio=float(boundary_cfg.get("entry_ratio", 0.25)),
+        scale_fn=ctx.boundary_scale_fn, edge_fn=ctx.boundary_edge_fn)
+    # ADR 266: a turn the position calls done ends at once. Held for hold_s more, a bank of
+    # 30 deg/s would carry the nose 90 deg past the centre.
     return MinimumHold(
         TACTIC_BOUNDARY_TURN,
-        ConditionTactic(
-            f"{TACTIC_BOUNDARY_TURN}Condition",
-            make_boundary_condition(
-                float(boundary_cfg["turn_frac"]),
-                float(boundary_cfg.get("recede_frac", 0.06)),
-                yields_to_fn=ctx.climb_hard_emergency_fn,
-                release_frac=boundary_cfg.get("release_frac"),
-                min_clear_frac=float(
-                    boundary_cfg.get("min_clear_frac", 0.35)),
-                blind_ticks=int(boundary_cfg.get("blind_ticks", 3)),
-                entry_ratio=float(boundary_cfg.get("entry_ratio", 0.25)),
-                scale_fn=ctx.boundary_scale_fn),
-            **boundary_kwargs),
+        ConditionTactic(f"{TACTIC_BOUNDARY_TURN}Condition", condition, **boundary_kwargs),
         hold_s=float(boundary_cfg.get("hold_s", 3.0)), clock=ctx.clock,
+        release_fn=lambda _snapshot: condition.clear_by_position,
     )
 
 
@@ -1520,6 +1538,7 @@ def build_tree(bt_cfg: dict, clock=time.time,
                alt_floor_override_fn: "Callable[[], float | None] | None" = None,
                sustain_suppressed_fn: "Callable[[], bool] | None" = None,
                boundary_scale_fn: "Callable[[], float] | None" = None,
+               boundary_edge_fn: "Callable[[], bool | None] | None" = None,
                ) -> py_trees.trees.BehaviourTree:
     """Construct the ADR 024 selector. Pure construction — no analyzer refs.
 
@@ -1543,7 +1562,8 @@ def build_tree(bt_cfg: dict, clock=time.time,
                         regroup_enabled=regroup_enabled,
                         alt_floor_override_fn=alt_floor_override_fn,
                         sustain_suppressed_fn=sustain_suppressed_fn,
-                        boundary_scale_fn=boundary_scale_fn)
+                        boundary_scale_fn=boundary_scale_fn,
+                        boundary_edge_fn=boundary_edge_fn)
     built = _build_slots(ctx)
     children = [built[name] for name in _PRIORITY_ORDER if name in built]
 

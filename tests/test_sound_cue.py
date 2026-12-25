@@ -109,7 +109,7 @@ def test_enter_that_ends_lobby_manual_is_silent(monkeypatch):
     """The 10:06:13 press: the ping marks manual starting, not every Enter."""
     ctrl, cues = _ctrl(monkeypatch, GameState.GAME_STARTING)
     ctrl._handle_maneuver_key_press(ENTER)
-    ctrl._last_lobby_enter_ts -= 1.0          # a second press, not the key's repeat
+    ctrl.lobby_manual._last_enter -= 1.0      # a second press, not the key's repeat
     ctrl._handle_maneuver_key_press(ENTER)
     assert not ctrl.lobby_manual_active()
     assert cues == [(CUE, "lobby manual")]

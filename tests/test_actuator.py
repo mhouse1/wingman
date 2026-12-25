@@ -513,9 +513,11 @@ def test_a_concurrent_press_survives_another_owners_release():
 
 def _veto_ctrl(state):
     import types
+    from wingman.lobby_manual import LobbyManual
     c = Controller.__new__(Controller)
     c._simulate_os_input = False
     c._analyzer = types.SimpleNamespace(game_state=state)
+    c.lobby_manual = LobbyManual(lambda: 0.0, lambda: None, lambda: None)
     return c
 
 
@@ -529,6 +531,19 @@ def test_the_controllers_veto_refuses_every_key_but_flares_in_a_takeover():
     assert c._press_veto(DEPLOY_FLARES_KEY, "deploy_flares") is None
     for state in (GameState.GAME_BATTLE, GameState.GAME_BATTLE_EJECT, GameState.GAME_LOBBY):
         assert _veto_ctrl(state)._press_veto(NOSE_UP_KEY, "climb") is None, state
+
+
+def test_the_controllers_veto_refuses_every_key_in_lobby_manual():
+    """SAF-001.5. 2026-12-25 05:17: the weapon loop tapped `f` into the party chat for 57 s."""
+    from wingman.analyzer import GameState
+    for state in (GameState.GAME_LOBBY, GameState.GAME_STARTING, GameState.GAME_END_B):
+        c = _veto_ctrl(state)
+        assert c._press_veto("f", "weapon loop") is None
+        c.lobby_manual.enter(state)
+        for key in ("f", "escape", NOSE_UP_KEY, AFTERBURNER_KEY):
+            assert c._press_veto(key, "anyone") == "lobby manual (SAF-001.5)", (key, state)
+        c.lobby_manual.end("the test")
+        assert c._press_veto("f", "weapon loop") is None
 
 
 def test_a_climb_key_writer_without_its_own_check_is_refused_in_a_takeover(fresh_actuator):

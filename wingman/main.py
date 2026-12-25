@@ -521,6 +521,15 @@ def _watch_for_the_lobby(ctrl, analyzer, logger, grab_frame, sleep_fn, clock,
         sleep_fn(LOBBY_POLL_S)
 
 
+def _frames_until_held(ctrl, grab_frame):
+    """`grab_frame` for the end-of-round clicks: no frame once the operator holds the
+    game (SAF-001.5). Without one the click-through stops and takes the state to
+    GAME_LOBBY, where lobby manual reads the screen and leaves the clicks to them."""
+    def grab():
+        return None if grab_frame is None or ctrl.lobby_manual_active() else grab_frame()
+    return grab
+
+
 def _click_through_game_end(ctrl, analyzer, logger, settle_seconds: float = 0.8,
                             sleep_fn=time.sleep, on_complete=None, grab_frame=None,
                             read_performance=None, on_performance=None, save_frame=None,
@@ -532,7 +541,8 @@ def _click_through_game_end(ctrl, analyzer, logger, settle_seconds: float = 0.8,
     first, the prompt is re-read on a fresh frame from `grab_frame`. A miss is
     read again `PROMPT_RECHECK_S` later, and the pages are done only after two
     misses in a row (ADR 209). Without a frame nothing can be re-read, so only
-    the first click goes out.
+    the first click goes out. Enter, which hands the operator the screens, stops
+    the frames (`_frames_until_held`), but not those the panel is read from.
 
     Then the screen is watched until it shows the lobby (ADR 209,
     `_watch_for_the_lobby`): CONTINUE and a returning prompt are clicked there.
@@ -563,9 +573,10 @@ def _click_through_game_end(ctrl, analyzer, logger, settle_seconds: float = 0.8,
     later_pages = []
     settle_left = settle_seconds
     stamp = time.strftime("%Y%m%d_%H%M%S")
+    grab_page = _frames_until_held(ctrl, grab_frame)
     while clicks < GAME_END_MAX_CLICKS:
         if clicks:
-            frame = grab_frame() if grab_frame is not None else None
+            frame = grab_page()
             if (frame is not None and panel is not None and clicks >= 2
                     and not panel.known_read()):
                 later_pages.append((clicks, frame))
@@ -573,7 +584,7 @@ def _click_through_game_end(ctrl, analyzer, logger, settle_seconds: float = 0.8,
                 break
             if not analyzer.scan_region_for_click_to(frame):
                 sleep_fn(PROMPT_RECHECK_S)
-                frame = grab_frame()
+                frame = grab_page()
                 if frame is None or not analyzer.scan_region_for_click_to(frame):
                     settle_left = max(0.0, settle_seconds - PROMPT_RECHECK_S)
                     break
@@ -599,7 +610,7 @@ def _click_through_game_end(ctrl, analyzer, logger, settle_seconds: float = 0.8,
     sleep_fn(settle_left)
     lobby_frame = None
     if grab_frame is not None:
-        lobby_frame = _watch_for_the_lobby(ctrl, analyzer, logger, grab_frame, sleep_fn, clock,
+        lobby_frame = _watch_for_the_lobby(ctrl, analyzer, logger, grab_page, sleep_fn, clock,
                                            GAME_END_MAX_CLICKS - clicks, save_end_screen, stamp)
     if panel is not None:
         panel.wait_for_booking(PANEL_BOOK_WAIT_S)
@@ -2115,9 +2126,9 @@ def main():
         behavior_tree.set_terrain_service(terrain, stats_tracker.on_event, OverhangWayOut.from_cfg(terrain_cfg))  # ADR 174, 232
         # ADR 240 (shadow): the state on every picture, anchored by the terrain service's fixes.
         if terrain.enabled:
-            flight_state = start_flight_state(cfg, cap, analyzer, padlock_fn=ctrl.padlock_state,
-                                              keys_fn=flight_keys_held)
+            flight_state = start_flight_state(cfg, cap, analyzer, padlock_fn=ctrl.padlock_state, keys_fn=flight_keys_held)
             relay_fixes(terrain, flight_state)
+            ctrl.arena.follow(flight_state, terrain_cfg.get("maps"))   # ADR 266
         # Code Review 019 step 3a: the same measurement on the pursuit's own
         # frames, with its own detector instances. Live only, for the reason
         # above: the pursuit's grabs are scripted screenshots in those lanes.
@@ -2353,8 +2364,10 @@ def main():
                 logger.info("\033[93m🔁 SESSION CYCLE: the operator cancelled the "
                             "restart — no further cycle stop this session\033[0m")
             # ADR 166, ADR 256: nor while a lobby errand runs; its navigation sees
-            # the pending stop and comes straight back.
+            # the pending stop and comes straight back. SAF-001.5: nor the cycle's
+            # own stop while the operator holds the lobby.
             if ctrl.finish_round_requested() and not (_in_round or _ending_round
+                                                      or cycle.waits_for(ctrl.lobby_manual_active())
                                                       or _settling or errands.active()):
                 logger.warning(
                     "\033[93m🏁 FINISH ROUND: stopping in %s — no round in progress "
@@ -2530,8 +2543,7 @@ def main():
             for prev_game_state, new_game_state in state_changes.drain():
                 liveness.note_progress("state change")
                 logger.info("\033[96m🎮 Game state: %s → %s\033[0m",
-                            prev_game_state.name if prev_game_state else "UNKNOWN",
-                            new_game_state.name)
+                            getattr(prev_game_state, "name", "UNKNOWN"), new_game_state.name)
                 if new_game_state != GameState.GAME_UNKNOWN:
                     startup_classification_complete = True
                 ctrl.note_round_state(new_game_state)

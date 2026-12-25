@@ -43,6 +43,7 @@ from .state import GameState, BATTLE_STATES
 from .suppressed import log_suppressed
 from .terrain_loom import fmt_tau, fmt_taus
 from .terrain_shapes import TerrainShapes, fmt_middle, fmt_shape
+from .arena import ArenaGuide, CentreSteer, EdgeTurn
 from .behavior_tree import (
     TACTIC_ATTACK_SUPPORT,
     TACTIC_CLIMB,
@@ -2021,16 +2022,15 @@ class BoundaryPerceptionHandler:
                 # (Controller.is_secondary_weapon_active's own docstring) —
                 # a known-wrong reading, not an unknown one, so it must not
                 # fall through to the "unknown counts as armed" rule above.
-                if (self._stats is not None
-                        and not had_secondary_weapon_active
-                        and (missiles is None or missiles > 0)):
+                # Every crossing counts on its round (ADR 265).
+                if self._stats is not None:
+                    armed = not had_secondary_weapon_active and (missiles is None or missiles > 0)
                     try:
-                        self._stats.on_event(
-                            "return_to_battle_with_missiles", time.time())
+                        self._stats.on_event("boundary_crossing", time.time())
+                        if armed:
+                            self._stats.on_event("return_to_battle_with_missiles", time.time())
                     except Exception:
-                        logger.debug(
-                            "stats.on_event(return_to_battle_with_missiles) "
-                            "failed", exc_info=True)
+                        logger.debug("stats.on_event for a crossing failed", exc_info=True)
                 return
             # Nothing to retract any more — the count was never incremented.
             self._rtb_false_positives += 1
@@ -2188,10 +2188,6 @@ class BehaviorTreeHandler:
         # not self._ctl_cfg, since that dict is EngageNavigator's combat gain
         # and splatting it here would silently ignore these config keys.
         attack_support_cfg = bt_cfg.get("attack_support", {}) or {}
-        self._seek_center_enabled = bool(
-            attack_support_cfg.get("seek_center_enabled", False))
-        self._seek_center_trigger_frac = float(
-            attack_support_cfg.get("seek_center_trigger_frac", 0.55))
         self._seek_center_cfg = {
             "deadband": float(
                 attack_support_cfg.get("seek_center_deadzone_deg", 15.0)) / 90.0,
@@ -2203,12 +2199,10 @@ class BehaviorTreeHandler:
             "cooldown_sec": float(
                 attack_support_cfg.get("seek_center_cooldown_s", 2.0)),
         }
-        # Rear-sector commit state (HLDD 013 Actuation): its own instance,
-        # copied from EngageNavigator._steer_intent's mechanism rather than
-        # shared with self._nav's, so an unrelated mode switch on one cannot
-        # reset the other.
-        self._seek_center_committed_sign: "float | None" = None
-        self._seek_center_shadow_count = 0
+        # ADR 266: where the aircraft is in the arena. The tree's own turn back from the
+        # edge and its way to the centre; the chase has its own.
+        self._edge_turn = EdgeTurn(ArenaGuide.of(ctrl))
+        self._centre_steer = CentreSteer(ArenaGuide.of(ctrl))
         # ADR 073 Phase 3.2a: while the Climb leaf is disabled it stays OUT of
         # the selector (a selection-only leaf would pre-empt Engage actuation —
         # not shadow). Instead an independent instance of the same condition is
@@ -2346,7 +2340,8 @@ class BehaviorTreeHandler:
                 alt_floor_override_fn=getattr(ctrl, "altitude_floor_override_m", None),
                 sustain_suppressed_fn=getattr(ctrl, "sustain_climb_suppressed", None),
                 boundary_scale_fn=(self._boundary_speed_scale
-                                   if self._boundary_speed_ref > 0 else None))
+                                   if self._boundary_speed_ref > 0 else None),
+                boundary_edge_fn=self._edge_turn.verdict)
             self._writer = make_snapshot_writer()
             self._climb_emergency_fn = getattr(self._tree, "climb_emergency_fn", None)
             self._climb_hard_emergency_fn = getattr(
@@ -2862,6 +2857,10 @@ class BehaviorTreeHandler:
         A 2-tuple (older stub or recording) leaves lateral None and the turn
         keeps its fixed direction.
         """
+        if self._edge_turn.banking:      # ADR 266
+            self._ctrl.boundary_turn_mode(
+                lateral=1.0 if self._edge_turn.banking == "left" else -1.0, from_fix=True)
+            return
         lat = None
         reading = self._boundary.reading
         if reading and len(reading) > 2:
@@ -3346,7 +3345,7 @@ class BehaviorTreeHandler:
         elif _may_fly and selection == TACTIC_ATTACK_SUPPORT:
             # HLDD 013 Phase 1: the fallback slot every other tactic already
             # outranks — nothing else is steering at all on this tick.
-            self._actuate_seek_center(_b_dist, _b_fwd, _b_lat)
+            self._actuate_seek_center()
         return False
 
     def _actuate_engage(self, components, altitude, now, steer_only: bool = False):
@@ -3416,48 +3415,12 @@ class BehaviorTreeHandler:
                                           "dir": intent.direction, "err": None,
                                           "mode": intent.mode}
 
-    def _seek_center_error_norm(self, bearing_deg: float) -> float:
-        """Rear-sector commit/release for the reciprocal boundary bearing
-        (HLDD 013 Actuation), ported from EngageNavigator._steer_intent —
-        its own instance (self._seek_center_committed_sign), reusing only
-        self._nav's configured thresholds, not its state, since the two must
-        not reset each other on an unrelated mode switch.
-        """
-        abs_bearing = abs(bearing_deg)
-        if self._seek_center_committed_sign is not None:
-            if abs_bearing < self._nav.rear_release_deg:
-                self._seek_center_committed_sign = None
-            else:
-                return self._seek_center_committed_sign
-        if abs_bearing >= self._nav.rear_commit_deg:
-            self._seek_center_committed_sign = 1.0 if bearing_deg >= 0 else -1.0
-            return self._seek_center_committed_sign
-        return max(-1.0, min(1.0, bearing_deg / 90.0))
-
-    def _actuate_seek_center(self, dist, fwd, lat):
-        """TACTIC_ATTACK_SUPPORT actuation (HLDD 013 Phase 1): roll away from
-        the nearest map-boundary point on a tick where nothing else steers at
-        all. Shadow-only until seek_center_enabled — logs what it would
-        command instead, rate-limited like ADR 117 D9's blind-skip counters.
-        """
-        if lat is None or dist is None or dist > self._seek_center_trigger_frac:
-            return
-        # Reciprocal steering error in vector space — negate both components
-        # before atan2, not bearing-plus-180 with manual wrap handling (same
-        # reason MinimapEma smooths in (x, y) rather than on the angle).
-        bearing_deg = math.degrees(math.atan2(-lat, -fwd))
-        error_norm = self._seek_center_error_norm(bearing_deg)
-        if not self._seek_center_enabled:
-            self._seek_center_shadow_count += 1
-            n = self._seek_center_shadow_count
-            if n in (1, 10, 100) or n % 500 == 0:
-                logger.info(
-                    "SEEK CENTER[shadow]: would roll err=%.2f dist=%.2f (%d so far)",
-                    error_norm, dist, n)
-            return
-        cmd = self._ctrl.orient_nose_to_target(error_norm, **self._seek_center_cfg)
-        if cmd is not None:
-            logger.debug("SEEK CENTER: roll_%s err=%.2f dist=%.2f", cmd, error_norm, dist)
+    def _actuate_seek_center(self) -> None:
+        """AttackSupport: no other tactic flies, so toward the centre of the map (ADR 266).
+        Until then this steered away from the nearest arc on the minimap, in shadow (HLDD 013)."""
+        error_norm = self._centre_steer.error_norm()
+        if error_norm:
+            self._ctrl.orient_nose_to_target(error_norm, **self._seek_center_cfg)
 
 
 class WaitingFallbackHandler:

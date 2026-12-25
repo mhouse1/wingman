@@ -709,6 +709,20 @@ def test_the_startup_watchdog_does_not_count_a_lobby_kept_on_purpose():
     assert nobody.unheld_for(startup) == pytest.approx(clock.t - startup)  # from startup
 
 
+def test_no_watchdog_counts_a_lobby_the_operator_holds():
+    """SAF-001.5. The startup watchdog ends wingman 600 s after launch without a battle, and
+    an operator chatting in lobby manual since then would come back to a dead session."""
+    clock, held = _Clock(), [True]
+    errands = LobbyErrands((_Errand(), None), clock=clock, operator_holds=lambda: held[0])
+    startup = clock.t
+    clock.t += 900.0
+    assert errands.holds_lobby() and errands.unheld_for(startup) == 0.0
+    assert not errands.holds_play() and not errands.active(), "wingman has no errand of its own"
+    held[0] = False
+    clock.t += 5.0
+    assert not errands.holds_lobby() and errands.unheld_for(startup) == pytest.approx(5.0)
+
+
 def test_main_s_startup_watchdog_asks_the_errands():
     assert "and errands.unheld_for(startup_time) > startup_stall_exit_after_s):" in MAIN_SRC
 

@@ -150,6 +150,16 @@ def _fresh_actuator_leases():
 
 
 @pytest.fixture(autouse=True)
+def _nobody_holds_the_lobby():
+    """SAF-001.5: register_hotkeys() tells input_linux, for the whole process, whom to ask
+    whether lobby manual is on. A controller one test left holding must not keep the next
+    test's hotkeys from being delivered."""
+    from wingman import input_linux
+    input_linux.set_lobby_manual(None)
+    input_linux._text_typed_ts.clear()
+
+
+@pytest.fixture(autouse=True)
 def _fresh_capture_budget():
     """CR-021-02: capture_budget keeps its free-space floor and folder budgets
     in module globals, and configure() keeps the current floor when a config

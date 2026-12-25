@@ -469,7 +469,7 @@ flowchart LR
 | Climb | below the altitude floor, in the low-altitude emergency band, a predicted ground impact, or in the sustain band while armed | `climb_mode` ([ADR 073]) |
 | Engage | an enemy ring on the minimap | ring-engage rolls (`engage_nav.py`, [ADR 028]) |
 | Regroup | friendlies in view and no enemy | rolls toward the friendlies |
-| AttackSupport | always: the fallback | a seek to the arena's centre, in shadow |
+| AttackSupport | always: the fallback | a roll toward the arena's centre ([ADR 266]) |
 
 **Climb's numbers.** The hard floor is 4,000 m (`behavior_tree.climb.alt_floor_m`).
 acs flies its own 3,000 m floor and no sustain band ([ADR 147]). The sustain
@@ -529,7 +529,9 @@ Each steering cycle picks one thing to fly at, in this order:
 
 1. **Stand aside** for the dive recovery, the missile evade, a known-air escape
    ([ADR 214]) or the climb-out after a rearm. The flare roll is not on this
-   list: the chase steers through it ([ADR 193]).
+   list: the chase steers through it ([ADR 193]). Seven seconds from the
+   arena's edge the chase also drops what it flies at and banks back toward
+   the centre ([ADR 266]).
 2. **The J-20's descent** to 4,000 m after its primary rack empties
    ([ADR 171]).
 3. **Resupply**, when every rack is empty ([ADR 152]). Fly at the marker, else
@@ -544,11 +546,13 @@ Each steering cycle picks one thing to fly at, in this order:
    ring ([Design 021]), the target's own marker.
 6. **Search**, with no target. Wait out the resume delay after a lost lock,
    then steer by the off-screen arrows (the icon law), then hold the wings
-   level for a while after the last arrow, then fly a blind search roll.
+   level for a while after the last arrow. With nothing left to steer by, fly
+   toward the centre of the map, climbing ([ADR 266]); within 3 km of it, climb
+   and then fly a blind search roll.
 
 **The target hold** ([ADR 181], share 1.0). With a target in view, the chase
-keeps it: no missile evade, crash recovery or terrain turn. Two things break
-the hold. One is a pull-out that would bottom out under 300 m
+keeps it: no missile evade, crash recovery or terrain turn. Three things break
+the hold. One is the arena's edge ([ADR 266]). One is a pull-out that would bottom out under 300 m
 (`bypass_holdoff_below_m`, [ADR 192]). The other is the known-air escape
 ([ADR 214]).
 
@@ -733,7 +737,7 @@ yields. Owners give the axis up by releasing.
 |---|---|---|---|
 | `eject_and_dive` | eject sequence | nothing; every tactic below refuses to start during an eject | [ADR 056], [ADR 070] d11 |
 | `missile_evade` | tactic hold (the `pitch_down` variant, which is off) | eject, a hard-emergency climb | [ADR 070] d13, [ADR 163] D5 |
-| `boundary` | tactic hold: BoundaryTurn, and TerrainTurn, which flies through the same `boundary_turn_mode` | eject, missile evade, the turn guard ([ADR 132]) | [ADR 107], [ADR 174] |
+| `boundary` | tactic hold: BoundaryTurn, and TerrainTurn, which flies through the same `boundary_turn_mode` | eject, missile evade, the turn guard ([ADR 132]). A turn the position asks for presses no pitch key and ignores the guard ([ADR 266]). | [ADR 107], [ADR 174], [ADR 266] |
 | `climb` | tactic hold | eject. A missile evade, unless the climb is a hard emergency, which ends the evade first. A running pursuit, except that a hard emergency flies through it while the pursuit yields (`pursuit_mode.crash_recovery`), until a fresh flight path is level or climbing, capped by `recovery_max_s`. With a target in view the recovery waits, as [The pursuit (ACS)](#the-pursuit-acs) describes. | [ADR 073], [ADR 148], [ADR 163] D5, [ADR 181], [ADR 192] |
 | `spawn_guard` | tactic hold from a death to the mission's hand-off | a running climb hold, which owns the pitch keys | [ADR 076] |
 | `tracking_pitch` | the pursuit's pitch hold, which also holds the nose up through the climb-out after a rearm | stopped with the mission on a cancel. Released while the dive recovery, the missile evade or a known-air escape flies. Not for the flare roll: the chase steers through it ([ADR 193]). | [Design 005], [ADR 148], [ADR 163], [ADR 214] |
@@ -745,9 +749,9 @@ with no yields ([ADR 163]).
 | Owner | Kind | Yields to | Source |
 |---|---|---|---|
 | `missile_evade` | tactic hold on `l`, started by the tree; the pursuit yields to one still flying | eject, a hard-emergency climb | [ADR 070], [ADR 163], [ADR 227] |
-| `boundary` | tactic hold: BoundaryTurn and TerrainTurn | eject, missile evade, the turn guard | [ADR 107], [ADR 132], [ADR 174] |
+| `boundary` | tactic hold: BoundaryTurn and TerrainTurn | eject, missile evade, the turn guard, except for a turn the position asks for ([ADR 266]) | [ADR 107], [ADR 132], [ADR 174], [ADR 266] |
 | `disengage_roll` | tactic hold | takeover and shutdown only (not a mission cancel), the turn guard | [SAF-001], [ADR 135] |
-| `tracking_roll` | the pursuit's roll hold | stopped with the mission on a cancel. Released while the dive recovery, the missile evade or a known-air escape flies. Not for the flare roll ([ADR 193]). | [Design 005], [ADR 148], [ADR 163], [ADR 214] |
+| `tracking_roll` | the pursuit's roll hold, its turn back from the arena's edge included ([ADR 266]) | stopped with the mission on a cancel. Released while the dive recovery, the missile evade or a known-air escape flies. Not for the flare roll ([ADR 193]). | [Design 005], [ADR 148], [ADR 163], [ADR 214] |
 | the roll verbs (`roll_left`, `roll_right`) | mission scripts, and the Engage and Regroup navigator's timed rolls | refused in manual; the turn guard; a mission cancel | [ADR 028], [ADR 132] |
 
 **Barrel roll, `BARREL_ROLL_KEY` (`;`).** Leased since [ADR 185], because the
@@ -780,11 +784,14 @@ leased.
 
 The operator can take the aircraft at any moment ([SAF-001]).
 
-- **Enter** at the game window toggles a takeover in a battle state. It claims
-  this round, or, in the waiting and starting states, the coming one. It holds
+- **Enter** at the game window toggles a takeover in a battle state. It holds
   until the round ends or Enter is pressed again ([SAF-001.4]).
-- **In the lobby, Enter** hands the operator the lobby: wingman clicks nothing
-  until Enter is pressed again ([SAF-001.5]).
+- **In any other state, Enter** hands the operator the game (`LobbyManual`):
+  wingman clicks and presses nothing until Enter is pressed again, and a battle
+  that begins meanwhile is the operator's round ([SAF-001.5]). Keys pressed at the
+  game's window are then typing, not hotkeys, except Enter, the arrow keys and
+  anything with Ctrl+Alt (`input_linux.should_deliver_hotkey`). An Enter that
+  follows typed text sends a chat message and leaves the hold on.
 - **The arrow keys**, and the flight keys `i`, `j`, `k` and `l` when wingman did
   not inject them, also take over. From the operator's own display these need
   Ctrl+Alt. Such a takeover ends at the next respawn, unless
@@ -1250,6 +1257,8 @@ otherwise.
 | `start_climb.py` | the start-climb skip trial ([ADR 204]) |
 | `closing_brake.py`, `turn_brake.py` | the chase's brakes ([ADR 179]) |
 | `point_run.py` | the point run: low through a control point, and round again until it is captured ([ADR 263]) |
+| `arena.py` | where the aircraft is in the arena, the turn back from its edge, and the way to its centre ([ADR 266]) |
+| `blind_search.py` | what the chase flies with nothing in view: toward the centre, and the search climb ([ADR 266]) |
 | `objective_tally.py` | objectives flown through, per round and per session |
 | `objective_log.py` | the pursuit's two log lines of the marked objective it flies at |
 
@@ -1263,6 +1272,7 @@ otherwise.
 | `stall_guard.py` | the stall guard, and each round's count of slow spells for the run file ([ADR 264]) |
 | `input_linux.py` | XTest injection and the XRecord listeners |
 | `hotkeys.py` | the operator's hotkeys (CR-018-13) |
+| `lobby_manual.py` | `LobbyManual`: Enter outside a battle hands the operator the game until Enter again ([SAF-001.5]) |
 | `focus_guard.py` | no injection without game focus ([ADR 098]) |
 | `pointer_isolation.py` | the host pointer detached during a click ([ADR 156]) |
 | `nested_size_guard.py`, `present_copy_guard.py` | the nested window's size; full-rate drawing (off) |
@@ -1492,6 +1502,7 @@ for the structure described here.
 [ADR 262]: adr/262-a-teams-seat-that-waits-alone-for-15-minutes-raises-an-alarm.md
 [ADR 263]: adr/263-in-half-the-rounds-wingman-flies-low-through-a-control-point-until-it-is-captured.md
 [ADR 264]: adr/264-a-sudden-fall-in-speed-waits-for-a-second-reading.md
+[ADR 266]: adr/266-wingman-turns-back-from-the-arenas-edge-and-flies-to-the-centre-when-nothing-guides-it.md
 [ADR 230]: adr/230-the-pull-out-check-runs-on-every-new-picture-in-shadow.md
 [Design 001]: hldd/001-terrain-avoidance-hldd.md
 [Design 005]: hldd/005-target-tracking-hldd.md

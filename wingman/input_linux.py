@@ -421,6 +421,29 @@ def _operator_stopped() -> bool:
         return False
 
 
+# SAF-001.5: how to ask whether lobby manual is on, and the keys that still answer bare
+# at the game's window while it is. Any other key pressed there is then typing.
+_lobby_manual_fn = None
+_lobby_manual_keys = frozenset()
+
+
+def set_lobby_manual(active_fn, keys=()) -> None:
+    """Install SAF-001.5's predicate and the keys lobby manual lets through."""
+    global _lobby_manual_fn, _lobby_manual_keys
+    _lobby_manual_fn = active_fn
+    _lobby_manual_keys = frozenset(str(k).lower() for k in keys)
+
+
+def _typed_in_lobby_manual(key: str, state: int) -> bool:
+    """SAF-001.5: whether a key pressed at the game's window is the operator typing."""
+    if key in _lobby_manual_keys or (state & _OPERATOR_MOD_MASK) == _OPERATOR_MOD_MASK:
+        return False
+    try:
+        return bool(_lobby_manual_fn and _lobby_manual_fn())
+    except Exception:
+        return False
+
+
 # ADR 099: X modifier mask required for hotkeys observed on the OPERATOR's
 # display while the nested lane is active. ControlMask (1<<2) | Mod1Mask (1<<3).
 #
@@ -487,7 +510,7 @@ def set_injected_keys(keys) -> None:
 def should_deliver_hotkey(display_name: str, key_name: str, state: int) -> bool:
     """Should an observed keypress fire its operator hotkey? ADR 099.
 
-    Two filters, and they apply to different displays:
+    Three filters, by display:
 
     - On the INJECTION display, a key wingman injects is wingman's own. Filtering
       by display is race-free, unlike counting presses and debiting them on
@@ -496,10 +519,19 @@ def should_deliver_hotkey(display_name: str, key_name: str, state: int) -> bool:
       is ordinary typing and must not drive the aircraft — except a declared
       release key once wingman has already stopped (ADR 099 D4c), since by
       then there is nothing left for a stray keypress to hijack.
+    - At the GAME'S WINDOW, while lobby manual holds (SAF-001.5), it is typing
+      there too: the party chat, or a menu. On 2026-12-25 between 10:50 and
+      10:54 an `n` in a chat message ended the hold three times. Enter and the
+      arrow keys still answer, and ctrl+alt still reaches every hotkey.
 
     With no nested lane there is one display, the game holds focus on it, and
-    both filters are inert — the on-screen lane behaves exactly as before.
+    only the last filter applies.
+
+    @relation(SAF-001.5, scope=function)
     """
+    if (_injection_display in (None, display_name)
+            and _typed_in_lobby_manual(key_name.lower(), state)):
+        return False
     if _injection_display is None:
         return True
     if display_name == _injection_display:
@@ -953,6 +985,48 @@ def _note_if_operator(display_name: str, event, operator_keycodes) -> None:
         _operator_input_ts[display_name] = now
 
 
+# --- text typed at the game (SAF-001.5) -------------------------------------
+# Enter is the game's send key and wingman's lobby-manual toggle. Wingman cannot see the
+# chat box, but it hears every key, so an Enter that follows typed text is taken for the
+# one that sends it. Wingman presses nothing under lobby manual, so what is typed is the
+# operator's.
+_text_typed_ts: "dict[str, float]" = {}
+_BACKSPACE_KEYSYM = 0xff08
+
+
+def text_typed_at() -> float:
+    """When text was last typed at the game's window, by time.time(); 0.0 for never."""
+    return _text_typed_ts.get(_inject_display_name(), 0.0)
+
+
+def _types_text(keysym: int) -> bool:
+    """Whether a key puts a character in a text box or takes one out. X keeps 0x20 to
+    0xfcff for the characters of its keyboards, and 0x01000100 up for those it names by
+    their Unicode number; the cursor, function and modifier keys lie between."""
+    return (0x20 <= keysym < 0xfd00 or 0x01000100 <= keysym <= 0x0110ffff
+            or keysym == _BACKSPACE_KEYSYM)
+
+
+def _text_keycodes(d) -> "frozenset[int]":
+    """The keycodes on `d` that type text. Empty when they cannot be read, for the
+    reason _operator_keycodes gives: every Enter then counts as pressed on its own."""
+    try:
+        first, last = d.display.info.min_keycode, d.display.info.max_keycode
+        symbols = d.get_keyboard_mapping(first, last - first + 1)
+        return frozenset(first + i for i, syms in enumerate(symbols)
+                         if syms and _types_text(syms[0]))
+    except Exception as e:
+        logger.warning("XKey: the keys that type text cannot be told on this display (%s) - "
+                       "an Enter that sends a chat message ends lobby manual (SAF-001.5)", e)
+        return frozenset()
+
+
+def _note_text(display_name: str, keycode: int, state: int, text_keycodes) -> None:
+    """Remember a recorded key that types text. With ctrl or alt down it is a command."""
+    if keycode in text_keycodes and not state & _OPERATOR_MOD_MASK:
+        _text_typed_ts[display_name] = time.time()
+
+
 class _XKeyEvent:
     """Minimal keyboard event passed to hotkey callbacks, mirroring keyboard.KeyboardEvent.
 
@@ -1393,6 +1467,7 @@ class _LinuxXTestKeyboard:
                     self._grabbed[keycode] = (key_name, callback)
                     logger.debug("XKey: registered %r (keycode=%d)", key_name, keycode)
                 operator_keycodes = _operator_keycodes(d_setup)      # ADR 260
+                text_keycodes = _text_keycodes(d_setup)              # SAF-001.5
                 d_setup.close()
 
                 # d_rec: owns the recording context (create + enable, blocks)
@@ -1454,7 +1529,8 @@ class _LinuxXTestKeyboard:
                 # a call-ordering argument that a later edit could invalidate.
                 def _record_handler(reply, _ef=_ef, d_rec=d_rec, display_name=display_name,
                                     tally=tally, started=started, heard=heard,
-                                    operator_keycodes=operator_keycodes):
+                                    operator_keycodes=operator_keycodes,
+                                    text_keycodes=text_keycodes):
                     if reply.category != _record.FromServer:
                         if reply.category == _RECORD_START_OF_DATA:
                             started.set()
@@ -1468,6 +1544,8 @@ class _LinuxXTestKeyboard:
                         if event.type != _X.KeyPress:
                             continue
                         heard.set()
+                        state = getattr(event, "state", 0)
+                        _note_text(display_name, event.detail, state, text_keycodes)
                         # Pick up any keys registered after the loop started
                         with self._lock:
                             new = dict(self._pending)
@@ -1488,23 +1566,19 @@ class _LinuxXTestKeyboard:
                             tally.note(False, False)
                             continue
                         key_name, cb = entry
-                        if not should_deliver_hotkey(
-                                display_name, key_name,
-                                getattr(event, "state", 0)):
+                        if not should_deliver_hotkey(display_name, key_name, state):
                             tally.note(True, False)
                             # Wingman's own injected keys are filtered on every
                             # press by design; a registered key that is NOT one of
                             # them and was still dropped is the case worth a line.
                             if key_name.lower() not in _injected_keys:
-                                logger.debug(
-                                    "XKey: %r on %s not delivered (state=%#x)",
-                                    key_name, display_name, getattr(event, "state", 0))
+                                logger.debug("XKey: %r on %s not delivered (state=%#x)",
+                                             key_name, display_name, state)
                             continue
                         tally.note(True, True)
                         ev_obj = _XKeyEvent(name=key_name,
                                             is_injected=bool(event.send_event),
-                                            display=display_name,
-                                            state=getattr(event, "state", 0))
+                                            display=display_name, state=state)
                         try:
                             cb(ev_obj)
                         except Exception as exc:

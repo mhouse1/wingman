@@ -322,3 +322,30 @@ CREATE TABLE IF NOT EXISTS team_standings (
     adjusted_verdict text    NOT NULL,
     jets             text    NOT NULL    -- the leader's and the member's, most flown first
 );
+
+-- ADR 265: what went wrong in each round. NULL: not recorded for it, which is not zero.
+-- A crash is a death the kill card named nobody for. A slow spell is one under 300 KPH
+-- (ADR 264), and slow_s the seconds in them. An arena exit is a confirmed RETURN TO BATTLE.
+ALTER TABLE rounds ADD COLUMN IF NOT EXISTS crashes integer;
+ALTER TABLE rounds ADD COLUMN IF NOT EXISTS slow_spells integer;
+ALTER TABLE rounds ADD COLUMN IF NOT EXISTS slow_s real;
+ALTER TABLE rounds ADD COLUMN IF NOT EXISTS arena_exits integer;
+
+-- ADR 265: each host's last 3 days of rounds against the 14 before, a row a figure, worked
+-- out by scripts/round-scores.py on each load as team_standings is, and replaced each time.
+CREATE TABLE IF NOT EXISTS regressions (
+    host            text    NOT NULL,
+    figure          text    NOT NULL,   -- a column of `rounds`
+    recent          real,               -- a round, over the last 3 days
+    before          real,               -- what the same jets did a round in the 14 before
+    change          real,
+    low             real,               -- the change's 95% interval
+    high            real,
+    firm            boolean NOT NULL,   -- false: too few sessions for a 95% interval
+    verdict         text    NOT NULL,
+    recent_rounds   integer NOT NULL,
+    recent_sessions integer NOT NULL,
+    before_rounds   integer NOT NULL,
+    recent_from     timestamptz,
+    PRIMARY KEY (host, figure)
+);

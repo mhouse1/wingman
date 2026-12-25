@@ -74,6 +74,9 @@ One full match cycle:
 Manual takeover is always available: press **Enter** at the game window, from
 the Good Luck countdown on (see Runtime Hotkeys). It holds until the round ends
 or you press **`Home`** ([ADR 212](docs/adr/212-the-mission-start-key-moves-from-u-to-home.md)), and the next round starts under wingman.
+Outside a battle **Enter** hands you the game until you press it again
+([SAF-001.5](docs/requirements/001-safety.md)): wingman clicks and presses nothing, and you can use the menus
+and the party chat.
 
 ### Current Capabilities
 
@@ -186,7 +189,7 @@ on your own display, and work bare when the nested game window has focus. See [A
 
 | Key | Action |
 |-----|--------|
-| `enter` | **Manual takeover** — wingman releases every control instantly; only flare deployment continues |
+| `enter` | **Manual takeover** in a battle — wingman releases every control instantly; only flare deployment continues. Outside a battle, **lobby manual** until `enter` again — see below |
 | `home` | Start the mission for the jet on record (`mission.default_mission` when it has no profile) — and, while in manual, hand control back to wingman. Was `u` until [ADR 212](docs/adr/212-the-mission-start-key-moves-from-u-to-home.md) |
 | `o` | Start ACS_MISSION, taking the aircraft from a running mission |
 | `n` | Activate unattended mode (also auto-enabled from config) |
@@ -199,6 +202,13 @@ on your own display, and work bare when the nested game window has focus. See [A
 | `b` | Inject simulated respawn OCR result (testing) |
 | `backspace` | Stop wingman, leaving MetalStorm up for manual flight; press again to close everything |
 | `z` | Finish the round, then exit and close MetalStorm |
+
+**Lobby manual.** Press `enter` outside a battle and the game is yours until you
+press it again ([SAF-001.5](docs/requirements/001-safety.md)). Wingman clicks and presses nothing, but still reads the
+screen, and a battle you start is yours to fly. You can type in the party chat: at the game window no
+key but `enter` and the arrow keys is a hotkey, so `z` and `backspace` there need
+`ctrl+alt`. An `enter` that sends a message keeps lobby manual on; `enter` on its
+own ends it. Press `enter` before you type, because until then each letter is still a hotkey.
 
 **Missions.** The jet picks the mission ([ADR 171](docs/adr/171-the-jet-picks-the-mission-and-j20-comes-back-from-a-rearm.md)): the name on the lobby label is matched against
 `jet_profile.profiles`, and any other jet flies `mission.default_mission` in
@@ -359,7 +369,9 @@ After a team session, `make team-report` on veda pairs the two seats' rounds and
 seats, the sessions and each seat's flying outside a party
 ([ADR 258](docs/adr/258-each-round-records-its-team-seat-and-party-and-a-report-pairs-the-seats.md)).
 The score dashboard ranks the teams against each other
-([ADR 259](docs/adr/259-the-dashboard-ranks-the-teams-by-the-score-of-the-rounds-they-flew-together.md)).
+([ADR 259](docs/adr/259-the-dashboard-ranks-the-teams-by-the-score-of-the-rounds-they-flew-together.md)),
+and shows whether deaths, crashes, stalls or flights out of the arena have become more common
+([ADR 265](docs/adr/265-the-dashboard-shows-what-got-worse.md)).
 `make alpha`, `make bravo` and `make charlie` each start a team from one machine. The member
 starts on the fleet peer and the leader runs in the foreground here. None starts while a session
 is running on either machine. An account can sit in more than one team: these commands tell each

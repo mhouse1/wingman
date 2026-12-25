@@ -9,9 +9,9 @@
   },
   "functions": {
     "main.py:main": 1257,
-    "controller.py:Controller.pursue_and_engage": 950,
-    "controller.py:Controller.pursue_and_engage._run": 917,
-    "controller.py:Controller.__init__": 598,
+    "controller.py:Controller.pursue_and_engage": 948,
+    "controller.py:Controller.pursue_and_engage._run": 915,
+    "controller.py:Controller.__init__": 596,
     "analyzer.py:GameStateAnalyzer._run_game_lobby_quick_scan": 436,
     "controller.py:Controller._run_climb_hold": 370,
     "analyzer.py:GameStateAnalyzer.__init__": 336,
@@ -19,8 +19,8 @@
     "analyzer.py:GameStateAnalyzer._run_ocr_in_background": 246,
     "tick_handlers.py:BehaviorTreeHandler.tick": 207,
     "performance.py:PerformanceTracker._emit_comparison": 191,
-    "tick_handlers.py:BehaviorTreeHandler.__init__": 152,
     "input_linux.py:_LinuxXTestKeyboard._listener_loop": 151,
+    "tick_handlers.py:BehaviorTreeHandler.__init__": 149,
     "controller.py:Controller.eject_and_dive": 139,
     "hud.py:HudRenderer._render": 129,
     "controller.py:Controller._run_missile_evade_hold": 128,
@@ -57,9 +57,9 @@
     "analyzer.py:GameStateAnalyzer.detect_map_boundary": 80
   },
   "classes": {
-    "controller.py:Controller": 6783,
+    "controller.py:Controller": 6752,
     "analyzer.py:GameStateAnalyzer": 3031,
-    "tick_handlers.py:BehaviorTreeHandler": 855,
+    "tick_handlers.py:BehaviorTreeHandler": 833,
     "hud.py:HudRenderer": 762,
     "terrain_service.py:TerrainService": 437,
     "mission_stats.py:MissionStatsTracker": 415,
@@ -69,7 +69,7 @@
     "tracker.py:TargetTracker": 353
   },
   "complexity": {
-    "controller.py:Controller.pursue_and_engage._run": 370,
+    "controller.py:Controller.pursue_and_engage._run": 367,
     "main.py:main": 230,
     "controller.py:Controller._run_climb_hold": 148,
     "analyzer.py:GameStateAnalyzer._run_game_lobby_quick_scan": 146,
@@ -109,13 +109,12 @@
     "tick_handlers.py:RespawnHandler.tick_detect": 26,
     "controller.py:Controller._pursuit_dive_guard": 25,
     "controller.py:Controller._run_spawn_guard": 25,
-    "controller_config.py:ControllerConfig.from_config": 25,
-    "main.py:_click_through_game_end": 25
+    "controller_config.py:ControllerConfig.from_config": 25
   },
   "files": {
-    "controller.py": 7145,
+    "controller.py": 7112,
     "analyzer.py": 3711,
-    "tick_handlers.py": 2435
+    "tick_handlers.py": 2412
   },
   "raised": {}
 }

@@ -43,6 +43,7 @@ Default hotkeys are defined in `wingman/controller.py`.
 
 | Key | Action |
 |-----|--------|
+| `enter` | In a battle: take the aircraft until the round ends or `enter` is pressed again. Outside a battle: lobby manual until `enter` is pressed again. Wingman clicks and presses nothing, and at the game window only `enter` and the arrow keys are hotkeys, so you can type in the party chat (`ctrl+alt` with a key still reaches its hotkey). An `enter` that sends a message keeps it on |
 | `n` | Start unattended mode (clicks play, waits for game start, auto-launches the mission for the jet: `j20` on a J-20, otherwise the one `mission.default_mission` names, `acs` as shipped) |
 | `home` | Start the mission for the jet on record manually; in manual takeover, hand control back to wingman (was `u` until ADR 212) |
 | `o` | Start ACS_MISSION manually (takes over from a running mission) |

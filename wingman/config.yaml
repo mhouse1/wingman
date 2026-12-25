@@ -1547,24 +1547,14 @@ behavior_tree:
       bypass_holdoff_below_m: 300, rock_share: 0.5, rock_allocation: thompson,
       rock_margin_m: 150, rock_max_age_s: 3.0,
       fast_shadow: true, fast_reaction_s: 0.75}
-  # HLDD 013 Phase 1: wires the existing, already-selected TACTIC_ATTACK_SUPPORT
-  # fallback slot to the existing boundary reading — roll away from the nearest
-  # map edge on ticks where nothing else steers at all. Ships shadow-only
-  # (seek_center_enabled: false); a live session's shadow log decides whether
-  # Phase 1 goes live, not a guess.
+  # The tree's fallback, on ticks where no other tactic steers: toward the centre of the map,
+  # from the aircraft's position (ADR 266; pursuit_mode.arena). It replaced HLDD 013 Phase 1's
+  # shadow, which rolled away from the nearest arc on the minimap.
   attack_support:
-    seek_center_enabled: false       # Phase 1 default — shadow only
-    # Deliberately wider than boundary_near_frac (0.35, BoundaryTurn's own
-    # trigger) — this is the gentle, early bias; BoundaryTurn stays the
-    # last-resort emergency layer with its own, tighter threshold.
-    seek_center_trigger_frac: 0.55
     seek_center_deadzone_deg: 15.0
     # Deliberately gentler than j20_mission's coarse_kp (0.5) / hold-time
     # defaults — a background bias should correct less aggressively than
-    # active target tracking. Starting values, not measured: the shadow
-    # trial validates the trigger and direction, not roll aggressiveness
-    # (Phase 1 never actuates), so these three specifically stay a named
-    # guess into the live trial.
+    # active target tracking. Named guesses, not measured.
     seek_center_kp: 0.3
     seek_center_min_hold_s: 0.15
     seek_center_max_hold_s: 0.6
@@ -2780,6 +2770,14 @@ pursuit_mode:
   search_look_down_pulse_s: 0.15
   search_look_down_interval_s: 1.0
   search_look_down_min_deg: -20
+  # ADR 266 (operator, 2026-12-25: "fly towards center of map when nothing is providing
+  # navigation guidance"). Whatever the chase or the tree is flying at, edge_turn_s before the
+  # aircraft would cross the arena's edge it banks back toward the centre, until that is within
+  # edge_release_deg of the nose (given up after edge_max_s). With nothing in view and more than
+  # centre_beyond_m from the centre, the search banks toward it when it is centre_off_deg off,
+  # until centre_on_deg. Needs the position: flight_state on and the map's arena_radius_m.
+  arena: {enabled: true, edge_turn_s: 7.0, edge_release_deg: 60, edge_max_s: 20,
+          centre_beyond_m: 3000, centre_off_deg: 25, centre_on_deg: 10}
   # Operator, 2026-10-02: "currently it continuously flies left when no targets
   # are sighted, modify it to fly up to 7000 altitude or until target sighted".
   # With no target, ring icon or lock to wait out, the search climbs with the
@@ -3126,53 +3124,69 @@ terrain_service:
   # seastacks are inferred from the minimaps; a wrong pairing shows as weak-match fixes.
   # Variants share their day geometry (measured: under 0.02% of cells differ); ICEBOUND
   # SNOW has its own build.
+  # ADR 266: arena_radius_m is the arena's edge (the orange arc) from the map's centre, measured
+  # from saved minimaps and the logs (Anomaly 032). Crucible's rests on few pictures.
   maps:
     CRIMSON CANYON:
+      arena_radius_m: 9990
       minimap: test_screenshots/terrain/content-2026-10-28_08-50/crimson-canyon-day/crimson-canyon-minimap.png
       height: test_screenshots/terrain/content-2026-10-28_08-50/crimson-canyon-day/crimson-canyon-height-16m.npz
     CRIMSON CANYON SUNRISE:
+      arena_radius_m: 9990
       minimap: test_screenshots/terrain/content-2026-10-28_08-50/crimson-canyon-day/crimson-canyon-minimap.png
       height: test_screenshots/terrain/content-2026-10-28_08-50/crimson-canyon-day/crimson-canyon-height-16m.npz
     CRIMSON CANYON NIGHT:
+      arena_radius_m: 9990
       minimap: test_screenshots/terrain/content-2026-10-28_08-50/crimson-canyon-day/crimson-canyon-minimap.png
       height: test_screenshots/terrain/content-2026-10-28_08-50/crimson-canyon-day/crimson-canyon-height-16m.npz
     STONE FOREST:
+      arena_radius_m: 8965
       minimap: test_screenshots/terrain/content-2026-10-28_08-50/stoneforest-day/stoneforest-minimap.png
       height: test_screenshots/terrain/content-2026-10-28_08-50/stoneforest-day/stoneforest-height-16m.npz
     STONE FOREST NIGHT:
+      arena_radius_m: 8965
       minimap: test_screenshots/terrain/content-2026-10-28_08-50/stoneforest-day/stoneforest-minimap.png
       height: test_screenshots/terrain/content-2026-10-28_08-50/stoneforest-day/stoneforest-height-16m.npz
     COUNTDOWN:
+      arena_radius_m: 10000
       minimap: test_screenshots/terrain/content-2026-10-28_08-50/countdown-day/countdown-minimap.png
       height: test_screenshots/terrain/content-2026-10-28_08-50/countdown-day/countdown-height-16m.npz
     COUNTDOWN NIGHT:
+      arena_radius_m: 10000
       minimap: test_screenshots/terrain/content-2026-10-28_08-50/countdown-day/countdown-minimap.png
       height: test_screenshots/terrain/content-2026-10-28_08-50/countdown-day/countdown-height-16m.npz
     STORMBREAK:
+      arena_radius_m: 7090
       minimap: test_screenshots/terrain/content-2026-10-28_08-50/seastacks-day/seastacks-minimap.png
       height: test_screenshots/terrain/content-2026-10-28_08-50/seastacks-day/seastacks-height-16m.npz
       mpp_at_320px: 24     # zoomed in: Design 017, 2026-11-26: 1% of 222 black-box crops fixed at 34, 67% at 24
     STORMBREAK NIGHT:
+      arena_radius_m: 7090
       minimap: test_screenshots/terrain/content-2026-10-28_08-50/seastacks-day/seastacks-minimap.png
       height: test_screenshots/terrain/content-2026-10-28_08-50/seastacks-day/seastacks-height-16m.npz
       mpp_at_320px: 24     # zoomed in: Design 017, 2026-11-26: 1% of 222 black-box crops fixed at 34, 67% at 24
     CRUCIBLE:
+      arena_radius_m: 6940
       minimap: test_screenshots/terrain/content-2026-10-28_08-50/crucible-day/crucible-minimap.png
       height: test_screenshots/terrain/content-2026-10-28_08-50/crucible-day/crucible-height-16m.npz
       mpp_at_320px: 21     # zoomed in: 0 fixes at the shared 34, 10 of 12 live grabs at 19-23
     CRUCIBLE NIGHT:
+      arena_radius_m: 6940
       minimap: test_screenshots/terrain/content-2026-10-28_08-50/crucible-day/crucible-minimap.png
       height: test_screenshots/terrain/content-2026-10-28_08-50/crucible-day/crucible-height-16m.npz
       mpp_at_320px: 21     # zoomed in: 0 fixes at the shared 34, 10 of 12 live grabs at 19-23
     ICEBOUND:
+      arena_radius_m: 7090
       minimap: test_screenshots/terrain/content-2026-10-28_08-50/arctic-3-day/arctic-3-minimap.png
       height: test_screenshots/terrain/content-2026-10-28_08-50/arctic-3-day/arctic-3-height-16m.npz
       mpp_at_320px: 24     # zoomed in: Design 017, 2026-11-26: 1% of 398 snow crops fixed at 34, 57% at 24
     ICEBOUND NIGHT:
+      arena_radius_m: 7090
       minimap: test_screenshots/terrain/content-2026-10-28_08-50/arctic-3-day/arctic-3-minimap.png
       height: test_screenshots/terrain/content-2026-10-28_08-50/arctic-3-day/arctic-3-height-16m.npz
       mpp_at_320px: 24     # zoomed in: Design 017, 2026-11-26: 1% of 398 snow crops fixed at 34, 57% at 24
     ICEBOUND SNOW:
+      arena_radius_m: 7090
       minimap: test_screenshots/terrain/content-2026-10-28_08-50/arctic-3-day/arctic-3-minimap.png
       height: test_screenshots/terrain/content-2026-10-28_08-50/arctic-3-day/arctic-3-snow-height-16m.npz
       mpp_at_320px: 24     # zoomed in: Design 017, 2026-11-26: 1% of 398 snow crops fixed at 34, 57% at 24
@@ -3180,6 +3194,7 @@ terrain_service:
     # are byte-identical in that build. Day scene only, no lighting variants. The shared scale:
     # 140 of 142 black-box crops from 2026-12-21 fixed at 32 to 34, none at 24.
     COLOSSUS:
+      arena_radius_m: 8965
       minimap: test_screenshots/terrain/content-2026-12-18_14-36/colossus-day/colossus-minimap.png
       height: test_screenshots/terrain/content-2026-12-18_14-36/colossus-day/colossus-height-16m.npz
 # ADR 090 — bound the unfixed Performance 008 leak. Soft limit stops at the

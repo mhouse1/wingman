@@ -23,13 +23,16 @@ from .team_wait import TeamWaitAlarm
 
 class LobbyErrands:
     """`entries` pairs each errand with what starts it, first come first started.
-    `wait_alarm` is a team seat's (ADR 262), None without a seat."""
+    `wait_alarm` is a team seat's (ADR 262), None without a seat. `operator_holds`
+    says whether lobby manual is on (SAF-001.5)."""
 
-    def __init__(self, *entries, clock=time.time, wait_alarm=None):
+    def __init__(self, *entries, clock=time.time, wait_alarm=None,
+                 operator_holds=lambda: False):
         self._entries = entries
         self._clock = clock
         self._held_until = 0.0
         self._wait_alarm = wait_alarm
+        self._operator_holds = operator_holds
 
     def active(self) -> bool:
         """An errand is running: the quick-scan, the guards' safe point and the
@@ -45,9 +48,11 @@ class LobbyErrands:
         return any([errand.holds_play() for errand, _start in self._entries])
 
     def holds_lobby(self) -> bool:
-        """Wingman keeps the lobby on purpose: the 45 s ESC must not fire. Asking
-        changes nothing."""
-        return any(errand.holds_lobby() for errand, _start in self._entries)
+        """The lobby is kept on purpose, by wingman or by the operator: the 45 s ESC
+        must not fire, and neither the startup watchdog nor the liveness guard counts
+        the wait. Asking changes nothing."""
+        return self._operator_holds() or any(
+            errand.holds_lobby() for errand, _start in self._entries)
 
     def unheld_for(self, since: float) -> float:
         """Seconds since `since`, or since the lobby was last kept on purpose if that is
@@ -141,9 +146,10 @@ def build(cfg, analyzer, cap, ctrl, exit_requested, stats, live: bool,
           logger, alarms: "list | None" = None) -> LobbyErrands:
     """The session's errands, each with what starts it: ADR 166's squadron
     leaderboard and ADR 256's team invite. Both navigate on threads of their
-    own, with the OCR pool's readers, and both leave once wingman must. `stats`,
-    the MissionStatsTracker, books the leaderboard's readings and, in a live run,
-    each round's seat and party (ADR 258). `alarms` is the run file's list (ADR 262)."""
+    own, with the OCR pool's readers, and both leave once wingman must, or once the
+    operator takes the lobby (SAF-001.5). `stats`, the MissionStatsTracker, books the
+    leaderboard's readings and, in a live run, each round's seat and party (ADR 258).
+    `alarms` is the run file's list (ADR 262)."""
     squadron = squadron_schedule(cfg, analyzer, live, logger)
     section = cfg.get("squadron_ranking") or {}
     capture = bool(section.get("capture", schema_default("squadron_ranking.capture")))
@@ -156,7 +162,7 @@ def build(cfg, analyzer, cap, ctrl, exit_requested, stats, live: bool,
 
     def stop():
         return (exit_requested.is_set() or ctrl.operator_stop_requested()
-                or ctrl.finish_round_requested())
+                or ctrl.finish_round_requested() or ctrl.lobby_manual_active())
 
     def start_squadron():
         logger.info("SQUADRON RANKING: opening the squadron leaderboard (ADR 166)")
@@ -175,4 +181,5 @@ def build(cfg, analyzer, cap, ctrl, exit_requested, stats, live: bool,
     team, start_team = teams.build(cfg, analyzer.crops, cap.grab_from_thread, ocr, click,
                                    stop, live, account)
     return LobbyErrands((squadron, start_squadron), (team, start_team),
-                        wait_alarm=_wait_alarm(cfg, team, [] if alarms is None else alarms))
+                        wait_alarm=_wait_alarm(cfg, team, [] if alarms is None else alarms),
+                        operator_holds=ctrl.lobby_manual_active)

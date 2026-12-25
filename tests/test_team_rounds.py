@@ -389,7 +389,7 @@ def test_rounds_flown_before_the_tags_take_them_from_the_backfill():
 def test_a_round_without_a_partner_loads_with_no_pair():
     rows = _ingested(bravo()[:1])
     assert [r.pair for r in rows] == [None] * 7
-    assert rs.rounds_csv(rows[:1]).rstrip().endswith(",veda,")
+    assert rs.rounds_csv(rows[:1]).rstrip().endswith(",veda,,0,,,")
 
 
 def test_the_schema_adds_the_pair_column():

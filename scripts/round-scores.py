@@ -59,6 +59,8 @@ LOGS_DIR = REPO / "logs"
 CURRENT_LOG = REPO / "wingman.log"
 # Design 023: a peer's finished files, pulled from its outbox, under fleet/<host>/.
 FLEET_DIR = REPO / "fleet"
+# ADR 265: the slow spells and arena exits of rounds flown before they were recorded.
+FAULT_BACKFILL = team_rounds.BACKFILL_DIR / "round_faults.json"
 CHANGES = REPO / "grafana" / "changes.yaml"
 SCHEMA = REPO / "grafana" / "schema.sql"
 COMPOSE = REPO / "grafana" / "compose.yaml"
@@ -75,7 +77,8 @@ TZ = ZoneInfo("America/New_York")
 LOG_MATCH_S = 5.0
 
 COLUMNS = ("run_id", "mission_index", "started_at", "ended_at", "score", "kills",
-           "deaths", "assists", "wingman_version", "tags", "manual_takeovers", "host", "pair")
+           "deaths", "assists", "wingman_version", "tags", "manual_takeovers", "host", "pair",
+           "crashes", "slow_spells", "slow_s", "arena_exits")
 # Each table's key. Every key holds `host` (Design 023): two hosts fly the same account
 # prefixes, so two sessions on two hosts can share a run_id or a start second.
 ROUND_KEY = ("run_id", "mission_index", "host")
@@ -169,6 +172,11 @@ class Round:
     # ADR 258: the round a team's two seats flew together, named after the leader's; the
     # same on both rows. None for a round with no partner's round.
     pair: "str | None" = None
+    # ADR 265: what went wrong in the round. None: not recorded, which is not zero.
+    crashes: "int | None" = None        # deaths the kill card named nobody for
+    slow_spells: "int | None" = None    # spells under 300 KPH (ADR 264), and the seconds in them
+    slow_s: "float | None" = None
+    arena_exits: "int | None" = None    # RETURN TO BATTLE, confirmed
 
     @property
     def key(self) -> "tuple[str, int, str]":
@@ -276,11 +284,29 @@ def _string_tags(tags) -> dict:
     return {str(k): str(v) for k, v in tags.items()} if isinstance(tags, dict) else {}
 
 
-def rows_from_stats(data: dict) -> "list[Round]":
+def faults_of(mission: dict, backfilled: "dict | None" = None) -> dict:
+    """ADR 265: a round's faults, its own record first, else the backfill's."""
+    own = {k: v for k, v in mission.items() if v is not None}
+    found = {**(backfilled or {}), **own}
+    slow = found.get("slow_spells") or {}
+    return {"crashes": found.get("no_card_deaths"), "slow_spells": slow.get("count"),
+            "slow_s": slow.get("seconds"), "arena_exits": found.get("arena_exits")}
+
+
+def read_fault_backfill(path: "Path | None" = None) -> dict:
+    """{host: {run_id: {index: faults}}} for rounds flown before they were recorded; {}
+    without a file."""
+    try:
+        return json.loads(Path(path or FAULT_BACKFILL).read_text(encoding="utf-8"))["hosts"]
+    except FileNotFoundError:
+        return {}
+
+
+def rows_from_stats(data: dict, faults: "dict | None" = None) -> "list[Round]":
     """One row per click-to-finish mission of a session's stats file, with its
-    manual takeovers counted. None for a file from before the reader (no
-    `round_performance` block): its rounds were never read, and counting them as
-    unread would drag the read rate down."""
+    manual takeovers counted. `faults` is the session's backfill (ADR 265). None for a
+    file from before the reader (no `round_performance` block): its rounds were never
+    read, and counting them as unread would drag the read rate down."""
     if "round_performance" not in data:
         return []
     run_id = str(data["run_id"])
@@ -300,7 +326,8 @@ def rows_from_stats(data: dict) -> "list[Round]":
             perf.get("score"), perf.get("kills"), perf.get("deaths"), perf.get("assists"),
             data.get("wingman_version"),
             {**base, **_string_tags(mission.get("tags"))},     # a mission's own tags win
-            int(mission.get("manual_takeover_count") or 0)))
+            int(mission.get("manual_takeover_count") or 0),
+            **faults_of(mission, (faults or {}).get(str(mission["index"])))))
     return rows
 
 
@@ -446,6 +473,99 @@ def rank_teams(cfg: dict, compose: "list[str]") -> str:
     psql(standings_script(rows), compose)
     return ", ".join(f"{s['team']} {s['score']:.0f} over {s['rounds']}" if s["rounds"]
                      else f"{s['team']} no rounds" for s in rows) or "none"
+
+
+# -- the regression watch (ADR 265) ---------------------------------------------------
+
+# Each figure watched, a round, and whether more of it is worse.
+WATCHED = {"score": False, "kills": False, "deaths": True, "crashes": True,
+           "slow_spells": True, "arena_exits": True}
+# Each host's newest days against the days before them.
+RECENT_DAYS, BEFORE_DAYS = 3, 14
+# ADR 255 D2's weight, in rounds, toward the mean of every jet.
+JET_WEIGHT = 5
+# Under this many expected and seen, a count is too rare for resampling to judge: a recent
+# stretch with none would resample to none every time and pass for an improvement.
+RARE_EVENTS = 5
+WATCH_DRAWS = 2000
+REGRESSION_COLUMNS = ("host", "figure", "recent", "before", "change", "low", "high", "firm",
+                      "verdict", "recent_rounds", "recent_sessions", "before_rounds",
+                      "recent_from")
+_WATCH_SQL = ("SELECT row_to_json(t) FROM (\n"
+              "    SELECT host, run_id, jet, extract(epoch FROM ended_at) AS ended, "
+              f"{', '.join(WATCHED)}\n"
+              "    FROM (SELECT *, max(ended_at) OVER (PARTITION BY host) AS newest\n"
+              "          FROM rounds WHERE manual_takeovers = 0) r\n"
+              "    LEFT JOIN jet_names ON spelling = tags->>'jet'\n"
+              f"    WHERE ended_at > newest - interval '{RECENT_DAYS + BEFORE_DAYS} days') t;\n")
+
+
+def _less_the_jet(rounds, figure: str, before) -> "list[list[float]]":
+    """`figure` less what the round's jet did in the `before` rounds, by session. A jet flown
+    little then is pulled toward every jet's mean, and one not flown takes it."""
+    mean = sum(r[figure] for r in before) / len(before)
+    by_jet: "dict[str, list[float]]" = {}
+    for r in before:
+        if r["jet"]:
+            by_jet.setdefault(r["jet"], []).append(r[figure])
+    usual = {jet: (sum(v) + JET_WEIGHT * mean) / (len(v) + JET_WEIGHT)
+             for jet, v in by_jet.items()}
+    groups: "dict[str, list[float]]" = {}
+    for r in rounds:
+        groups.setdefault(r["run_id"], []).append(r[figure] - usual.get(r["jet"], mean))
+    return list(groups.values())
+
+
+def regressions(rounds: "list[dict]") -> "list[dict]":
+    """One REGRESSION_COLUMNS row per host and figure: the host's last RECENT_DAYS of rounds
+    against the BEFORE_DAYS before, jet for jet, whole sessions resampled
+    (wingman/session_compare.py). `before` is what the same jets would have done then."""
+    out = []
+    for host in sorted({r["host"] for r in rounds}):
+        flown = [r for r in rounds if r["host"] == host]
+        start = max(r["ended"] for r in flown) - RECENT_DAYS * 86400.0
+        for figure, more_is_worse in WATCHED.items():
+            read = [r for r in flown if r[figure] is not None]
+            recent = [r for r in read if r["ended"] > start]
+            before = [r for r in read if r["ended"] <= start]
+            row = dict.fromkeys(REGRESSION_COLUMNS)
+            row.update(host=host, figure=figure, firm=False, recent_rounds=len(recent),
+                       recent_sessions=len({r["run_id"] for r in recent}),
+                       before_rounds=len(before), verdict="nothing to compare",
+                       recent_from=datetime.fromtimestamp(start, timezone.utc))
+            if recent:
+                row["recent"] = _mean(recent, figure)
+            if recent and before:
+                diff = session_compare.difference(_less_the_jet(recent, figure, before),
+                                                  _less_the_jet(before, figure, before),
+                                                  draws=WATCH_DRAWS)
+                expected = _mean(before, figure) * len(recent)
+                shown = session_compare.verdict(diff)
+                if max(expected, sum(r[figure] for r in recent)) < RARE_EVENTS:
+                    shown = "too rare to say"
+                elif shown in ("higher", "lower"):
+                    shown = "worse" if (shown == "higher") == more_is_worse else "better"
+                row.update(before=row["recent"] - diff.mean, change=diff.mean, low=diff.low,
+                           high=diff.high, firm=diff.firm, verdict=shown)
+            out.append(row)
+    return out
+
+
+def regressions_script(rows: "list[dict]") -> str:
+    """One transaction that replaces the regressions table with `rows`."""
+    text = _csv([r[c] for c in REGRESSION_COLUMNS] for r in rows)
+    return ("BEGIN;\nDELETE FROM regressions;\n"
+            f"COPY regressions ({', '.join(REGRESSION_COLUMNS)}) FROM STDIN WITH (FORMAT csv);\n"
+            f"{text}\\.\nCOMMIT;\n")
+
+
+def watch_regressions(compose: "list[str]") -> str:
+    """Compare each host's newest rounds with those before, from the rounds just loaded, and
+    store it. The ingest's words for what got worse."""
+    rows = regressions([json.loads(line) for line in psql(_WATCH_SQL, compose).splitlines() if line])
+    psql(regressions_script(rows), compose)
+    return ", ".join(f"{r['figure']} worse on {r['host']}" for r in rows
+                     if r["verdict"] == "worse") or "none shown"
 
 
 def rankings_from_stats(data: dict) -> "list[Ranking]":
@@ -867,7 +987,7 @@ def rounds_csv(rows) -> str:
     """The rows as COPY … (FORMAT csv) input, in COLUMNS order."""
     return _csv((r.run_id, r.mission_index, r.started_at, r.ended_at, r.score, r.kills,
                  r.deaths, r.assists, r.wingman_version, r.tags, r.manual_takeovers, r.host,
-                 r.pair) for r in rows)
+                 r.pair, r.crashes, r.slow_spells, r.slow_s, r.arena_exits) for r in rows)
 
 
 def changes_csv(changes) -> str:
@@ -1048,6 +1168,7 @@ def ingest(dry_run: bool = False, project: "str | None" = None,
     cards: "dict[tuple, Card]" = {}
     from_stats = from_logs = 0
     backfill = team_rounds.read_backfill()
+    faults = read_fault_backfill()
     per_host: "dict[str, int]" = {}
     for src in sources():
         runs = read_runs(src.stats_dirs)
@@ -1059,7 +1180,8 @@ def ingest(dry_run: bool = False, project: "str | None" = None,
                     if str(d.get("run_id", "")) not in foreign]
         before = len(rows)
         for data in sessions:
-            session_rows = with_team_tags(with_host(rows_from_stats(data), src.host),
+            session_rows = with_team_tags(with_host(rows_from_stats(
+                data, faults.get(src.host, {}).get(str(data.get("run_id")))), src.host),
                                           backfill, src.host)
             from_stats += bool(session_rows)
             rows.update((r.key, r) for r in session_rows)
@@ -1129,7 +1251,8 @@ def ingest(dry_run: bool = False, project: "str | None" = None,
         counts = [line for line in out.split() if line.isdigit()] + ["?"] * 6
         new = (f"{counts[0]} new rows, {counts[1]} new squadron readings, "
                f"{counts[2]} new resource samples, {counts[4]} new run timings, "
-               f"{counts[5]} new machine cards; team scores: {rank_teams(cfg, compose)}")
+               f"{counts[5]} new machine cards; team scores: {rank_teams(cfg, compose)}; "
+               f"regressions: {watch_regressions(compose)}")
     timed_runs = len({(run_id, host) for run_id, _figure, host in timings})
     hosts = ", ".join(f"{h} {n}" for h, n in per_host.items())
     print(f"round-scores: {from_stats} sessions from stats files, {from_logs} from logs; "

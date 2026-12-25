@@ -688,6 +688,11 @@ it out over every round on record and stores it in `team_standings`, so the time
 box do not change it. The chart draws each team's moving average by the rounds it has flown, and
 follows both. Both read the `team_rounds` view, one row per round flown together.
 
+**Fleet: regression watch ([ADR 265](../adr/265-the-dashboard-shows-what-got-worse.md)).** A table
+compares each host's last 3 days with its 14 before, jet for jet, and says which of score, kills,
+deaths, crashes, stalls and arena exits got worse. The ingest stores it in `regressions`. Four charts
+under it draw the last four over time. They leave out rounds that never recorded the figure.
+
 **Reading the dashboard.**
 
 - Compare periods by the mean per read round, with the count beside it, and only where nearly

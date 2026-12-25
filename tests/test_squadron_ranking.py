@@ -257,7 +257,7 @@ def test_a_stop_ends_the_navigation_at_once():
             stop.set()
     game.click = click
     (reading, why), _nav = _navigate(game, stop.is_set)
-    assert (reading, why) == (None, "stopped: wingman is leaving")
+    assert (reading, why) == (None, "stopped before it was done")
     assert game.clicks == [sr.MENU, sr.MENU_LEADERBOARDS]
 
 
@@ -404,7 +404,7 @@ def test_a_navigation_that_raises_still_ends_and_reports():
 
 class _Left:
     def run(self):
-        return None, "stopped: wingman is leaving"
+        return None, "stopped before it was done"
 
 
 class _Raises:

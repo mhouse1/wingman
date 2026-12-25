@@ -121,3 +121,18 @@ def test_make_r_loops_on_75_and_dry_run_starts_nothing():
     # Wingman ran the ingest before the wait on exit 75; make runs it on any other exit.
     assert ("if [ $$status -ne 75 ]; then $(PYTHON_RUN) scripts/round-scores.py "
             "after-session; fi;") in recipe
+
+
+def test_the_cycles_stop_waits_while_the_operator_holds_the_lobby():
+    """SAF-001.5: it closes the game. The operator's own `z` is not the cycle's and does not
+    wait: it is what they asked for."""
+    cycle = SessionCycle(enabled=True, rounds=1, wait_s=120)
+    assert not cycle.waits_for(True), "nothing is pending"
+    cycle.note_state(S.GAME_BATTLE, False)
+    assert cycle.note_state(S.GAME_END_B, False)
+    assert cycle.waits_for(True)
+    assert not cycle.waits_for(False)
+    own = SessionCycle(enabled=True, rounds=1, wait_s=120)
+    own.note_state(S.GAME_BATTLE, True)
+    own.note_state(S.GAME_END_B, True)
+    assert not own.waits_for(True)

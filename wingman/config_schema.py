@@ -802,8 +802,6 @@ SCHEMA = Section(
             # coarse_min_hold_s/etc (see the HLDD's Actuation section for why
             # this must not resolve to self._ctl_cfg's combat tuning).
             "attack_support": Section(children={
-                "seek_center_enabled": BOOL,
-                "seek_center_trigger_frac": FRACTION,       # matches boundary_near_frac
                 "seek_center_deadzone_deg": _num(0, 180),   # matches bearing_deadzone_deg's range
                 "seek_center_kp": _num(0),
                 "seek_center_min_hold_s": SECONDS,
@@ -1470,6 +1468,17 @@ SCHEMA = Section(
             "search_look_down_pulse_s": SECONDS,
             "search_look_down_interval_s": SECONDS,
             "search_look_down_min_deg": _num(-90, 0),
+            # ADR 266 (operator, 2026-12-25): the turn back from the arena's edge, and toward
+            # the centre with nothing to fly at.
+            "arena": Section(children={
+                "enabled": Leaf(types=(bool,), default=False),
+                "edge_turn_s": Leaf(types=NUMBER, minimum=0, maximum=30, default=7.0),
+                "edge_release_deg": Leaf(types=NUMBER, minimum=5, maximum=90, default=60.0),
+                "edge_max_s": Leaf(types=NUMBER, minimum=1, maximum=60, default=20.0),
+                "centre_beyond_m": Leaf(types=NUMBER, minimum=0, default=3000.0),
+                "centre_off_deg": Leaf(types=NUMBER, minimum=1, maximum=90, default=25.0),
+                "centre_on_deg": Leaf(types=NUMBER, minimum=1, maximum=90, default=10.0),
+            }),
             "search_climb_alt_m": Leaf(types=NUMBER, minimum=0, default=0.0),
             "search_climb_max_deg": Leaf(types=NUMBER, minimum=0, maximum=90, default=30.0),
             "dive_safety": BOOL,   # operator, 2026-09-26
@@ -1690,7 +1699,9 @@ SCHEMA = Section(
             # Crucible: 0 fixes in 13 rounds at the shared 34; 10 of 12 live grabs fixed at
             # 19 to 23 (Design 020, 2026-11-08).
             "maps": MapOf(Section(children={"minimap": STR, "height": STR,
-                                            "mpp_at_320px": Leaf(types=NUMBER, minimum=1)})),
+                                            "mpp_at_320px": Leaf(types=NUMBER, minimum=1),
+                                            # ADR 266: the arena's edge, from the map's centre.
+                                            "arena_radius_m": Leaf(types=NUMBER, minimum=1000)})),
             # ttc_m: the path must clear the ground by this much (Design 020, 39 live
             # crashes: 0 m warned 67% at 4.6% of ordinary ticks, 150 m 85% at 6.6%).
             "clearance_margin_m": Leaf(types=NUMBER, minimum=0, default=150.0),

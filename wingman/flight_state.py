@@ -648,6 +648,11 @@ class FlightStateMonitor:
                      result.log_text())
         return result
 
+    @property
+    def map_name(self) -> "str | None":
+        """The map the fixes are on, as `terrain_service.maps` names it."""
+        return self._map
+
     def current(self, now: "float | None" = None) -> "FlightState | None":
         """The state brought up to `now` (the clock's now when None); None when unknown or the
         estimator is busy."""

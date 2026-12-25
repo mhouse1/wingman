@@ -20,6 +20,10 @@ class _FakeController:
         self.calls = []
         self.second_click = threading.Event()
         self.clock = clock
+        self.held = lambda: False       # lobby manual (SAF-001.5)
+
+    def lobby_manual_active(self):
+        return self.held()
 
     def click_crop(self, coords, block=False, count=1, region_name=None,
                    detach_pointer=False):
@@ -927,3 +931,50 @@ def test_the_main_loop_guard_asks_whether_the_click_through_runs():
     assert "watching = click_through.alive()" in guard
     assert "_game_end_b_overdue(waited, watching)" in guard
     assert 'analyzer.trigger_event("manual_reset")' in guard
+
+
+# -- the operator takes the end-of-round screens (SAF-001.5) -------------------------------
+
+@pytest.mark.parametrize("clicks_before", [1, 3])
+def test_enter_stops_the_page_clicks_and_the_state_goes_to_the_lobby(clicks_before):
+    """Enter did nothing on these screens (ignored all three times from 2026-12-17 to 12-25),
+    and in that time five Backspaces ended wingman there, 8 to 12 s after a round flown by
+    hand, with wingman clicking on. The state goes to GAME_LOBBY, where lobby manual already
+    reads the screen for a match the operator starts and clicks nothing."""
+    ctrl = _FakeController()
+    ctrl.held = lambda: len(ctrl.calls) >= clicks_before
+    analyzer = _analyzer(prompt_reads=[True] * GAME_END_MAX_CLICKS, continue_showing=True)
+
+    _run(ctrl, analyzer)
+
+    assert _regions(ctrl) == ["click_to_continue"] * clicks_before
+    assert analyzer.events == ["continue_clicked"]
+    assert analyzer.offered == [], "no lobby was seen, so none is handed on"
+
+
+def test_enter_stops_the_wait_for_the_lobby():
+    """The pages are done and CONTINUE has been clicked once: it still shows, and the
+    second click would come FINAL_CONTINUE_RECLICK_S later."""
+    ctrl = _FakeController()
+    ctrl.held = lambda: "FINAL_CONTINUE" in _regions(ctrl)
+    analyzer = _analyzer(prompt_reads=[False], continue_showing=[True] * 20)
+
+    _run(ctrl, analyzer)
+
+    assert _regions(ctrl) == ["click_to_continue", "FINAL_CONTINUE"]
+    assert analyzer.events == ["continue_clicked"]
+
+
+def test_enter_after_the_first_click_still_books_the_rounds_score():
+    """The first click brings up the PERFORMANCE panel, which is read off frames of its
+    own: the read clicks nothing."""
+    ctrl = _FakeController()
+    ctrl.held = lambda: bool(ctrl.calls)
+    booked = []
+    score = RoundPerformance(score=700, kills=2, deaths=1, assists=3)
+
+    _run(ctrl, _analyzer(prompt_reads=[True] * 3),
+         read_performance=lambda _frame: PanelRead(score, "2/1/3"), on_performance=booked.append)
+
+    assert _regions(ctrl) == ["click_to_continue"]
+    assert booked == [score]

@@ -1787,7 +1787,7 @@ def _step_2b(monkeypatch, caplog, capture, *, angle=-5.0, guard=None, actuate_pi
     monkeypatch.setattr(ctrl, "_telemetry_path_angle_deg", lambda: angle)
     monkeypatch.setattr(ctrl, "_pursuit_dive_guard", lambda target_visible=False: guard)
     monkeypatch.setattr(ctrl, "_dive_guard_pullout", lambda: None)
-    with caplog.at_level("DEBUG", logger="wingman.controller"):
+    with caplog.at_level("DEBUG", logger="wingman"):
         ctrl.pursue_and_engage(defer_switch_until_empty=True)
         time.sleep(0.9)
         ctrl.stop_eject_sequence("respawn_detected")
@@ -2261,12 +2261,12 @@ def test_enter_during_a_pursuit_takes_over(monkeypatch, caplog):
 def test_a_takeover_key_with_nothing_flying_is_ignored_and_says_so(monkeypatch, caplog):
     from wingman.state import GameState
     analyzer = _AnalyzerStub(ammo=2)
-    # Elsewhere Enter claims the round, or toggles lobby manual (SAF-001.5).
+    # An arrow key: Enter toggles lobby manual here (SAF-001.5).
     analyzer.game_state = GameState.GAME_END_B
     ctrl = _make_ctrl(monkeypatch, analyzer=analyzer)
     with caplog.at_level("DEBUG", logger="wingman.controller"):
-        assert ctrl._handle_maneuver_key_press("enter", display=":3") is False
-    assert any("maneuver key 'enter' ignored — no commanded flight" in r.getMessage()
+        assert ctrl._handle_maneuver_key_press("up", display=":3") is False
+    assert any("maneuver key 'up' ignored — no commanded flight" in r.getMessage()
                for r in caplog.records)
 
 

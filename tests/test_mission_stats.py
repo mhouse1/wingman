@@ -1061,6 +1061,19 @@ class TestMissionTrialTag:
         _leave_battle(t, ts=400.0)
         assert t.finalize()["missions"][0]["no_card_deaths"] == 2
 
+    def test_arena_exits_are_counted_by_round(self, tmp_path):
+        """ADR 265: each confirmed flight out of the arena, on the round it happened in."""
+        t = _tracker(tmp_path)
+        t._startup_done = True
+        t.on_event("boundary_crossing", 50.0)         # before any round: not counted
+        _enter_battle(t, ts=100.0)
+        t.on_event("boundary_crossing", 150.0)
+        t.on_event("boundary_crossing", 250.0)
+        _leave_battle(t, ts=400.0)
+        _enter_battle(t, ts=500.0)
+        _leave_battle(t, ts=800.0)
+        assert [m["arena_exits"] for m in t.finalize()["missions"]] == [2, 0]
+
     def test_a_stale_arm_does_not_tag_a_later_round(self, tmp_path):
         """A draw with no round after it (a launch that never reached battle) must not
         put its arm on the next round, which may be another jet's."""

@@ -66,6 +66,11 @@ _DIED_ARMED = {"died_armed_enemy_fire": "enemy_fire", "died_armed_terrain": "ter
                "died_armed_contested": "contested", "died_armed_unclassified": "unclassified"}
 
 
+# What a round counts by event alone, by the event: a death the kill card named nobody for,
+# mostly a crash (ADR 172), and a flight out of the arena (ADR 265).
+_ROUND_COUNTS = {"death_card_no_card": "no_card_deaths", "boundary_crossing": "arena_exits"}
+
+
 def objectives_flown_lines(objectives: dict) -> "list[str]":
     """The objectives block: the total, then a row for each kind, at zero too.
     The session summary prints it, and the pursuit's tally prints it in green
@@ -333,11 +338,9 @@ class MissionStatsTracker:
             # opens waits for it): the round's tag and arm, from the table above.
             self._tag_round(*_ROUND_ARMS[event_name], ts)
 
-        elif event_name == "death_card_no_card":
-            # ADR 172: the kill card's verdict per round, the trial's crash count.
-            # "No card" is a crash or self-inflicted, and sometimes a missed card.
+        elif event_name in _ROUND_COUNTS:
             if self._in_mission:
-                self._current["no_card_deaths"] += 1
+                self._current[_ROUND_COUNTS[event_name]] += 1
 
         elif event_name == "special_weapon_used":
             self._total_special_weapon_used += 1
@@ -762,7 +765,7 @@ class MissionStatsTracker:
             "missile_evade_count": 0,
             "no_missiles_abort": False,
             "manual_takeover_count": 0,
-            "no_card_deaths": 0,        # ADR 172: deaths the kill card read no card for
+            **dict.fromkeys(_ROUND_COUNTS.values(), 0),
             "outcome": "unknown",
             "performance": None,
             "died_armed": dict.fromkeys(self._died_armed, 0),   # ADR 258

@@ -472,7 +472,8 @@ def test_every_round_panel_filters_by_the_tags_box_quoted():
     sqls = [t["rawSql"] for p in dashboard["panels"] for t in p["targets"]]
     rounds = [sql for sql in sqls if "squadron_rankings" not in sql and "resource_" not in sql
               and "run_timings" not in sql and "session_cards" not in sql
-              and "FROM team_standings" not in sql]     # every round on record (ADR 259)
+              and "FROM team_standings" not in sql      # every round on record (ADR 259)
+              and "FROM regressions" not in sql]        # its own two windows (ADR 265)
     assert rounds and all("tags @> ${tags:sqlstring}::jsonb" in sql for sql in rounds)
     assert not any("tags:raw" in sql for sql in sqls)
 
@@ -750,7 +751,7 @@ def test_a_round_with_a_manual_takeover_is_kept_with_its_count():
                                       _mission(1, performance=_READ, manual_takeover_count=4),
                                       _mission(2, manual_takeover_count=0)]))
     assert [(r.mission_index, r.manual_takeovers) for r in rows] == [(0, 0), (1, 4), (2, 0)]
-    assert rs.rounds_csv(rows[1:2]).rstrip().endswith(",4,veda,")     # no pair
+    assert rs.rounds_csv(rows[1:2]).rstrip().endswith(",4,veda,,,,,")     # no pair
 
 
 def test_a_log_round_counts_its_takeovers_and_they_do_not_carry_over():
