@@ -4,6 +4,10 @@
 |--------|------------|-----------------|
 | Draft  | 2026-09-21 | 1.8.11          |
 
+> **Superseded in part, 2026-12-25.** AttackSupport now steers toward the map's centre from the aircraft's
+> position ([ADR 266](../adr/266-wingman-turns-back-from-the-arenas-edge-and-flies-to-the-centre-when-nothing-guides-it.md)).
+> The Phase 1 shadow below, which rolled away from the nearest arc on the minimap, is gone from the code.
+
 ## The problem, measured
 
 `mission_j20` is "fully adaptive" (ADR 075) — the mission thread only keeps

@@ -583,7 +583,11 @@ Each step that changes what wingman does is a per-round trial with its own ADR, 
 2. **How far out the gun hits.** The operator's statement settles whether; the damage reader run over the
    2026-11-04 hand-flown recording (443 frames with the gun held) gives damage by range, which sets how
    far out to fire.
-3. **The gun fires on the projected point where no ring shows**, out to ADR 177's 2 km.
+3. **The gun fires on the projected point where no ring shows**, out to ADR 177's 2 km. Built
+   2026-12-21 for every weapon, not the gun alone, as
+   [ADR 247](../adr/247-the-chase-aims-ahead-of-a-moving-target-with-every-weapon.md)'s per-round trial:
+   in a `lead` round the chase steers on the point, its lead cut to 120 px and smoothed over 0.3 s, and
+   the gun's centre rule fires on it.
 4. **The crossing-target turn.** When the target's crossing rate is high, the chase brakes while it
    turns and takes the afterburner once the target is ahead again. The braking half is built
    ([ADR 179](../adr/179-the-chase-brakes-when-it-closes-fast-on-a-near-target-in-half-the-rounds.md),

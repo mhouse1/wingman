@@ -1,0 +1,420 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wingman: it flies the jet by reading the screen</title>
+<meta name="description" content="An open-source program that flies a jet in MetalStorm by reading the screen and pressing the keys. Replay one real round from its log.">
+<meta property="og:title" content="MetalStorm Wingman">
+<meta property="og:description" content="It flies the jet by reading the screen. Replay one real round from its log.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://mhouse1.github.io/wingman/">
+<meta property="og:image" content="https://mhouse1.github.io/wingman/media/og.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="theme-color" content="#d7e6ee">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="site.css">
+<script type="importmap">{"imports": {"three": "./vendor/three/three.module.min.js"}}</script>
+<link rel="modulepreload" href="vendor/three/three.module.min.js">
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#122040"/></marker></defs></svg>
+<a class="skip" href="#round">Skip the replay</a>
+<header class="top">
+  <a href="#run">MetalStorm Wingman</a>
+  <nav aria-label="Page"><a href="#round">The round</a><a href="#log">Build log</a><a href="#system">How it works</a><a href="https://github.com/mhouse1/wingman">GitHub</a></nav>
+</header>
+<main>
+<section id="run" aria-label="Replay of a real round">
+  <div class="stage">
+    <img class="poster" src="media/replay.webp" width="1600" height="900" alt="The flight of one round drawn over a chart: a magenta line that climbs, dives and turns above thousands of dots, each a place Wingman has flown.">
+    <canvas aria-hidden="true"></canvas>
+    <svg class="leaders" aria-hidden="true"><path/><path/><path/><path/><path/></svg>
+    <div class="tags" aria-hidden="true">
+      <div class="tag" data-tag="target"><i></i><span></span></div>
+      <div class="tag" data-tag="floor"><span>600 m floor</span></div>
+      <div class="tag" data-tag="low"><span></span></div>
+      <div class="tag" data-tag="ring"><span>resupply ring</span></div>
+      <div class="tag" data-tag="lock"><span>LOCK WARNING</span></div>
+    </div>
+    <div class="cap title" data-from="0" data-to="0.085" data-hold="0">
+      <h1>Wingman</h1>
+      <p class="pitch">It flies a fighter jet in MetalStorm on its own. It reads the screen, decides, and presses the keys.</p>
+      <p class="by">Built by mhouse1. Scroll to replay a real round.</p>
+    </div>
+    <div class="cap" data-from="0.095" data-to="0.2" data-hold="0.17">
+      <h2>Look</h2>
+      <p>All it gets is the picture on the screen and a map of the arena. It reads its speed, height, fuel and missiles, and finds itself on the map every second and a half. Each dot is a place a Wingman jet has been.</p>
+    </div>
+    <div class="cap" data-from="0.215" data-to="0.33" data-hold="0.285">
+      <h2>Chase</h2>
+      <p>The first enemy shows up 34 seconds in, 8.7 km out. Wingman turns the nose onto the marker and corrects about five times a second to keep it there.</p>
+    </div>
+    <div class="cap" data-from="0.345" data-to="0.462" data-hold="0.4185">
+      <h2>Pull out</h2>
+      <p>Nose 44 degrees down at 1,123 metres. A pull-out started now would bottom out at 599, and the limit is 600. The chase lets go of the stick, and the nose comes up.</p>
+    </div>
+    <div class="cap" data-from="0.475" data-to="0.588" data-hold="0.54">
+      <h2>Rearm</h2>
+      <p>Five missiles gone. The resupply ring is the target now. It flies through, reads a four on the counter, and goes back to hunting.</p>
+    </div>
+    <div class="cap" data-from="0.6" data-to="0.688" data-hold="0.632">
+      <h2>Wait</h2>
+      <p>“Lock warning” means somebody is aiming. No missile is in the air yet. Wingman rolls, and saves its flares for the real thing.</p>
+    </div>
+    <div class="cap" data-from="0.7" data-to="0.8" data-hold="0.77">
+      <h2>Repeat</h2>
+      <p>Chase, dive, pull out, rearm. After 3 minutes and 21 seconds: five shot down, no deaths, and nobody touched the keyboard.</p>
+    </div>
+    <div class="cap made" data-from="0.835" data-to="1.1" data-hold="1"><h2>What it is made of</h2></div>
+    <div class="parts">
+      <div class="part"><h3>Screen capture</h3><p>A picture of the game’s own display. Nothing is read from the game’s memory.</p></div>
+      <div class="part"><h3>Readers</h3><p>Thirteen workers read text, icons and colours out of named regions of the picture.</p></div>
+      <div class="part"><h3>State machine</h3><p>Nine states, from the lobby to the end of the round and back.</p></div>
+      <div class="part"><h3>Behavior tree</h3><p>Twelve tactics in order of urgency. The first that fits gets the jet.</p></div>
+      <div class="part"><h3>Keys</h3><p>One module presses every key, and knows which part of the program asked.</p></div>
+    </div>
+    <div class="strip" aria-hidden="true">
+      <div class="tally">Shot down <b>0</b><span class="marks"><i></i><i></i><i></i><i></i><i></i></span></div>
+      <div class="reads"><span class="time">0:00</span><span><span class="alt"></span><small>m</small></span><span><span class="spd"></span><small>km/h</small></span></div>
+    </div>
+  </div>
+</section>
+<section id="round" class="band">
+  <div class="head">
+    <h2>Five shot down, two rearms, nobody at the keyboard.</h2>
+    <p>The same round again, played from Wingman’s own log: where it was, what it read off the screen, what it chose to do, and the keys it pressed.</p>
+  </div>
+  <div id="player" class="player"><p class="plain">The player needs JavaScript. These are the moments that mattered:</p></div>
+  <ol class="moments" aria-label="Moments in the round">
+    <li data-moment="2.9"><time>0:02</time> Climbs to look around</li>
+    <li data-moment="34.9"><time>0:34</time> First enemy, 8.7 km out</li>
+    <li data-moment="85.4"><time>1:25</time> Pulls out of a dive</li>
+    <li data-moment="87.2"><time>1:27</time> First one down</li>
+    <li data-moment="112.8"><time>1:52</time> Through the resupply ring</li>
+    <li data-moment="133.5"><time>2:13</time> Pulls out again</li>
+    <li data-moment="158"><time>2:38</time> Two at once</li>
+    <li data-moment="167.4"><time>2:47</time> Lock warning, flares held</li>
+    <li data-moment="196"><time>3:16</time> Fourth one down</li>
+  </ol>
+  <div class="facts">
+    <dl>
+      <div><dt>Flown</dt><dd>18 December 2026, Wingman 1.10.0</dd></div>
+      <div><dt>Jet</dt><dd>J-10 Firebird</dd></div>
+      <div><dt>Arena</dt><dd>Stormbreak, Team Deathmatch</dd></div>
+      <div><dt>Result</dt><dd>1,535 points: five shot down, two assists, no deaths</dd></div>
+      <div><dt>A usual round</dt><dd>539 points, the average of 3,903 rounds in December. This was a good one.</dd></div>
+    </dl>
+    <details>
+      <summary>How to read it, and what is missing</summary>
+      <ul>
+        <li>The position comes from the minimap every second and a half. 131 of 134 tries gave one. The line between them is a smooth curve.</li>
+        <li>Speed, height, fuel and missiles are shown as Wingman read them, mistakes included. The first missile’s name, PL-11, often comes back as something else.</li>
+        <li>An enemy’s place on the map is worked out from its marker on the screen and the distance beside it. It can be a few hundred metres off.</li>
+        <li>How far the jet leans is not in the log. In the 3D replay it is worked out from the turn, and the jet is drawn many times larger than life.</li>
+        <li>Wingman saw four of the five kills announced on screen. The fifth is from the scoreboard at the end.</li>
+      </ul>
+    </details>
+  </div>
+</section>
+
+<section id="log" class="band">
+  <div class="head">
+    <h2>What broke, and what the numbers said.</h2>
+    <p>Every change to the way Wingman flies starts as a written decision. There are more than 260 of them. These taught the most.</p>
+  </div>
+
+  <article class="feature">
+    <figure data-flown>
+      <canvas role="img" aria-label="Map of the Stormbreak arena made of tens of thousands of dots, one for each logged position. Two dense lanes run in from the north and south, and most crashes cluster near the middle."></canvas>
+      <figcaption>
+        <span class="key"><i style="background:#0f3d7a"></i>below 900 m</span><span class="key"><i style="background:#3f7ab0"></i>to 2,000 m</span><span class="key"><i style="background:#7faac9"></i>to 3,500 m</span><span class="key"><i style="background:#b7cfdf"></i>higher</span><span class="key cross">a crash</span>
+        <span class="note">Stormbreak from above, drawn from Wingman’s own positions: 63,679 of them, with 524 crashes, 18 November to 24 December 2026.</span>
+      </figcaption>
+    </figure>
+    <div class="story">
+      <h3>A position on the map, from a circle in the corner of the screen</h3>
+      <p class="lead">Every second and a half, Wingman matches the minimap against a map of the whole arena. That tells it where it is, and whether the path ahead runs into rock.</p>
+      <details>
+        <summary>How it works, and what went wrong</summary>
+        <ul>
+          <li>The match finds a place in 92% of the pictures where the compass can be read.</li>
+          <li>The height of the ground comes from the game’s own terrain. Wingman projects its path a few seconds ahead and checks whether the two meet.</li>
+          <li>Flying low is still the weak spot. Below 1,000 metres Wingman crashes 47 times an hour. A person crashes 6 times.</li>
+        </ul>
+        <p><b>Problem.</b> The map had solid rock where there was air under a stone arch, so every way out looked blocked. 49 of 871 crashes came within six seconds of such a reading. In one arena it was 33 of 183.</p>
+        <p><b>Fix.</b> The map now keeps the gap under an overhang, and a path through it counts as clear.</p>
+        <p class="sources"><a href="https://github.com/mhouse1/wingman/blob/main/docs/hldd/020-terrain-service-from-the-maps-own-geometry-hldd.md">Design 020</a> <a href="https://github.com/mhouse1/wingman/blob/main/docs/adr/215-the-terrain-service-sees-the-air-under-an-overhang.md">Decision 215</a></p>
+      </details>
+    </div>
+  </article>
+
+  <article class="feature flip">
+    <figure class="chart" data-chart="evade">
+      <figcaption><b>Still flying ten seconds after a missile warning</b><span class="note">Share of warnings survived, with the 95% interval, with and without the evasive manoeuvre.</span></figcaption>
+      <div class="plot"></div>
+      <details class="data"><summary>The numbers</summary>
+        <table><thead><tr><th>Comparison</th><th>Manoeuvre</th><th>Survived</th><th>Warnings</th></tr></thead><tbody>
+          <tr><td>First look, 14 August</td><td>With it</td><td>54</td><td>60</td></tr>
+          <tr><td>First look, 14 August</td><td>Without it</td><td>42</td><td>62</td></tr>
+          <tr><td>Drawn by lot, 29 October to 4 November</td><td>With it</td><td>1,230</td><td>1,923</td></tr>
+          <tr><td>Drawn by lot, 29 October to 4 November</td><td>Without it</td><td>1,304</td><td>1,881</td></tr>
+        </tbody></table>
+      </details>
+    </figure>
+    <div class="story">
+      <h3>The manoeuvre that saved the jet, until it was tested fairly</h3>
+      <p class="lead">With a hard evasive roll, Wingman survived 90% of missile warnings. Without it, 68%. Then every round was given one or the other by lot, and the result turned around.</p>
+      <details>
+        <summary>How it was tested, and what changed</summary>
+        <ul>
+          <li>The first comparison was not a fair one. The warnings without the manoeuvre came mostly at moments that were dangerous anyway, such as just after a respawn.</li>
+          <li>The trial covered 76 sessions and 848 scored rounds. With the manoeuvre a round scored 382, without it 398.</li>
+        </ul>
+        <p><b>Decision.</b> Wingman stopped breaking off a chase to dodge on 4 November. The code for it was removed in December.</p>
+        <p><b>Since then.</b> A change to the flying has to win against the old way, in rounds drawn at random, before it stays.</p>
+        <p class="sources"><a href="https://github.com/mhouse1/wingman/blob/main/docs/adr/070-missile-evade-tactic.md">Decision 70</a> <a href="https://github.com/mhouse1/wingman/blob/main/docs/performance/009-the-evade-trial-by-round.md">The trial</a> <a href="https://github.com/mhouse1/wingman/blob/main/docs/adr/227-the-closed-in-pursuit-evade-trial-is-removed-and-closed-trials-are-retired.md">Decision 227</a></p>
+      </details>
+    </div>
+  </article>
+
+  <div class="rows">
+    <details>
+      <summary><h3>Reading the screen</h3><span class="sum">Text, icons and colours from 74 named regions of the picture.</span><span class="fig">0.62 s <small>to read speed and height</small></span></summary>
+      <div class="open">
+        <figure><img src="media/hud-pursuit.webp" width="1440" height="900" loading="lazy" alt="MetalStorm in flight at dusk with Wingman’s markings on top. A magenta line runs from the middle of the screen to a circle marked PURSUING on an enemy jet two kilometres away."><figcaption class="note">The magenta marker is Wingman’s: the enemy it is chasing. Other players’ names are blurred.</figcaption></figure>
+        <div>
+          <ul>
+            <li>Thirteen workers read the text, on the processor alone. No graphics card is needed.</li>
+            <li>The main loop never waits for them. They leave the newest reading in a cache, and the loop takes what is there.</li>
+            <li>A reading has to be believable. A height that jumps too far, or a number that lost a digit, is thrown away.</li>
+          </ul>
+          <p><b>Problem.</b> Half the readings of speed and height take longer than 0.62 seconds. In a dive that is a long time.</p>
+          <p><b>Next.</b> A second reader compares the digits with stored shapes in about a millisecond. For now it only runs alongside, until its answers have earned some trust.</p>
+          <p class="sources"><a href="https://github.com/mhouse1/wingman/blob/main/docs/adr/225-the-hud-numbers-are-read-by-glyph-templates-in-shadow.md">Decision 225</a></p>
+        </div>
+      </div>
+    </details>
+    <details>
+      <summary><h3>Flares in time</h3><span class="sum">The warning was read quickly. Then it waited for somebody to look.</span><span class="fig">1.26 s → 0.013 s <small>of waiting</small></span></summary>
+      <div class="open">
+        <figure><img src="media/hud-lock-warning.webp" width="1440" height="900" loading="lazy" alt="MetalStorm over rock towers with GUNS WARNING and LOCK WARNING written across the top of the sight."><figcaption class="note">Two warnings at once, and neither is a missile in the air. Other players’ names are blurred.</figcaption></figure>
+        <div>
+          <ul>
+            <li>“Incoming” means a missile is on its way: three flares and a roll. “Lock warning” gets the roll and no flares.</li>
+            <li>On the main machine, half the warnings now have flares out within 0.31 seconds. It used to be 0.66.</li>
+          </ul>
+          <p><b>Problem.</b> Only the main loop could fire the flares, and on the slower machine it came round too seldom. Half the warnings sat there for 1.26 seconds or more after they had been read.</p>
+          <p><b>Fix.</b> A small thread does nothing but watch for the warning and fire. The wait is down to 0.013 seconds.</p>
+          <p class="sources"><a href="https://github.com/mhouse1/wingman/blob/main/docs/adr/201-lock-warning-rolls-but-drops-no-flares.md">Decision 201</a> <span>Decision 254</span></p>
+        </div>
+      </div>
+    </details>
+    <details>
+      <summary><h3>Pulling out of a dive</h3><span class="sum">It keeps asking how low it would get if it pulled up now.</span><span class="fig">600 m <small>is the limit</small></span></summary>
+      <div class="open wide">
+        <figure class="chart" data-chart="dives">
+          <figcaption><b>Two dives from the round above, in metres</b><span class="note"><span class="key"><i class="dash" style="background:#b5125f"></i>height flown</span> <span class="key"><i class="dot" style="background:#8a5316"></i>lowest point of a pull-out started then</span></span></figcaption>
+          <div class="plot"></div>
+          <details class="data"><summary>The numbers</summary><table><thead><tr><th>Second</th><th>Height, m</th><th>Would bottom out at, m</th></tr></thead><tbody></tbody></table></details>
+        </figure>
+        <div>
+          <ul>
+            <li>From height, speed and angle it works out where a pull-out would level off. Below 600 metres, the recovery starts.</li>
+            <li>In the second dive the answer went below zero. The jet levelled off at 756 metres, because the recovery had already begun.</li>
+          </ul>
+          <p><b>Problem.</b> A chase once followed its target into the ground. The climb had started, but it let go again after a quarter of a second, because the chase still owned the jet.</p>
+          <p><b>Fix.</b> The recovery now outranks the chase. It gives pitch and roll back once the way is clear and the nose is level again.</p>
+          <p class="sources"><a href="https://github.com/mhouse1/wingman/blob/main/docs/adr/148-a-dive-recovery-flies-through-a-pursuit.md">Decision 148</a></p>
+        </div>
+      </div>
+    </details>
+    <details>
+      <summary><h3>A leak one line long</h3><span class="sum">By hour nine, one reading took almost five seconds.</span><span class="fig">728 MB an hour <small>from one line of code</small></span></summary>
+      <div class="open wide">
+        <figure class="chart" data-chart="leak">
+          <figcaption><b>Memory held by that one line, in MB</b><span class="note">A session of 1 hour 46 minutes, 23 August 2026.</span></figcaption>
+          <div class="plot"></div>
+          <details class="data"><summary>The numbers</summary><table><thead><tr><th>Minute</th><th>MB</th></tr></thead><tbody>
+            <tr><td>5</td><td>4.4</td></tr><tr><td>15</td><td>30.9</td></tr><tr><td>30</td><td>122.0</td></tr><tr><td>45</td><td>229.6</td></tr><tr><td>60</td><td>433.5</td></tr><tr><td>75</td><td>621.8</td></tr><tr><td>90</td><td>934.6</td></tr><tr><td>105</td><td>1277.2</td></tr>
+          </tbody></table></details>
+        </figure>
+        <div>
+          <ul>
+            <li>Every session began at a quarter of a second a reading. By hour nine it was 4.85.</li>
+            <li>Two guesses blamed the readers, because that is where it hurt. Counting live memory line by line found the cause in one session, in the keyboard code.</li>
+          </ul>
+          <p><b>Problem.</b> Every key press opened a new connection to the display. About 16 KB of each one was never given back.</p>
+          <p><b>Fix.</b> One shared connection. Six sessions of three to nine hours stayed flat, and a reading at hour nine still takes 0.25 seconds.</p>
+          <p class="sources"><a href="https://github.com/mhouse1/wingman/blob/main/docs/performance/008-long-session-memory-leak-and-ocr-degradation.md">The investigation</a> <a href="https://github.com/mhouse1/wingman/blob/main/docs/adr/091-shared-xtest-display.md">Decision 91</a></p>
+        </div>
+      </div>
+    </details>
+    <details>
+      <summary><h3>A display of its own</h3><span class="sum">The game plays on a second display, in a window, so the computer stays free.</span></summary>
+      <div class="open text">
+        <div>
+          <ul>
+            <li>The game is the only program there, so Wingman’s key presses have nowhere else to go.</li>
+            <li>The desktop’s own keyboard is still watched. Ctrl, Alt and a flight key take the jet over from there.</li>
+          </ul>
+          <p><b>Problem.</b> Key presses go to whichever window is in front. When that was a text editor, Wingman typed into it.</p>
+          <p><b>Fix.</b> On Linux the game runs inside a nested display, which keeps the whole picture even when another window covers it.</p>
+          <p class="sources"><a href="https://github.com/mhouse1/wingman/blob/main/docs/adr/099-nested-display-lane-for-unattended-operation.md">Decision 99</a></p>
+        </div>
+      </div>
+    </details>
+    <details>
+      <summary><h3>Following its own best routes</h3><span class="sum">A good idea for reaching the resupply ring. It crashed more.</span><span class="fig">24% → 35% <small>of runs crashed</small></span></summary>
+      <div class="open text">
+        <div>
+          <ul>
+            <li>The logs held clean approaches to the resupply rings. A new tactic joined the nearest one and flew it again.</li>
+          </ul>
+          <table class="plain-table"><thead><tr><th></th><th>Recorded route</th><th>Its own way</th></tr></thead><tbody>
+            <tr><th>Rounds</th><td>111</td><td>107</td></tr><tr><th>Rearms</th><td>49</td><td>79</td></tr><tr><th>Runs that ended in a crash</th><td>76 of 220</td><td>61 of 249</td></tr>
+          </tbody></table>
+          <p><b>Problem.</b> The first 34 rounds looked promising. Over 218 rounds the recorded routes rearmed less and crashed more.</p>
+          <p><b>Decision.</b> The recorded routes were switched off on 4 December 2026, the day the count came in.</p>
+          <p class="sources"><a href="https://github.com/mhouse1/wingman/blob/main/docs/adr/206-follow-a-golden-path-only-when-it-is-on-the-way.md">Decision 206</a></p>
+        </div>
+      </div>
+    </details>
+    <details>
+      <summary><h3>Letting the rounds decide</h3><span class="sum">Which way flies better? Every round draws one, and the odds move.</span></summary>
+      <div class="open wide">
+        <figure class="chart">
+          <figcaption><b>How often each new way is flown</b><span class="note">Share of rounds on 25 December 2026. The better a way does, the more rounds it gets.</span></figcaption>
+          <ul class="meters">
+            <li style="--v:.9287"><span>Skip the climb at the start of a round</span><b>93%</b></li>
+            <li style="--v:.786"><span>Stay on course for the ring when two terrain warnings agree</span><b>79%</b></li>
+            <li style="--v:.1477"><span>Measure the pull-out limit from the rock below, not from the sea</span><b>15%</b></li>
+            <li style="--v:.146"><span>Brake in hard turns</span><b>15%</b></li>
+            <li style="--v:.05"><span>Climb or turn on the map’s own terrain warning</span><b>5%</b></li>
+          </ul>
+        </figure>
+        <div>
+          <ul>
+            <li>Each round draws an answer to every open question. Some questions are judged on crashes and some on score, and the result moves the odds for later rounds.</li>
+            <li>No answer drops below 5%, so a slow starter can still come back.</li>
+          </ul>
+          <p><b>Problem.</b> Rounds are noisy. A strong jet or a weak lobby can make either answer look good.</p>
+          <p><b>Fix.</b> Answers are compared inside the same session, so the jet and the lobby fall on both alike.</p>
+          <p class="sources"><a href="https://github.com/mhouse1/wingman/blob/main/docs/adr/211-the-start-climb-trial-moves-its-own-share.md">Decision 211</a> <a href="https://github.com/mhouse1/wingman/blob/main/docs/hldd/022-reinforcement-learning-over-wingmans-choices-hldd.md">Design 022</a></p>
+        </div>
+      </div>
+    </details>
+    <details>
+      <summary><h3>Handing over the stick</h3><span class="sum">Press an arrow key and the jet is yours.</span></summary>
+      <div class="open text">
+        <div>
+          <ul>
+            <li>Within two seconds Wingman stops flying. It only drops flares, until the next respawn.</li>
+            <li>Every press names the part of the program that asked for it, so two parts cannot fight over one key.</li>
+          </ul>
+          <p><b>Problem.</b> On Linux, a key that is held down stays down after the program ends. One exit in the middle of a dive left nose-down and afterburner pressed.</p>
+          <p><b>Fix.</b> Every way out of the program first releases every key it is able to press.</p>
+          <p class="sources"><a href="https://github.com/mhouse1/wingman/blob/main/docs/requirements/001-safety.md">Safety requirements</a> <a href="https://github.com/mhouse1/wingman/blob/main/docs/adr/151-one-actuator-and-throttle-leases.md">Decision 151</a></p>
+        </div>
+      </div>
+    </details>
+    <details>
+      <summary><h3>A second jet</h3><span class="sum">Two machines, two Wingmen, one team.</span><span class="fig">5.4 against 13.9 <small>missiles a round</small></span></summary>
+      <div class="open text">
+        <div>
+          <ul>
+            <li>Each machine runs its own game and its own Wingman. They meet in the lobby and fly the round together.</li>
+            <li>The slower machine aims just as well: 0.22 kills a missile, against 0.20.</li>
+          </ul>
+          <p><b>Problem.</b> It gets fewer chances to fire. One turn of its chase loop took 0.75 seconds instead of 0.2, so the nose followed an old picture and the fire key was tapped less often.</p>
+          <p><b>So far.</b> Tuning brought a turn down to between 0.51 and 0.58 seconds, and about a third more missiles leave the rails. The score has not moved yet.</p>
+        </div>
+      </div>
+    </details>
+  </div>
+</section>
+
+<section id="system" class="band">
+  <div class="split">
+    <div class="head">
+      <h2>Two clocks, one keyboard.</h2>
+      <p>The big choices come every second and a half. Steering cannot wait that long, so the chase runs on a clock of its own, about five times a second. Both send their key presses through the same module.</p>
+    </div>
+    <div class="diagram" role="img" aria-label="Diagram. A picture of the game goes to the readers. The readers feed the state machine and the chase. The state machine feeds the main loop, which can start or stop the chase. The main loop and the chase both send key presses to the key module, which presses them in the game. A person can take over the keys at any time.">
+    <svg class="broad" viewBox="-1 0 642 478" aria-hidden="true">
+      <g class="wires"><path d="M75 150V58H228"/><path d="M410 58H458"/><path d="M320 96V158"/><path d="M550 96V158"/><path d="M460 205H412"/><path d="M320 252V326"/><path d="M550 252V326"/><path d="M230 366H75V244"/><path d="M150 442H320V408"/></g>
+      <g class="boxes"><rect y="150" width="150" height="92" rx="8"/><rect x="230" y="20" width="180" height="76" rx="8"/><rect x="460" y="20" width="180" height="76" rx="8"/><rect class="fast" x="230" y="160" width="180" height="92" rx="8"/><rect class="slow" x="460" y="160" width="180" height="92" rx="8"/><rect x="230" y="328" width="410" height="78" rx="8"/><rect class="quiet" y="410" width="150" height="64" rx="8"/></g>
+      <g class="names"><text x="75" y="190">The game</text><text x="320" y="52">Readers</text><text x="550" y="52">State machine</text><text class="on" x="320" y="200">The chase</text><text class="on" x="550" y="200">Main loop</text><text x="435" y="360">Keys</text><text x="75" y="437">A person</text></g>
+      <g class="notes"><text x="75" y="214">on its own display</text><text x="320" y="76">13 workers</text><text x="550" y="76">9 states</text><text class="on" x="320" y="226">about 5 times a second</text><text class="on" x="550" y="226">every 1.5 seconds</text><text x="435" y="384">one module, every press has an owner</text><text x="75" y="459">can take over</text><text x="150" y="46">picture</text><text x="150" y="386">key presses</text></g>
+    </svg>
+    <svg class="narrow" viewBox="-1 -1 342 510" aria-hidden="true">
+      <g class="wires"><path d="M80 60V102"/><path d="M160 136H178"/><path d="M80 170V206"/><path d="M260 170V206"/><path d="M180 250H162"/><path d="M80 292V330"/><path d="M260 292V330"/><path d="M170 398V444"/></g>
+      <g class="boxes"><rect x="0" y="0" width="340" height="60" rx="8"/><rect y="104" width="160" height="66" rx="8"/><rect x="180" y="104" width="160" height="66" rx="8"/><rect class="fast" y="208" width="160" height="84" rx="8"/><rect class="slow" x="180" y="208" width="160" height="84" rx="8"/><rect y="332" width="340" height="66" rx="8"/><rect y="446" width="340" height="60" rx="8"/></g>
+      <g class="names"><text x="170" y="35">The game’s picture</text><text x="80" y="132">Readers</text><text x="260" y="132">State machine</text><text class="on" x="80" y="242">The chase</text><text class="on" x="260" y="242">Main loop</text><text x="170" y="360">Keys</text><text x="170" y="481">Back into the game</text></g>
+      <g class="notes"><text x="80" y="154">13 workers</text><text x="260" y="154">9 states</text><text class="on" x="80" y="266">5 times a second</text><text class="on" x="260" y="266">every 1.5 seconds</text><text x="170" y="383">every press has an owner</text></g>
+    </svg>
+    </div>
+  </div>
+  <dl class="spec">
+    <div><dt>Picture</dt><dd>1920 by 1200, grabbed from the game’s own display</dd></div>
+    <div><dt>Reading</dt><dd>EasyOCR on 13 workers, OpenCV for icons and colours, 74 named regions</dd></div>
+    <div><dt>Position</dt><dd>The minimap matched against a map of the arena</dd></div>
+    <div><dt>State</dt><dd>Nine states, from the lobby to the end of the round and back</dd></div>
+    <div><dt>Choices</dt><dd>A behavior tree of 12 tactics. All of them see the same frozen picture of the world</dd></div>
+    <div><dt>Chase</dt><dd>A thread of its own that steers, and taps fire, about five times a second</dd></div>
+    <div><dt>Machine</dt><dd>Windows or Linux, on the processor alone, from a low-end laptop to a workstation</dd></div>
+    <div><dt>Tests</dt><dd>More than 5,000, and recorded play that runs again without the game</dd></div>
+    <div><dt>Code</dt><dd>Python, about 63,000 lines, first commit 28 February 2026</dd></div>
+  </dl>
+</section>
+
+<section id="next" class="band">
+  <div class="split">
+    <div class="head">
+      <h2>Where a person still wins.</h2>
+      <p>Flown by hand, a round scores two to nearly three times as much. In the same session and the same jet the gap is 760 points a round.</p>
+    </div>
+    <figure class="chart" data-chart="gap">
+      <figcaption><b>Average score a round</b><span class="note"><span class="key"><i class="dot" style="background:#b5125f"></i>Wingman</span> <span class="key"><i class="dot" style="background:#1f56a6"></i>a person</span> 15 to 23 December 2026.</span></figcaption>
+      <div class="plot"></div>
+      <details class="data"><summary>The numbers</summary>
+        <table><thead><tr><th>Mode</th><th>Wingman</th><th>Rounds</th><th>A person</th><th>Rounds</th></tr></thead><tbody>
+          <tr><td>Team Deathmatch</td><td>547</td><td>703</td><td>1,194</td><td>43</td></tr>
+          <tr><td>Air Superiority</td><td>438</td><td>314</td><td>1,200</td><td>24</td></tr>
+          <tr><td>Priority Target</td><td>629</td><td>272</td><td>1,290</td><td>10</td></tr>
+        </tbody></table>
+      </details>
+    </figure>
+  </div>
+  <div class="plans">
+    <div><h3>Fly lower over the points</h3><p>A person captures 2.6 control points a round, Wingman 0.28. It passes too high: under 100 metres it captured 43 of 49, above 300 metres none of 40. Since 25 December half of its rounds try the low pass.</p></div>
+    <div><h3>Copy the better pilot</h3><p>None of the trials on its own settings has raised the score yet. So the next ideas come from rounds flown by hand, one decision at a time, and each has to win its trial.</p></div>
+    <div><h3>Fly as a squad</h3><p>Two jets already share a party. The aim is several, each with a part to play: one attacks, one waits, one marks targets for the others.</p></div>
+  </div>
+</section>
+</main>
+<footer id="contact">
+  <h2>Read the code</h2>
+  <div class="ways">
+    <p>Wingman is free software under the GPL. Human pilots are welcome in its squadron, Mobius.</p>
+    <nav aria-label="Links"><a href="https://github.com/mhouse1/wingman">GitHub</a><a href="https://github.com/mhouse1/wingman/releases">Releases</a><a href="https://github.com/mhouse1/wingman/issues">Report a problem</a><a href="https://github.com/mhouse1/wingman/blob/main/docs/job-aids/013-join-mobius-squadron.md">Join the squadron</a></nav>
+  </div>
+  <p class="small">© 2026 mhouse1. MetalStorm is made by Starform, which has no part in this project. The replay is drawn from Wingman’s own logs, with a jet made for this page. Set in <a href="https://github.com/polarsys/b612">B612</a>, a typeface drawn for Airbus cockpits, with 3D by <a href="https://threejs.org">three.js</a>.</p>
+</footer>
+<script type="module">
+// Each part stands alone: if one fails, the plain page under it stays.
+import('./scene.js').then((m) => m.start()).catch((e) => console.warn('The page stays flat:', e));
+import('./figures.js').then((m) => m.start()).catch(console.warn);
+import('./player.js').then((m) => m.start(document.querySelector('#player'))).catch(console.warn);
+const top_ = document.querySelector('.top'), run = document.querySelector('#run');
+let last = scrollY;
+addEventListener('scroll', () => {
+  const y = scrollY;
+  if (Math.abs(y - last) < 6) return;
+  top_.classList.toggle('away', y > last && y > 120);
+  top_.classList.toggle('over', y > run.offsetHeight - 80);
+  last = y;
+}, { passive: true });
+</script>
+</body>
+</html>

@@ -112,17 +112,45 @@ def test_marks_are_zero_before_any_detection():
 
 
 def test_tick_handler_skips_when_marks_are_absent():
-    """Pre-instrumentation state must not produce a bogus split."""
-    src = Path("wingman/tick_handlers.py").read_text()
+    """Pre-instrumentation state must not produce a bogus split. ADR 254 moved the
+    flare half of an alert, the split included, to the flare trigger."""
+    src = Path("wingman/flare_trigger.py").read_text()
     assert "if frame_ts and detect_done_ts and detect_done_ts >= pass_ts:" in src, \
         "the split must be guarded on the marks being present and ordered"
 
 
 def test_split_failure_cannot_cost_the_flare_burst():
     """The split is computed in its own try/except, after record_reaction."""
-    src = Path("wingman/tick_handlers.py").read_text()
+    src = Path("wingman/flare_trigger.py").read_text()
     i_react = src.index("self._perf.record_reaction(now - incoming_ts)")
     i_split = src.index("get_incoming_latency_marks")
-    i_flare = src.index("def _flare_burst")
+    i_flare = src.index("def _burst")
     assert i_react < i_split < i_flare, "ordering: total, then split, then flares"
     assert "ADR096: reaction split unavailable" in src, "the split must swallow its own errors"
+
+
+def test_a_parked_frame_is_timed_from_its_own_capture():
+    """ADR 096: a frame that arrives while a pass runs waits as the pending frame,
+    and the pass that takes it is timed from that frame, not from the first frame
+    of the chain. Impulse, whose passes chain back to back, logged capture->pass of
+    8 to 59 s for passes on fresh frames (Performance 016)."""
+    import threading
+    from wingman.analyzer import GameStateAnalyzer as G
+    a = G.__new__(G)
+    a.state, a.debug = "GAME_BATTLE", False
+    a._ocr_cache_lock = threading.Lock()
+    a._ocr_cache = {"timestamp": 0.0, "result": (False, 0.0, None), "cooldown": 0.0}
+    a._background_ocr_lock = threading.Lock()
+    a._background_ocr_stop = threading.Event()
+    a._background_ocr_running = True                  # a pass is under way
+    a._background_ocr_frame, a._background_ocr_frame_ts = "first", 100.0
+    a._background_ocr_pending_frame = None
+    before = time.time()
+    a._detect_respawn_ocr("second")                   # the next tick's frame waits
+    after = time.time()
+    a.state = "GAME_WAITING"                          # the loop then skips the crops
+    a._ocr_executor, a._shutting_down = object(), False   # the pool is up
+    a._shadow_clear_mark = lambda: None
+    a._run_ocr_in_background()                        # ends "first", then takes "second"
+    assert before <= a._background_ocr_frame_ts <= after
+    assert a._background_ocr_frame is None and not a._background_ocr_running

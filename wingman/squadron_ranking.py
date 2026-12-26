@@ -206,7 +206,8 @@ def describe(row: "RowRead | None") -> str:
 
 
 class _Stopped(Exception):
-    """The operator stopped wingman, or a stop is pending: leave at once."""
+    """The operator stopped wingman or took the lobby, or a stop is pending: leave the
+    screen as it is, at once."""
 
 
 class Navigation:
@@ -329,7 +330,7 @@ class Navigation:
                 f"no two of {len(self.reads)} frames read alike")
             return reading, self._back(reason)
         except _Stopped:
-            return None, "stopped: wingman is leaving"
+            return None, "stopped before it was done"
 
     def _back(self, reason: str) -> str:
         if self._go_back():
@@ -395,6 +396,10 @@ class SquadronRanking:
 
     def holds_play(self) -> bool:
         return self.active() or self.due()
+
+    def holds_lobby(self) -> bool:
+        """The leaderboard is up: the lobby's 45 s ESC waits (ADR 256's errands)."""
+        return self.active()
 
     def start(self, navigation: Navigation, on_done) -> threading.Thread:
         """Run the navigation on a thread of its own; `on_done(reading, why,

@@ -94,6 +94,8 @@ class ControllerConfig:
     # ADR 186: the special_weapon block, for the abilities aimed on the pursuit's
     # pictures (the nuke's lead diamond). The battle tick reads its own copy.
     special_weapon: dict = field(default_factory=dict)
+    # ADR 246: the weapon block, for the long-range weapon switch.
+    weapon: dict = field(default_factory=dict)
     # HLDD 005 Sustained-Hold Actuation (2026-09-23): Controller only reads
     # tracking.sustained_hold_enabled from this — every other tracking.* tuning
     # value (deadband, kp, ...) still flows in per-call from whichever caller
@@ -144,6 +146,7 @@ class ControllerConfig:
             padlock_center_indicator=cfg.get("padlock_center_indicator", {}) or {},
             pursuit_mode=cfg.get("pursuit_mode", {}) or {},
             special_weapon=cfg.get("special_weapon", {}) or {},
+            weapon=cfg.get("weapon", {}) or {},
             tracking=cfg.get("tracking", {}) or {},
             clear_path=cfg.get("clear_path", {}) or {},
             approach_brake=cfg.get("approach_brake", {}) or {},

@@ -1,20 +1,15 @@
 """Session cycle (ADR 202): stop after N rounds, close the game, wait, exit 75 for make r."""
 
-import logging
 import shutil
 import subprocess
-import threading
 from pathlib import Path
 
 import pytest
 import yaml
 
-from wingman import main as wingman_main
 from wingman import session_cycle
 from wingman.session_cycle import SessionCycle
 from wingman.state import GameState as S
-
-LOG = logging.getLogger("test_session_cycle")
 
 
 def _round(cycle, *, stop_requested=False, via_unknown=False, end=S.GAME_END_B):
@@ -99,47 +94,11 @@ def test_shipped_config_cycles_after_thirty_rounds_and_two_minutes():
     assert (c.enabled, c.rounds, c.wait_s) == (True, 30, 120.0)
 
 
-# --- the wait in main -------------------------------------------------------
+# --- the exit code -----------------------------------------------------------
+# The wait before a relaunch is in test_session_end.py, and test_main_exits.py takes
+# main()'s own way out with this code.
 
-@pytest.fixture
-def no_ingest(monkeypatch):
-    """The real ingest loads VEDA's dashboard when the stack is up: never from a test."""
-    calls = []
-    monkeypatch.setattr(wingman_main, "ingest_scores",
-                        lambda _log: calls.append("ingest") or False)
-    return calls
-
-
-def test_wait_runs_out_and_rearms_the_watchdog(monkeypatch, no_ingest):
-    calls = no_ingest
-    monkeypatch.setattr(wingman_main, "_cancel_shutdown_watchdog", lambda: calls.append("cancel"))
-    monkeypatch.setattr(wingman_main, "_arm_shutdown_watchdog", lambda: calls.append("arm"))
-    c = SessionCycle(enabled=True, rounds=1, wait_s=0.01)
-    assert wingman_main._cycle_wait(c, threading.Event(), LOG) is True
-    assert calls == ["cancel", "ingest", "arm"]       # the ingest comes before the wait
-
-
-def test_a_signal_during_the_wait_ends_the_loop(monkeypatch, no_ingest):
-    monkeypatch.setattr(wingman_main, "_cancel_shutdown_watchdog", lambda: None)
-    monkeypatch.setattr(wingman_main, "_arm_shutdown_watchdog", lambda: None)
-    ev = threading.Event()
-    ev.set()
-    c = SessionCycle(enabled=True, rounds=1, wait_s=60)
-    assert wingman_main._cycle_wait(c, ev, LOG) is False
-    assert no_ingest == ["ingest"]                    # the rounds were loaded anyway
-
-
-def test_ctrl_c_during_the_ingest_skips_the_wait(monkeypatch):
-    monkeypatch.setattr(wingman_main, "_cancel_shutdown_watchdog", lambda: None)
-    monkeypatch.setattr(wingman_main, "_arm_shutdown_watchdog", lambda: None)
-    monkeypatch.setattr(wingman_main, "ingest_scores", lambda _log: True)
-    c = SessionCycle(enabled=True, rounds=1, wait_s=60)  # a wait would time the test out
-    assert wingman_main._cycle_wait(c, threading.Event(), LOG) is False
-
-
-def test_main_exits_with_the_cycle_code():
-    src = Path("wingman/main.py").read_text()
-    assert "sys.exit(session_cycle.EXIT_CODE)" in src
+def test_the_exit_code_is_the_one_make_loops_on():
     assert session_cycle.EXIT_CODE == 75
 
 
@@ -162,3 +121,18 @@ def test_make_r_loops_on_75_and_dry_run_starts_nothing():
     # Wingman ran the ingest before the wait on exit 75; make runs it on any other exit.
     assert ("if [ $$status -ne 75 ]; then $(PYTHON_RUN) scripts/round-scores.py "
             "after-session; fi;") in recipe
+
+
+def test_the_cycles_stop_waits_while_the_operator_holds_the_lobby():
+    """SAF-001.5: it closes the game. The operator's own `z` is not the cycle's and does not
+    wait: it is what they asked for."""
+    cycle = SessionCycle(enabled=True, rounds=1, wait_s=120)
+    assert not cycle.waits_for(True), "nothing is pending"
+    cycle.note_state(S.GAME_BATTLE, False)
+    assert cycle.note_state(S.GAME_END_B, False)
+    assert cycle.waits_for(True)
+    assert not cycle.waits_for(False)
+    own = SessionCycle(enabled=True, rounds=1, wait_s=120)
+    own.note_state(S.GAME_BATTLE, True)
+    own.note_state(S.GAME_END_B, True)
+    assert not own.waits_for(True)

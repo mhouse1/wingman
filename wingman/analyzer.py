@@ -17,6 +17,7 @@ from transitions import Machine, MachineError
 
 from .compass import CompassReader
 from .config_schema import schema_default
+from . import ocr_pool
 from .full_map import FullMapReader
 from .crop_region import CropCoords, get_crop, load_crops, draw_crops
 from .gun_heat import GunHeatReader
@@ -356,7 +357,7 @@ def _get_thread_ocr_reader():
             _thread_local.reader = None
             if easyocr:
                 try:
-                    _thread_local.reader = easyocr.Reader(['en'], gpu=_use_gpu, verbose=False)
+                    _thread_local.reader = ocr_pool.new_reader(easyocr, gpu=_use_gpu)  # ADR 253
                     mode = "GPU" if _use_gpu else "CPU"
                     _ocr_reader_inits += 1
                     if _ocr_reader_inits > _OCR_READER_INIT_BUDGET:
@@ -499,8 +500,10 @@ def _process_incoming_region(
 # ADR 201: the fallback text that names an incoming missile. The incoming crop's
 # tokens also take LOCK WARNING (`ARNING`, ADR 184 D0), which holds the flare roll
 # but drops no flares (operator, 2026-11-20: "flares should not deploy on lock
-# warning, it should only deploy on INCOMING detected").
-INCOMING_TEXT_TOKENS = ("MING",)
+# warning, it should only deploy on INCOMING detected"). OCR reads LOCK WARNING's
+# N as M ("LUCKWARMING"), and INCOMING has no R, so MING after an R is not
+# INCOMING's (Anomaly 029).
+INCOMING_TEXT = re.compile(r"(?<!R)MING")
 
 
 def is_lock_warning_only(detection_source: "str | None", text: "str | None") -> bool:
@@ -508,8 +511,7 @@ def is_lock_warning_only(detection_source: "str | None", text: "str | None") -> 
     fallback read without an incoming token. A template hit is INCOMING's own."""
     if detection_source != "ocr_fallback":
         return False
-    normalized = (text or "").upper()
-    return not any(token in normalized for token in INCOMING_TEXT_TOKENS)
+    return INCOMING_TEXT.search((text or "").upper()) is None
 
 
 def incoming_debounced(now: float, last_positive_ts: float, window_s: float,
@@ -1289,7 +1291,7 @@ class GameStateAnalyzer:
         # GPU flag — propagated to module-level so worker threads pick it up at init time
         global _use_gpu
         _use_gpu = bool(respawn_cfg.get("use_gpu", False))
-        logger.info("OCR mode: %s", "GPU" if _use_gpu else "CPU")
+        self._ocr_pool = ocr_pool.configure(config, gpu=_use_gpu)   # ADR 253, logs the OCR mode
 
         # OCR-based respawn detection (looks for "RESPAWN" text)
         self.use_ocr = respawn_cfg.get("use_ocr", True)
@@ -1822,7 +1824,7 @@ class GameStateAnalyzer:
         self._ocr_executor_initialized = False
         self._background_ocr_frame = None
         self._background_ocr_frame_ts = 0.0   # ADR 096: capture time of that frame
-        self._background_ocr_pending_frame = None
+        self._background_ocr_pending_frame = None   # (frame, capture time) parked while a pass runs
         self._background_ocr_running = False
         self._background_ocr_thread = None  # Still use a thread to coordinate async results
         self._background_ocr_lock = threading.Lock()
@@ -1861,12 +1863,12 @@ class GameStateAnalyzer:
             try:
                 if self._ocr_executor is None and not self._ocr_executor_initialized:
                     try:
-                        self._ocr_executor = ThreadPoolExecutor(max_workers=13)
+                        # ADR 253: sized at init, where the size is logged.
+                        self._ocr_executor = ThreadPoolExecutor(max_workers=self._ocr_pool.workers)
                         self._ocr_executor_initialized = True
-                        logger.info("Initialized ThreadPoolExecutor with 13 workers for parallel OCR")
-                        for _ in range(13):
+                        for _ in range(self._ocr_pool.workers):
                             self._ocr_executor.submit(_get_thread_ocr_reader)
-                        logger.debug("OCR worker pre-warm submitted (13 tasks)")
+                        logger.debug("OCR worker pre-warm submitted (one task a worker)")
                     except Exception as e:
                         if _is_shutdown_runtime_error(e) or self._shutting_down:
                             logger.debug("ThreadPoolExecutor init skipped during shutdown: %s", e)
@@ -3677,7 +3679,7 @@ class GameStateAnalyzer:
             return cached_result
         try:
             if self._background_ocr_running:
-                self._background_ocr_pending_frame = frame
+                self._background_ocr_pending_frame = (frame, time.time())   # ADR 096: its own capture
                 logger.debug("Background OCR busy; will process latest pending frame next")
             else:
                 self._background_ocr_frame = frame
@@ -3985,8 +3987,8 @@ class GameStateAnalyzer:
 
             with self._background_ocr_lock:
                 if self._background_ocr_pending_frame is not None:
-                    # Process the most recent pending frame immediately
-                    self._background_ocr_frame = self._background_ocr_pending_frame
+                    # The most recent pending frame, timed from its own capture (ADR 096)
+                    self._background_ocr_frame, self._background_ocr_frame_ts = self._background_ocr_pending_frame
                     self._background_ocr_pending_frame = None
                     logger.debug("Background OCR processing latest pending frame")
                     continue
@@ -4852,11 +4854,11 @@ class GameStateAnalyzer:
                             handled = True
                         elif crop == "PLAY" and self._ask(self._lobby_errand_pending,
                                                           "lobby errand pending"):
-                            # ADR 166: the squadron leaderboard is read first.
+                            # ADR 166, ADR 256: a lobby errand goes first.
                             if time.time() - self._lobby_errand_log_ts >= 10.0:
                                 self._lobby_errand_log_ts = time.time()
-                                logger.info("Lobby quick-scan: PLAY visible — the squadron "
-                                            "ranking is read first (ADR 166)")
+                                logger.info("Lobby quick-scan: PLAY visible — held for a "
+                                            "lobby errand (ADR 166, ADR 256)")
                             handled = True
                         elif self.join_refused_recently(JOIN_REFUSED_HOLD_S):
                             # ADR 196 D8: each PLAY or READY raises "Unable to
@@ -5801,7 +5803,7 @@ class GameStateAnalyzer:
             return False
         try:
             region_frame = get_crop(frame, *self.crops["good_luck"][:4])
-            # timeout=120: all 13 workers initialize serially under _ocr_init_lock
+            # timeout=120: all the pool's workers initialize serially under _ocr_init_lock
             # (~6-8 s each = up to 104 s total). A 30 s timeout silently drops
             # detections when the assigned worker is still queued for init.
             detected, _, text = executor.submit(

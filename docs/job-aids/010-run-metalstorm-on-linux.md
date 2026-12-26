@@ -140,8 +140,9 @@ what's actually installed before assuming the Wingman Makefile default is right:
 ls ~/.var/app/com.heroicgameslauncher.hgl/config/heroic/tools/proton/
 ```
 
-If it isn't `GE-Proton-latest`, override `PROTON_ROOT` (see Step 9) — do not edit the
-Makefile default, per the `?=` convention documented there.
+The Makefile uses `GE-Proton-latest` if it is there, else `Proton-CachyOS-latest`
+(ADR 244 D5). Override `PROTON_ROOT` (see Step 9) only for another build — do not edit
+the Makefile default, per the `?=` convention documented there.
 
 ---
 
@@ -281,7 +282,7 @@ values win over the defaults):
 
 | Variable | When needed |
 |----------|--------------|
-| `PROTON_ROOT` | Whenever Heroic didn't install `GE-Proton-latest` — check with the `ls` in Step 4 |
+| `PROTON_ROOT` | Only when Heroic installed neither `GE-Proton-latest` nor `Proton-CachyOS-latest` — check with the `ls` in Step 4. A `.bashrc` export does not reach the GNOME launchers (ADR 244 D5); use `~/.config/environment.d/` for them |
 | `PROTON_USE_XALIA=0` | If the game crashes immediately with `Xalia ... SDL_Init: No displays available` — see troubleshooting |
 | `GAME_ARGS` | Last-resort override to force a specific Unity graphics backend, e.g. `GAME_ARGS=-force-d3d11`. Root-cause DXVK/adapter issues (missing i386 multiarch, see Prerequisites) first — this is a fallback knob, not the primary fix |
 | `UMU_RUNTIME_UPDATE=1` | To let umu-launcher update the Steam runtime during a launch. The Makefile passes `0`, because the 195 MB download does not fit in the 20 s the launch allows the game window, and `make r` then fails with `game window never appeared` |
@@ -296,7 +297,7 @@ values win over the defaults):
 | Hotkeys (backspace, `z`, `i/j/k/l`) do nothing | Only one display is being observed. `:0` is a rootless Xwayland and sees keys only while an X11 client has focus — the nested lane removes the only one there was | Confirm startup logs `XKey: observing hotkeys on display` for BOTH displays (ADR 099 D4). Keys typed into native-Wayland windows are invisible to X11 either way |
 | Game exits at launch with `vulkan: No DRI3 support detected` | The nested server is Xephyr, which has no DRI3, so DXVK cannot present | Use rootful Xwayland — `scripts/nested-display.py` does. Xephyr cannot run the game at all |
 | `umu-shim: No such file or directory` | Launched Heroic from VS Code snap terminal | Open GNOME Terminal (not VS Code) and launch Heroic from there |
-| `PROTONPATH '...GE-Proton-latest' is not valid, toolmanifest.vdf not found` | `PROTON_ROOT` default doesn't match what's actually installed | `ls .../tools/proton/` (Step 4) and override `PROTON_ROOT` (Step 9) |
+| `PROTONPATH '...GE-Proton-latest' is not valid, toolmanifest.vdf not found`, or `PROTON_ROOT is not a Proton build` | No build in `PROTON_CANDIDATES` is installed, or a `PROTON_ROOT` override points at a missing build | `ls .../tools/proton/` (Step 4) and override `PROTON_ROOT` (Step 9) |
 | `/bin/sh: 1: umu-run: not found` (in `/tmp/wingman-game-launch.log`) | `umu-run` never installed at `~/.local/bin/umu-run` | Step 7 — symlink Heroic's bundled copy |
 | `python: not found` from a `make` target | `uv` not on `PATH` in that shell (installed after the terminal opened, or `.bashrc` not sourced) | `source ~/.local/bin/env` or open a new terminal; confirm with `command -v uv` |
 | `ModuleNotFoundError: No module named 'tkinter'` | Venv on the system Python without `python3-tk` | `sudo apt install python3-tk`, or `scripts/upgrade-linux.sh --rebuild-venv` |

@@ -115,6 +115,12 @@ class ObjectiveTally:
         self._session = dict.fromkeys(_NAMES, 0)
         self._start_round()
 
+    @classmethod
+    def from_config(cls, cfg: "dict | None") -> "ObjectiveTally":
+        """From `pursuit_mode.objective_tally`; a size left out keeps its default."""
+        cfg = cfg or {}
+        return cls(near_px=cfg.get("near_px"), centre_px=cfg.get("centre_px"))
+
     def _start_round(self) -> None:
         self._counts = dict.fromkeys(_NAMES, 0)
         self._resupply_sight: "tuple[float, float, float] | None" = None

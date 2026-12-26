@@ -19,10 +19,15 @@ import pytest
 
 from wingman.air_superiority import (
     find_control_point_marker,
+    find_control_point_markers,
+    find_control_point_pins,
     find_control_point_ring_icons,
+    read_letter,
+    read_score_bar,
 )
 from wingman.priority_target import find_priority_marker, find_priority_ring_icons
 from wingman.resupply import find_resupply_marker, find_resupply_ring_icons
+from tests.pin_ring import on_new_ring
 
 FIXTURES = Path(__file__).parent / "fixtures"
 # What the pursuit passes: the tracker's acquisition region.
@@ -120,7 +125,7 @@ def test_what_is_not_a_color_frame_has_no_control_point():
     ("airsup_pin_left.png", (728, 536), -170),
 ])
 def test_a_red_pin_on_the_ring_gives_the_direction(name, origin, angle):
-    icons = find_control_point_ring_icons(_frame((name, origin)))
+    icons = find_control_point_ring_icons(_frame((name, on_new_ring(name, origin))))
 
     assert len(icons) == 1
     assert icons[0].angle_deg == pytest.approx(angle, abs=2)
@@ -129,16 +134,18 @@ def test_a_red_pin_on_the_ring_gives_the_direction(name, origin, angle):
 def test_every_red_pin_on_the_ring_is_returned():
     """Two points the enemy holds, two pins: the icon law picks one and keeps
     to it."""
-    frame = _frame(("airsup_pin_lower_right.png", (1115, 653)),
-                   ("airsup_pin_below_beside_blue.png", (865, 763)))
+    frame = _frame(*((name, on_new_ring(name, origin)) for name, origin in (
+        ("airsup_pin_lower_right.png", (1115, 653)),
+        ("airsup_pin_below_beside_blue.png", (865, 763)))))
 
-    assert sorted(round(icon.angle_deg) for icon in find_control_point_ring_icons(frame)) == [
-        24, 108]
+    assert sorted(icon.angle_deg for icon in find_control_point_ring_icons(frame)) == [
+        pytest.approx(24, abs=2), pytest.approx(108, abs=2)]
 
 
 def test_a_blue_pin_is_not_a_point_to_take():
     """Blue is a point the own team holds (operator: "if the icons are red")."""
-    assert find_control_point_ring_icons(_frame(("airsup_pin_blue.png", (1129, 553)))) == []
+    name = "airsup_pin_blue.png"
+    assert find_control_point_ring_icons(_frame((name, on_new_ring(name, (1129, 553))))) == []
 
 
 @pytest.mark.parametrize("name, origin", [
@@ -148,17 +155,18 @@ def test_a_blue_pin_is_not_a_point_to_take():
 def test_a_pin_another_icon_covers_is_not_read(name, origin):
     """Known limit: the circle is no longer closed, or no longer its own
     component. The aircraft icon over it points the same way."""
-    assert find_control_point_ring_icons(_frame((name, origin))) == []
+    assert find_control_point_ring_icons(_frame((name, on_new_ring(name, origin)))) == []
 
 
 def test_a_red_pin_off_the_ring_is_not_a_direction():
     # The same crop 120 px further out: the pin's shape, not on the ring.
-    assert find_control_point_ring_icons(_frame(("airsup_pin_left.png", (608, 536)))) == []
+    left, top = on_new_ring("airsup_pin_left.png", (728, 536))
+    assert find_control_point_ring_icons(_frame(("airsup_pin_left.png", (left - 120, top)))) == []
 
 
 def test_control_points_are_neither_the_crown_nor_the_resupply_point():
     frame = _frame(("airsup_marker_mid.png", (804, 432)),
-                   ("airsup_pin_left.png", (728, 536)))
+                   ("airsup_pin_left.png", on_new_ring("airsup_pin_left.png", (728, 536))))
 
     assert find_priority_marker(frame, region_pct=ACQUISITION) is None
     assert find_priority_ring_icons(frame) == []
@@ -178,7 +186,7 @@ def test_control_points_are_neither_the_crown_nor_the_resupply_point():
     ("icon_ring_lower_right.png", (0, 0)),
 ])
 def test_the_yellow_objectives_and_the_red_aircraft_icons_are_not_control_points(name, origin):
-    frame = _frame((name, origin))
+    frame = _frame((name, on_new_ring(name, origin) if "_pin" in name else origin))
 
     assert find_control_point_marker(frame, region_pct=ACQUISITION) is None
     assert find_control_point_ring_icons(frame) == []
@@ -232,3 +240,71 @@ def test_the_pursuit_logs_a_control_point_behind_terrain_and_flies_on(monkeypatc
     assert marker is None and kind is None
     lines = [r.getMessage() for r in caplog.records if "behind terrain" in r.getMessage()]
     assert len(lines) == 1 and lines[0].startswith("AIRSUP: control point at (950,550)")
+
+
+# -- ADR 263: which point it is, a neutral point, and the score bar ---------------------
+# Crops of the pictures of 2026-12-15 to 23, put back where they were.
+
+MARKERS = [
+    ("marker_a_far.png", (1295, 568), "A", 24, "red"),
+    ("marker_a_near.png", (794, 433), "A", 73, "red"),
+    ("marker_b_far.png", (437, 449), "B", 27, "red"),
+    ("marker_b_near.png", (954, 545), "B", 84, "red"),
+    ("marker_c_mid.png", (1366, 622), "C", 49, "red"),
+    ("marker_c_near.png", (655, 404), "C", 64, "red"),
+    ("marker_b_neutral.png", (1036, 563), "B", 47, "white"),
+    ("marker_b_neutral_near.png", (727, 557), "B", 61, "white"),
+]
+
+
+@pytest.mark.parametrize("name, origin, letter, size, owner", MARKERS)
+def test_a_marker_says_which_point_it_is_and_whose(name, origin, letter, size, owner):
+    frame = _frame(("airsup_points/" + name, origin))
+    (marker,) = find_control_point_markers(frame, ACQUISITION, owners=("red", "white"))
+    assert (max(marker.width, marker.height), marker.owner) == (size, owner)
+    assert read_letter(frame, marker.x, marker.y, size) == letter
+    found = find_control_point_marker(frame, region_pct=ACQUISITION)
+    assert (found is None) == (owner == "white"), "a neutral point is only for a run"
+
+
+@pytest.mark.parametrize("name, origin, letter", [
+    ("hidden_a.png", (1315, 437), "A"), ("hidden_b.png", (268, 655), "B"),
+    ("hidden_c.png", (300, 790), "C")])
+def test_a_point_behind_terrain_still_says_which_it_is(name, origin, letter):
+    behind = []
+    frame = _frame(("airsup_points/" + name, origin))
+    assert find_control_point_markers(frame, ACQUISITION, behind, ("red", "white")) == []
+    (disc,) = behind
+    assert read_letter(frame, disc.x, disc.y, max(disc.width, disc.height)) == letter
+
+
+@pytest.mark.parametrize("name, origin, letter, angle, owner", [
+    ("pin_a.png", (688, 531), "A", -170, "red"), ("pin_b.png", (686, 596), "B", 175, "red"),
+    ("pin_c.png", (686, 596), "C", 175, "red"),
+    ("pin_b_neutral.png", (958, 821), "B", 84, "white")])
+def test_a_pin_says_which_point_it_is(name, origin, letter, angle, owner):
+    frame = _frame(("airsup_points/" + name, origin))
+    pins = find_control_point_pins(frame, ("red", "white"))
+    assert list(pins) == [letter] and pins[letter].angle_deg == pytest.approx(angle, abs=3)
+    other = "white" if owner == "red" else "red"
+    assert find_control_point_pins(frame, (other,)) == {}
+
+
+@pytest.mark.parametrize("name, expected", [
+    ("bar_ringed_neutral_red.png", {"A": "blue", "B": "white", "C": "red"}),
+    ("bar_red_ringed_blue.png", {"A": "red", "B": "blue", "C": "blue"}),
+    ("bar_all_red.png", {"A": "red", "B": "red", "C": "red"}),
+    ("bar_blue_ringed_ringed.png", {"A": "blue", "B": "blue", "C": "blue"}),
+    ("bar_team_deathmatch.png", None), ("bar_priority_target.png", None)])
+def test_the_score_bar_says_who_holds_each_point(name, expected):
+    """The game rings some of the team's points in white, as white as a neutral letter, and
+    a neighbour's ring touches a letter."""
+    assert read_score_bar(_frame(("airsup_points/" + name, (900, 0)))) == expected
+
+
+def test_nothing_is_read_off_a_blank_or_a_smaller_picture():
+    blank = np.zeros((1200, 1920, 3), dtype=np.uint8)
+    assert read_score_bar(blank) is None and read_letter(blank, 960, 600, 40) is None
+    bar = _frame(("airsup_points/bar_all_red.png", (900, 0)))
+    assert read_score_bar(bar[:1080]) is None and read_score_bar(None) is None
+    assert find_control_point_pins(None) == {} and find_control_point_markers(None) == []

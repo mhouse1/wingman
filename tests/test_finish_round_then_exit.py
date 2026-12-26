@@ -3,6 +3,9 @@
 Finish the round, exit wingman at the next lobby, then close MetalStorm. The
 deferral reuses the safe point ADR 090 and ADR 093 already wait on; the game
 close is new, and is the part with teeth — wingman terminating another process.
+
+Which stop closes what, and standby's wait, are in test_session_end.py; main()'s own
+exits are in test_main_exits.py.
 """
 
 import signal
@@ -162,12 +165,12 @@ def test_the_liveness_guard_ends_a_stall_outside_the_lobby():
     outside the lobby can never reach the lobby-only safe point: at 11:28:37 the hard limit
     logged "ending the session" with the lobby under a server maintenance banner read as
     GAME_UNKNOWN, and the session ran on. Its safe point is any state but a battle, with no
-    mission running, the squadron board down and the operator not holding the lobby."""
+    mission running, no lobby errand running and the operator not holding the lobby."""
     assert "if liveness.should_stop() and _liveness_safe:" in MAIN_SRC
     start = MAIN_SRC.index("_liveness_safe = ")
     rule = MAIN_SRC[start:MAIN_SRC.index("if liveness.should_stop()", start)]
     for part in ("_safe or", "analyzer.game_state not in BATTLE_STATES",
-                 "not ctrl.is_mission_running()", "not squadron.active()",
+                 "not ctrl.is_mission_running()", "not errands.active()",
                  "not ctrl.lobby_manual_active()"):
         assert part in rule, part
 
@@ -233,33 +236,6 @@ def test_battle_states_has_a_single_definition():
     assert _BATTLE_STATES is BATTLE_STATES
 
 
-def test_game_close_happens_after_the_artifacts():
-    """V6 ordering: a hung close must not cost the session's data."""
-    src = MAIN_SRC
-    assert src.index("resource_sampler.summarize()") < src.index("close_game("), \
-        "close_game must run after the artifacts are written"
-    assert src.index("stats_tracker.finalize") < src.index("close_game(")
-
-
-def test_only_the_deliberate_stop_closes_the_game():
-    """V9: a guard exit means 'restart wingman' — the client should stay up.
-
-    Amended for ADR 099: the gate widened from the finish-round exit alone to
-    any OPERATOR-initiated stop ('z' or Backspace). Guard exits and the
-    startup-stall exit are still excluded, which is the property V9 protects."""
-    assert "elif finish_round_exit:" in MAIN_SRC
-    assert "elif standby_armed:" in MAIN_SRC
-    assert "standby_armed = (ctrl.operator_stop_requested()" in MAIN_SRC
-    src = MAIN_SRC
-    guard_line = src.index("MEMORY GUARD: ending session")
-    close_line = src.index("def _close_session():")
-    assert guard_line < close_line
-    assert "close_game(" not in src[guard_line:close_line], \
-        "a guard exit must not close the game"
-    assert "close_nested_display(" not in src[guard_line:close_line], \
-        "a guard exit must not tear down the nested display either"
-
-
 # --- V5: the hotkey must not reach the game --------------------------------
 
 def test_hotkey_is_not_a_maneuver_key():
@@ -275,13 +251,11 @@ def test_hotkey_is_not_a_maneuver_key():
 
 # --- V8: config -------------------------------------------------------------
 
-def test_close_game_can_be_disabled():
+def test_the_shipped_config_closes_the_game():
     import yaml
     cfg = yaml.safe_load(Path("wingman/config.yaml").read_text())["finish_round_then_exit"]
     assert cfg["close_game"] is True
     assert cfg["game_term_grace_s"] > 0
-    src = MAIN_SRC
-    assert '_fr_cfg.get("close_game", True)' in src, "close_game must be honoured"
 
 
 # --- V10: pressing 'z' in the lobby must not start another round -------------
@@ -425,31 +399,11 @@ def test_an_empty_display_matches_nothing():
     assert find_nested_display_pids("") == []
 
 
-def test_the_display_is_torn_down_after_the_game_not_before():
-    """Ordering has teeth: killing the server first yanks the game's display
-    out from under it mid-shutdown."""
-    game = MAIN_SRC.index("close_game(")
-    nested = MAIN_SRC.index("close_nested_display(nested_display")
-    assert game < nested
-
-
-def test_the_teardown_is_gated_on_close_game():
-    """close_game: false means "leave MetalStorm running"; killing the server
-    would close it anyway, so the two must not disagree — and standby would have
-    nothing to offer, so it is not armed either."""
-    assert "if not _close_enabled:" in MAIN_SRC
-    assert "and _close_enabled)" in MAIN_SRC
-    body = MAIN_SRC[MAIN_SRC.index("def _close_session():"):
-                    MAIN_SRC.index("if not _close_enabled:")]
-    assert "close_game(" in body and "close_nested_display(nested_display" in body
-
-
 # --- ADR 099: Backspace tears the session down too ---------------------------
 
 def test_backspace_sets_a_flag_distinct_from_exit_requested():
-    """exit_requested cannot stand in for the operator's press: SIGTERM and the
-    startup-stall exit set it too, and the stall path deliberately leaves the
-    game up for inspection ("check the game window and relaunch")."""
+    """exit_requested cannot stand in for the operator's press: a SIGTERM sets it too,
+    and only the operator's press ends in standby."""
     from wingman.controller import Controller
     c = _controller()
     assert Controller.operator_stop_requested(c) is False
@@ -463,32 +417,6 @@ def test_the_backspace_handler_sets_the_operator_stop_flag():
     handler = src[src.index("def exit_script_hotkey("):
                   src.index("keyboard_module.on_press_key('backspace'")]
     assert "ctrl._operator_stop_event.set()" in handler
-
-
-def test_teardown_covers_both_operator_stops():
-    """'z' closes at once; Backspace closes after the second press, via standby.
-    Guard exits reach neither branch."""
-    assert "elif finish_round_exit:" in MAIN_SRC
-    assert "elif standby_armed:" in MAIN_SRC
-    standby = MAIN_SRC[MAIN_SRC.index("elif standby_armed:"):]
-    assert "_close_session()" in standby
-
-
-def test_guard_and_stall_exits_still_leave_the_session_up():
-    """The startup-stall exit sets exit_requested and says the game is left
-    running. Keying teardown off exit_requested would silently contradict it."""
-    assert "if exit_requested.is_set():" in MAIN_SRC
-    # The teardown gates must be the operator flags, never exit_requested.
-    # Comments are stripped: the block explains in prose why exit_requested is
-    # the wrong signal, and matching that would be checking the wrong thing.
-    # Up to the end of main(). ADR 202's wait is handed exit_requested so a
-    # signal can cut it short; it runs after the 'z' close, so it gates nothing.
-    teardown = MAIN_SRC[MAIN_SRC.index("standby_armed = (ctrl.operator_stop_requested()"):
-                        MAIN_SRC.index("\ndef _cycle_wait(")]
-    code = "\n".join(ln for ln in teardown.splitlines()
-                     if not ln.strip().startswith("#")
-                     and "_cycle_wait(cycle, exit_requested" not in ln)
-    assert "exit_requested" not in code
 
 
 # --- ADR 099: two-stage Backspace, standby between the presses ---------------
@@ -541,55 +469,6 @@ def test_the_second_press_is_distinguished_by_the_first_flag():
     assert "ctrl._close_all_event.set()" in handler[first:]
 
 
-def test_standby_keeps_the_hotkey_hooks_alive():
-    """Deregistering hooks on the first press would leave nothing listening for
-    the second — the whole feature is unreachable."""
-    assert "ctrl.cleanup(keep_hotkeys=standby_armed)" in MAIN_SRC
-    ctrl_src = Path("wingman/controller.py").read_text()
-    assert "def cleanup(self, keep_hotkeys: bool = False)" in ctrl_src
-    assert "if keep_hotkeys:" in ctrl_src
-
-
-def test_standby_stops_the_lobby_escape_loop_before_handing_over():
-    """Anomaly 014: the GAME_LOBBY escape loop is a thread that only a state
-    change stopped. After the main loop exits no state change comes, and
-    STANDBY keeps the process alive: on 2026-10-25 it pressed ESC into the
-    operator's game 33 times, 45 s apart, opening the menu over their flight."""
-    shutdown = MAIN_SRC.split("    finally:\n        _arm_shutdown_watchdog()")[1]
-    shutdown = shutdown.split("elif standby_armed:")[0]
-    stop = shutdown.find("_stop_lobby_escape_loop()")
-    assert stop != -1, "the shutdown path never stops the lobby escape loop"
-    assert stop < shutdown.index("ctrl.cleanup(keep_hotkeys=standby_armed)")
-
-
-def test_standby_still_releases_every_injected_key():
-    """The operator flies manually straight after: a key wingman was holding
-    would fight them. cleanup() must run its release pass regardless."""
-    ctrl_src = Path("wingman/controller.py").read_text()
-    body = ctrl_src[ctrl_src.index("def cleanup(self, keep_hotkeys"):]
-    release = body.index("all injectable keys released")
-    hooks = body.index("if keep_hotkeys:")
-    assert release < hooks, "keys must be released before the hook decision"
-
-
-def test_standby_narrows_every_hotkey_down_to_backspace():
-    """2026-09-11: standby used to leave EVERY hotkey live, not just
-    Backspace — 'u' silently restarted the mission mid-standby, 5.5s before
-    a second Backspace closed everything. Standby must now be equivalent to
-    a `make g` session (MetalStorm running, no wingman attached) plus one
-    listener for the close signal, not a partial attach."""
-    ctrl_src = Path("wingman/controller.py").read_text()
-    body = ctrl_src[ctrl_src.index("def cleanup(self, keep_hotkeys"):]
-    keep_branch = body[body.index("if keep_hotkeys:"):body.index("elif keyboard_module:")]
-    assert "unhook_all()" in keep_branch, \
-        "standby must tear every hotkey down, not just skip deregistration"
-    assert "on_press_key(\n                        'backspace'" in keep_branch \
-        or "on_press_key('backspace'" in keep_branch, \
-        "Backspace must be re-registered after the blanket unhook"
-    assert "self._exit_script_hotkey" in keep_branch, \
-        "must reuse the existing hotkey closure, not a new one with reset state"
-
-
 def test_exit_script_hotkey_is_kept_on_self():
     """cleanup() re-registers this closure later — it must survive past the
     scope it was defined in (register_hotkeys, CR-018-13)."""
@@ -598,21 +477,6 @@ def test_exit_script_hotkey_is_kept_on_self():
         "must default to None so cleanup() can safely check before reusing it"
     hotkeys_src = Path("wingman/hotkeys.py").read_text()
     assert "ctrl._exit_script_hotkey = exit_script_hotkey" in hotkeys_src
-
-
-def test_z_still_closes_immediately_without_standby():
-    """'z' means "I am done" — it must not drop into standby."""
-    block = MAIN_SRC[MAIN_SRC.index("elif finish_round_exit:"):
-                     MAIN_SRC.index("elif standby_armed:")]
-    assert "_close_session()" in block
-
-
-def test_standby_is_not_armed_when_close_game_is_disabled():
-    assert "and _close_enabled)" in MAIN_SRC
-
-
-def test_standby_is_not_armed_for_the_finish_round_exit():
-    assert "and not finish_round_exit" in MAIN_SRC
 
 
 # --- ADR 169: 'z' on the lobby screen ends wingman whatever the FSM believes --
@@ -775,13 +639,29 @@ def test_z_in_standby_closes_everything(monkeypatch):
         rig.analyzer.cleanup()
 
 
-def test_z_is_kept_when_standby_releases_the_hotkeys(monkeypatch):
-    """It only reached standby through unhook_all leaving the listener's table
-    full. Fixing that leak must not take this key away."""
+def test_standby_keeps_the_two_keys_that_close_it_and_no_other(monkeypatch):
+    """2026-09-11: standby left every hotkey live, and 'u' restarted the mission 5.5 s
+    before the second Backspace. 'z' only reached it through unhook_all leaving the
+    listener's table full, and fixing that leak must not take the key away.
+
+    Backspace keeps the closure it had: a new one would not know of the first press."""
     from wingman.state import GameState
     rig = _z_rig(monkeypatch, GameState.GAME_LOBBY)
     try:
+        backspace = rig.keyboard.keys["backspace"]
+        assert len(rig.keyboard.keys) > 2
         rig.ctrl.cleanup(keep_hotkeys=True)
         assert set(rig.keyboard.keys) == {"backspace", "z"}
+        assert rig.keyboard.keys["backspace"] is backspace
+    finally:
+        rig.analyzer.cleanup()
+
+
+def test_an_exit_without_standby_keeps_no_hotkey(monkeypatch):
+    from wingman.state import GameState
+    rig = _z_rig(monkeypatch, GameState.GAME_LOBBY)
+    try:
+        rig.ctrl.cleanup()
+        assert rig.keyboard.keys == {}
     finally:
         rig.analyzer.cleanup()

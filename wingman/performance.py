@@ -63,6 +63,25 @@ def _compute_stats(samples: list) -> dict:
     }
 
 
+def tick_summary(samples: list, interval_s: "float | None") -> "dict | None":
+    """Design 023: the main loop's work time per tick against loop_interval_sec. The tick
+    is the figure most directly tied to the machine; an overrun is a tick that took longer
+    than the interval, so the loop fell behind. None when no tick was recorded."""
+    stats = _compute_stats(samples)
+    if not stats:
+        return None
+    return {
+        "n": stats["n"],
+        "interval_s": interval_s,
+        "mean_s": stats["mean"],
+        "median_s": stats["p50"],
+        "p95_s": stats["p95"],
+        "p99_s": stats["p99"],
+        "max_s": stats["max"],
+        "overruns": sum(1 for s in samples if interval_s is not None and s > interval_s),
+    }
+
+
 def _bucket_pcts(samples: list, buckets: list) -> list:
     n = len(samples)
     if n == 0:
@@ -168,6 +187,20 @@ def _aggregate_folder(folder: Path, version_filter: str | None = None) -> "dict 
     }
 
 
+def _segments_summary(segments: list) -> "dict | None":
+    """ADR 096: the reaction split, so the tick-latency premise is attributable
+    from the archived record rather than only live. None without a reaction."""
+    if not segments:
+        return None
+    out: dict = {"n": len(segments)}
+    names = ("capture_to_pass", "detect", "dispatch")
+    for name, values in zip(names, zip(*segments, strict=True), strict=True):
+        s = _compute_stats(list(values))
+        if s:
+            out[name] = {k: v for k, v in s.items() if k != "max"}
+    return out
+
+
 class PerformanceTracker:
     """Tracks per-crop OCR timing and reaction latency. Thread-safe.
 
@@ -214,6 +247,11 @@ class PerformanceTracker:
 
         self._reaction_segments: list = []   # ADR 096
         self._host: dict = {}                # ADR 095: conditions this ran under
+        self.session_end: "dict | None" = None   # ADR 260: why the session ended
+        self.alarms: "list[dict]" = []           # ADR 262: what it raised an alarm about
+        # Design 023: each tick's work time, from the main loop only, so it needs no lock.
+        self._ticks: list = []
+        self._tick_interval: "float | None" = None
         # Session-level buffers — accumulate until on_session_end()
         self._session_crops: dict   = {c: [] for c in _CROPS}
         self._session_reaction: list = []
@@ -249,6 +287,11 @@ class PerformanceTracker:
                 for c in _CROPS
             }
         return window, marks
+
+    def record_tick(self, seconds: float, interval_s: float) -> None:
+        """Design 023: one main-loop tick's work time. Main thread only."""
+        self._tick_interval = interval_s
+        self._ticks.append(seconds)
 
     def set_host_context(self, **fields) -> None:
         """Merge host conditions into the session record (ADR 095).
@@ -397,18 +440,6 @@ class PerformanceTracker:
             "n": 0, "mean": 0.0, "p50": 0.0, "p95": 0.0, "p99": 0.0, "max": 0.0,
         }
 
-        # ADR 096: the reaction split, so the tick-latency premise is
-        # attributable from the archived record rather than only live.
-        seg_out = None
-        if self._reaction_segments:
-            cols = list(zip(*self._reaction_segments, strict=True))
-            names = ("capture_to_pass", "detect", "dispatch")
-            seg_out = {"n": len(self._reaction_segments)}
-            for name, values in zip(names, cols, strict=True):
-                s = _compute_stats(list(values))
-                if s:
-                    seg_out[name] = {k: v for k, v in s.items() if k != "max"}
-
         data = {
             "version":   self._version,
             "run_id":    run_id,
@@ -418,8 +449,11 @@ class PerformanceTracker:
             "rounds":    rounds,
             "ocr_crops": ocr_out,
             "reaction":  reaction_out,
-            "reaction_segments": seg_out,
+            "reaction_segments": _segments_summary(self._reaction_segments),
             "host": self._host or None,
+            "tick": tick_summary(list(self._ticks), self._tick_interval),   # Design 023
+            "end": self.session_end,
+            "alarms": self.alarms or None,
         }
 
         out_path = out_dir / f"run_{run_id}.json"

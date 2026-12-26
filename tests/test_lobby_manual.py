@@ -1,9 +1,10 @@
-"""SAF-001.5: Enter on the lobby screen hands the operator the lobby; Enter
-again gives it back (operator, 2026-11-30).
+"""SAF-001.5: Enter outside a battle hands the operator the game; Enter again
+gives it back (operator, 2026-11-30).
 
-While it holds, wingman clicks nothing in the lobby but still reads the screen,
+While it holds, wingman clicks and presses nothing but still reads the screen,
 so a match the operator starts moves the FSM on, and a battle that begins is
-the operator's round under SAF-001.4.
+the operator's round under SAF-001.4. Nothing the operator types at the game's
+window ends it but an Enter on its own (operator, 2026-12-25).
 """
 
 import concurrent.futures
@@ -20,10 +21,13 @@ import wingman.controller as controller_module
 from constants import CONFIG_PATH
 from tests.perception_fake import PerceptionFake
 from wingman import analyzer as analyzer_module
+from wingman import input_linux
 from wingman.analyzer import GameStateAnalyzer
 from wingman.controller import Controller
+from wingman.crop_region import CropCoords
 from wingman.keybindings import MANUAL_TAKEOVER_KEY
-from wingman.state import GameEvent, GameState
+from wingman.lobby_manual import ENTER_REPEAT_S, MESSAGE_S, LobbyManual
+from wingman.state import BATTLE_STATES, GameEvent, GameState
 
 ENTER = MANUAL_TAKEOVER_KEY
 MAIN_SRC = pathlib.Path("wingman/main.py").read_text(encoding="utf-8")
@@ -53,7 +57,7 @@ def _ctrl(monkeypatch, state=GameState.GAME_LOBBY, analyzer=None):
 
 def _press_later(ctrl):
     """An Enter well clear of the previous one: a second press, not a repeat."""
-    ctrl._last_lobby_enter_ts -= 1.0
+    ctrl.lobby_manual._last_enter -= 1.0
     return ctrl._handle_maneuver_key_press(ENTER)
 
 
@@ -93,7 +97,7 @@ def test_a_held_enter_toggles_once(monkeypatch):
     long hold is one press however long it lasts."""
     ctrl, _ = _ctrl(monkeypatch)
     now = [100.0]
-    monkeypatch.setattr(controller_module, "time", types.SimpleNamespace(time=lambda: now[0]))
+    ctrl.lobby_manual._clock = lambda: now[0]
     for i in range(25):                       # one second of auto-repeat
         now[0] = 100.0 + i * 0.04
         ctrl._handle_maneuver_key_press(ENTER)
@@ -103,12 +107,12 @@ def test_a_held_enter_toggles_once(monkeypatch):
     assert not ctrl.lobby_manual_active()
 
 
-@pytest.mark.parametrize("state", [GameState.GAME_WAITING, GameState.GAME_STARTING,
-                                   GameState.GAME_STARTING_STALLED])
-def test_enter_on_the_lobby_screen_starts_lobby_manual_in_any_lobby_state(monkeypatch, state):
-    """The game shows the lobby in all of these: GAME_WAITING until CANCEL shows,
-    GAME_STARTING for the six reads ADR 102 takes to see PLAY come back after the
-    operator cancels matchmaking (2026-12-01 05:45:50 and 05:46:09)."""
+@pytest.mark.parametrize("state", sorted(set(GameState) - BATTLE_STATES, key=lambda s: s.name))
+def test_enter_starts_lobby_manual_in_every_state_but_a_battle(monkeypatch, state):
+    """The operator goes by the screen, not by the state wingman takes it for. The lobby
+    shows in GAME_WAITING until CANCEL does, and in GAME_STARTING for the six reads ADR 102
+    takes to see PLAY come back (2026-12-01 05:45:50 and 05:46:09). Enter was ignored on
+    the end-of-round screen three times from 2026-12-17 to 2026-12-25."""
     ctrl, analyzer = _ctrl(monkeypatch, state)
     assert ctrl._handle_maneuver_key_press(ENTER) is True
     assert ctrl.lobby_manual_active()
@@ -457,11 +461,223 @@ def test_main_wires_lobby_manual_to_every_lobby_action():
     loop = MAIN_SRC.index("def _lobby_escape_loop(")
     assert MAIN_SRC.index("if ctrl.lobby_manual_active():", loop) < MAIN_SRC.index(
         "ctrl.press_escape(", loop), "the 45 s ESC must check the hold first"
-    squadron = MAIN_SRC.index("squadron.due()\n")
-    assert MAIN_SRC.index("and not ctrl.lobby_manual_active()):", squadron) < MAIN_SRC.index(
-        "squadron.start(", squadron)
+    errand = MAIN_SRC.index("errands.due()\n")
+    assert MAIN_SRC.index("and not ctrl.lobby_manual_active()):", errand) < MAIN_SRC.index(
+        "errands.start_due(", errand)
     safe = MAIN_SRC.index("_safe = (analyzer.game_state == GameState.GAME_LOBBY")
     assert "and not ctrl.lobby_manual_active())" in MAIN_SRC[safe:safe + 300], \
         "a guard's exit must not end the session under the operator's hands"
     close = MAIN_SRC.index("close_hit = close_recovery.tick(")
     assert "not ctrl.lobby_manual_active()" in MAIN_SRC[close:close + 200]
+    assert "grab_page = _frames_until_held(ctrl, grab_frame)" in MAIN_SRC   # the end screens
+    assert "or cycle.waits_for(ctrl.lobby_manual_active())" in MAIN_SRC     # ADR 202's restart
+
+
+def test_no_click_goes_out_in_lobby_manual_whichever_caller_asks(monkeypatch):
+    """Every caller looks before it clicks, and Enter can come while it looks: a look is a
+    second of OCR on a busy machine."""
+    ctrl, _ = _ctrl(monkeypatch)
+    ctrl._simulate_os_input = True
+    clicked = []
+    monkeypatch.setattr(ctrl, "_record_action_intent",
+                        lambda _kind, **what: clicked.append(what["region_name"]))
+    crop = CropCoords(0.1, 0.1, 0.2, 0.2)
+    ctrl.click_crop(crop, block=True, region_name="PLAY")
+    ctrl.lobby_manual.enter(GameState.GAME_LOBBY)
+    for name in ("PLAY", "click_to_continue", "REVEAL_ALL"):
+        ctrl.click_crop(crop, block=True, region_name=name)
+    assert clicked == ["PLAY"]
+    ctrl.end_lobby_manual("the test")
+    ctrl.click_crop(crop, block=True, region_name="READY")
+    assert clicked == ["PLAY", "READY"]
+
+
+# -- typing in the party chat ---------------------------------------------------------------
+# Enter is also the key that sends a message, and the message's letters are hotkeys.
+
+class _Desk:
+    """A lobby-manual toggle with a clock and a keyboard of its own."""
+
+    def __init__(self):
+        self.now, self.typed_at, self.log = 1000.0, 0.0, []
+        self.toggle = LobbyManual(lambda: self.typed_at, lambda: self.log.append("on"),
+                                  lambda: self.log.append("off"), clock=lambda: self.now)
+
+    def enter(self, after=2.0):
+        self.now += after
+        self.toggle.enter(GameState.GAME_LOBBY)
+        return self.toggle.active()
+
+    def types(self, after=2.0):
+        self.now += after
+        self.typed_at = self.now
+
+
+def test_an_enter_that_sends_a_message_keeps_lobby_manual():
+    desk = _Desk()
+    assert desk.enter()
+    for _message in range(3):
+        desk.types()
+        assert desk.enter(), "it sent a message"
+    assert not desk.enter(), "on its own it ends the hold"
+    assert desk.log == ["on", "off"]
+
+
+def test_the_enter_that_sends_the_first_message_starts_lobby_manual():
+    """Chat is opened with the mouse, so a message is often typed before any Enter. What
+    was typed before the hold says nothing about the Enter that ends it."""
+    desk = _Desk()
+    desk.types()
+    assert desk.enter()
+    assert not desk.enter()
+
+
+def test_text_typed_long_ago_is_no_message_waiting_for_enter():
+    """It was sent with the mouse, or dropped. The next Enter must work the first time."""
+    desk = _Desk()
+    desk.enter()
+    desk.types()
+    assert not desk.enter(after=MESSAGE_S + 1)
+    desk.enter()
+    desk.types()
+    assert desk.enter(after=MESSAGE_S - 1)
+
+
+def test_the_repeats_of_a_held_enter_neither_send_nor_end():
+    desk = _Desk()
+    desk.enter()
+    desk.types()
+    assert desk.enter()
+    for _repeat in range(25):
+        assert desk.enter(after=ENTER_REPEAT_S / 10)
+    assert not desk.enter(after=ENTER_REPEAT_S * 2)
+
+
+@pytest.mark.parametrize("state", sorted(BATTLE_STATES, key=lambda s: s.name) + [None])
+def test_the_toggle_is_not_asked_in_a_battle(state):
+    desk = _Desk()
+    assert desk.toggle.enter(state) is False
+    assert not desk.toggle.active()
+
+
+GAME, DESKTOP = ":3", ":0"
+CTRL_ALT = (1 << 2) | (1 << 3)
+HOTKEYS = ("n", "z", "x", "b", "v", "o", "home", "end", "backspace")
+
+
+class _HotkeyBackend:
+    """The keyboard shim as the listener uses it: `press` is a key the operator presses at
+    a display, through the real delivery rule to the real handler."""
+
+    def __init__(self):
+        self.handlers = {}
+
+    def on_press_key(self, key, callback, suppress=False):
+        self.handlers[key] = callback
+
+    def add_hotkey(self, key, callback):
+        self.handlers[key] = callback
+
+    def press(self, key, display=GAME, state=0):
+        if len(key) == 1 or key == "backspace":
+            input_linux._note_text(display, 1, state, {1})
+        delivered = key in self.handlers and input_linux.should_deliver_hotkey(display, key, state)
+        if delivered:
+            self.handlers[key](input_linux._XKeyEvent(key, False, display, state))
+        return delivered
+
+
+@pytest.fixture
+def lobby(monkeypatch):
+    """A controller in the lobby with its hotkeys registered, on the nested lane."""
+    monkeypatch.setattr(input_linux, "_injection_display", GAME)
+    monkeypatch.setattr(input_linux, "_injected_keys",
+                        {k.lower() for k in controller_module.INJECTABLE_KEYS})
+    ctrl, analyzer = _ctrl(monkeypatch)
+    keys = _HotkeyBackend()
+    monkeypatch.setattr(controller_module, "keyboard_module", keys)
+    ctrl._exit_event = threading.Event()
+    ctrl.register_hotkeys()
+    ctrl.press = keys.press
+    return ctrl
+
+
+def _enter(ctrl):
+    """Enter, a second after everything before it: another press, not the key's repeat."""
+    ctrl.lobby_manual._last_enter -= 1.0
+    for name in input_linux._text_typed_ts:
+        input_linux._text_typed_ts[name] -= 1.0
+    return ctrl.press("enter")
+
+
+def test_the_chat_of_2026_12_25_leaves_the_operator_the_lobby(lobby):
+    """10:50 to 10:54, letter for letter where the log has them. Manual went on and off five
+    times, by an `n` three times and by a sent message twice, and the Backspace at the end
+    cost the operator a restart. Once Enter has turned it on, all of it is typing."""
+    _enter(lobby)                                                     # 10:50:08
+    for typed in ("bb", "v", None, "b", "oo", None, "no", "o", None, "n", "o", None, "n",
+                  "b", "oooooo", "n", None, "n", "o", "v", "o", None, "ob", "ov", "o", None,
+                  "n", "o"):
+        if typed is None:
+            _enter(lobby)
+        else:
+            assert not any(lobby.press(key) for key in typed), typed
+        assert lobby.lobby_manual_active()
+    assert not lobby.press("backspace")                               # 10:54:41
+    assert not lobby._exit_event.is_set() and not lobby.operator_stop_requested()
+    assert not lobby.finish_round_requested()
+    _enter(lobby)                                                     # sends what was typed
+    assert lobby.lobby_manual_active()
+    _enter(lobby)
+    assert not lobby.lobby_manual_active(), "Enter on its own gives the lobby back"
+
+
+@pytest.mark.parametrize("key", HOTKEYS)
+def test_no_other_key_at_the_game_answers_in_lobby_manual(lobby, key):
+    assert input_linux.should_deliver_hotkey(GAME, key, 0), "the control: without the hold"
+    _enter(lobby)
+    assert not input_linux.should_deliver_hotkey(GAME, key, 0)
+    _enter(lobby)
+    assert input_linux.should_deliver_hotkey(GAME, key, 0)
+
+
+@pytest.mark.parametrize("key", HOTKEYS)
+def test_ctrl_alt_still_reaches_every_hotkey_in_lobby_manual(lobby, key):
+    """From the desktop as ever, and at the game's window too: nobody types with it."""
+    _enter(lobby)
+    for display in (GAME, DESKTOP):
+        assert input_linux.should_deliver_hotkey(display, key, CTRL_ALT)
+    assert not input_linux.should_deliver_hotkey(DESKTOP, key, 0)
+
+
+@pytest.mark.parametrize("key", ["enter", "up", "down", "left", "right"])
+def test_the_takeover_keys_answer_in_lobby_manual(lobby, key):
+    """SAF-001: a key that takes the aircraft is never filtered."""
+    _enter(lobby)
+    assert input_linux.should_deliver_hotkey(GAME, key, 0)
+
+
+def test_the_on_screen_lane_keeps_the_same_rule(lobby, monkeypatch):
+    """make r NESTED=0: one display, and the chat is typed on it."""
+    monkeypatch.setattr(input_linux, "_injection_display", None)
+    assert input_linux.should_deliver_hotkey(DESKTOP, "n", 0)
+    _enter(lobby)
+    assert not input_linux.should_deliver_hotkey(DESKTOP, "n", 0)
+    assert input_linux.should_deliver_hotkey(DESKTOP, "enter", 0)
+
+
+def test_once_wingman_has_stopped_backspace_closes_the_game_again(lobby):
+    """ADR 169: in standby a bare Backspace or 'z' closes everything. ctrl+alt+Backspace
+    pressed in lobby manual leads there with the hold still on."""
+    _enter(lobby)
+    assert lobby.press("backspace", state=CTRL_ALT)
+    assert lobby.operator_stop_requested()
+    lobby._last_exit_press = 0.0              # a second press, not the key's repeat
+    assert lobby.press("backspace") and lobby._close_all_event.is_set()
+
+
+def test_a_failing_predicate_leaves_the_hotkeys_working():
+    def _boom():
+        raise RuntimeError("boom")
+    input_linux.set_lobby_manual(_boom, ("enter",))
+    assert input_linux.should_deliver_hotkey(GAME, "n", 0)

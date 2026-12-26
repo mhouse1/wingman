@@ -74,6 +74,9 @@ One full match cycle:
 Manual takeover is always available: press **Enter** at the game window, from
 the Good Luck countdown on (see Runtime Hotkeys). It holds until the round ends
 or you press **`Home`** ([ADR 212](docs/adr/212-the-mission-start-key-moves-from-u-to-home.md)), and the next round starts under wingman.
+Outside a battle **Enter** hands you the game until you press it again
+([SAF-001.5](docs/requirements/001-safety.md)): wingman clicks and presses nothing, and you can use the menus
+and the party chat.
 
 ### Current Capabilities
 
@@ -160,6 +163,13 @@ uv sync --all-groups
 make r      # launches MetalStorm (Linux) and runs Wingman; logs to wingman.log
 ```
 
+On GNOME, `make install-launchers` adds Wingman R, R1, R2, R3, and R4 launchers to
+the applications menu and desktop, and pins them to the dash. They run the
+corresponding `make r` targets; only one Wingman instance may run at a time,
+and launching another icon while one is active is refused before it can start
+another game. The launchers run without a terminal.
+Remove the launchers with `make uninstall-launchers`.
+
 The game runs on its own nested display, so you can keep using the computer.
 Press Enter in the game window to fly it yourself; `ctrl+alt+z` finishes the
 round and exits. Every key is under [Runtime Hotkeys](#runtime-hotkeys).
@@ -179,19 +189,26 @@ on your own display, and work bare when the nested game window has focus. See [A
 
 | Key | Action |
 |-----|--------|
-| `enter` | **Manual takeover** — wingman releases every control instantly; only flare deployment continues |
+| `enter` | **Manual takeover** in a battle — wingman releases every control instantly; only flare deployment continues. Outside a battle, **lobby manual** until `enter` again — see below |
 | `home` | Start the mission for the jet on record (`mission.default_mission` when it has no profile) — and, while in manual, hand control back to wingman. Was `u` until [ADR 212](docs/adr/212-the-mission-start-key-moves-from-u-to-home.md) |
 | `o` | Start ACS_MISSION, taking the aircraft from a running mission |
 | `n` | Activate unattended mode (also auto-enabled from config) |
 | `end` | Cancel active mission |
 | `i` / `j` / `k` / `l` | Manual takeover **from your own display** (needs `ctrl+alt` on the nested lane) — see below |
 | arrow keys | Manual takeover, at the game window or your own display |
-| `x` | Toggle weapon loop |
+| `x` | Toggle weapon loop (battle only) |
 | `p` | Manual padlock cooldown trigger |
 | `v` | Save debug screenshot with crop overlays |
 | `b` | Inject simulated respawn OCR result (testing) |
 | `backspace` | Stop wingman, leaving MetalStorm up for manual flight; press again to close everything |
 | `z` | Finish the round, then exit and close MetalStorm |
+
+**Lobby manual.** Press `enter` outside a battle and the game is yours until you
+press it again ([SAF-001.5](docs/requirements/001-safety.md)). Wingman clicks and presses nothing, but still reads the
+screen, and a battle you start is yours to fly. You can type in the party chat: at the game window no
+key but `enter` and the arrow keys is a hotkey, so `z` and `backspace` there need
+`ctrl+alt`. An `enter` that sends a message keeps lobby manual on; `enter` on its
+own ends it. Press `enter` before you type, because until then each letter is still a hotkey.
 
 **Missions.** The jet picks the mission ([ADR 171](docs/adr/171-the-jet-picks-the-mission-and-j20-comes-back-from-a-rearm.md)): the name on the lobby label is matched against
 `jet_profile.profiles`, and any other jet flies `mission.default_mission` in
@@ -249,6 +266,7 @@ make calibrate
 make calibrate-crop CROP=respawn
 make add-crops
 make screenshot                  # snipping tool: drag a region anywhere on screen; Enter captures, Backspace exits
+make show                        # open the newest `v` screenshot in VS Code; N=3 opens the last three
 ```
 
 Calibration references come from the same gate-corpus screenshots the test
@@ -311,6 +329,54 @@ More views: [thirty days, with wingman by jet](docs/images/dashboard_2.png)
 ([ADR 167](docs/adr/167-read-each-rounds-jet-from-the-lobby.md)) · [the resource
 trail](docs/images/dashboard_3.png): memory, threads, open files and OCR time
 per session ([Performance 008](docs/performance/008-long-session-memory-leak-and-ocr-degradation.md)).
+
+### Fleet peers
+
+A second machine's sessions reach the same dashboard through the fleet link
+([Design 023](docs/hldd/023-fleet-link-veda-and-impulse-hldd.md)). Each peer copies its finished
+files to an outbox, and veda pulls them over SSH with a key that can read only that outbox. The
+**Host** box picks whose rows the panels show, veda by default, and the Fleet panels compare the
+hosts. veda also pushes the tree it flies to each peer, which switches to it at its own next
+session start. The terrain service then runs wherever its map data is
+([ADR 249](docs/adr/249-the-terrain-service-runs-wherever-its-map-data-is.md)). Each host writes
+its own session figures into its run file, and veda compares the hosts from those
+([ADR 252](docs/adr/252-each-host-reports-its-own-session-figures-and-veda-compares-them.md)).
+
+```bash
+make fleet-check     # veda: each peer resolves, answers, keys, clock, release and tree
+make fleet-pull      # veda: pull each peer's finished files, then ingest
+make fleet-status    # veda: each peer's last pull, latest session and parity
+make fleet-deploy    # veda: push the working tree and its data now (HOST=<peer> for one)
+make fleet-backfill  # a peer, once: copy its history to the outbox
+```
+
+The fleet is off unless `fleet.enabled` is set in each machine's `wingman/config.local.yaml`.
+Design 023's operator setup lists the steps.
+
+Two machines can also fly as one party
+([ADR 256](docs/adr/256-each-teams-leader-invites-its-member-from-each-solo-lobby.md)). A team is
+a leader account and a member account, for example `make r` on veda with `make r3` on a peer.
+From each solo lobby the leader invites the member from the game's INVITE PLAYERS page. The
+member holds PLAY until the invite arrives and accepts it. No other invite is taken: the
+leader rejects every one, and the member accepts only the one whose dialog names its leader.
+Neither clicks PLAY alone: a party's
+lobby shows READY, and PLAY is held for as long as it shows. Both turn their own ALLOW PARTY
+INVITES FROM to ALL PLAYERS on that page, the member on a visit of its own from its first
+lobby. The roster, the accounts' in-game
+names and `teams.enabled` go in each machine's `wingman/config.local.yaml`. None ship.
+
+After a team session, `make team-report` on veda pairs the two seats' rounds and compares the
+seats, the sessions and each seat's flying outside a party
+([ADR 258](docs/adr/258-each-round-records-its-team-seat-and-party-and-a-report-pairs-the-seats.md)).
+The score dashboard ranks the teams against each other
+([ADR 259](docs/adr/259-the-dashboard-ranks-the-teams-by-the-score-of-the-rounds-they-flew-together.md)),
+and shows whether deaths, crashes, stalls or flights out of the arena have become more common
+([ADR 265](docs/adr/265-the-dashboard-shows-what-got-worse.md)).
+`make alpha`, `make bravo` and `make charlie` each start a team from one machine. The member
+starts on the fleet peer and the leader runs in the foreground here. None starts while a session
+is running on either machine. An account can sit in more than one team: these commands tell each
+session its team in `WINGMAN_TEAM`. A plain `make r` to `make r4` flies solo and invites nobody,
+whatever the roster says.
 
 ---
 
@@ -454,6 +520,7 @@ Roadmap: [`docs/PROJECT_AI_ROADMAP.md`](docs/PROJECT_AI_ROADMAP.md) · Architect
 | [`docs/hldd/021-gun-aim-on-the-lead-ring-hldd.md`](docs/hldd/021-gun-aim-on-the-lead-ring-hldd.md) | Gun aim on the lead ring: finding the ring, firing while the crosshair is on it, steering onto it |
 | [`docs/hldd/022-reinforcement-learning-over-wingmans-choices-hldd.md`](docs/hldd/022-reinforcement-learning-over-wingmans-choices-hldd.md) | Reinforcement learning over wingman's choices: Thompson sampling for the per-round trials |
 | [`docs/hldd/018-score-per-round-in-grafana-hldd.md`](docs/hldd/018-score-per-round-in-grafana-hldd.md) | The Grafana dashboard: score per round, squadron rank and trophies, wingman by jet, and the resource trail |
+| [`docs/hldd/023-fleet-link-veda-and-impulse-hldd.md`](docs/hldd/023-fleet-link-veda-and-impulse-hldd.md) | Fleet link: Impulse's sessions on VEDA's dashboard and the VEDA-or-Impulse comparison first, then a live link for squadron coordination ([Design 004](docs/hldd/004-strike-package-bravo-hldd.md), [Design 002](docs/hldd/002-alpha-strike-hldd.md)) |
 | [`docs/hldd/009-nested-display-isolation-hldd.md`](docs/hldd/009-nested-display-isolation-hldd.md) | Nested display lane: the four `DISPLAY` consumers and the takeover-key listener |
 | [`docs/hldd/008-gpu-accelerated-realtime-wingman-hldd.md`](docs/hldd/008-gpu-accelerated-realtime-wingman-hldd.md) | **A GPU-accelerated real-time profile** — batched GPU OCR, per-frame missile detection, and what must not regress. Design only; the CPU path stays the default |
 

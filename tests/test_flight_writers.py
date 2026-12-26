@@ -17,6 +17,8 @@ import threading
 import time
 import types
 
+import pytest
+
 import wingman.controller as controller_module
 from wingman.analyzer import GameState
 from wingman.controller import Controller
@@ -26,6 +28,8 @@ from wingman.controller_config import ControllerConfig
 _EXEMPT = {
     "_execute_key_press": "a bounded tap of hold_seconds that ends on _mission_cancel, "
                           "and refuses non-flare keys in GAME_BATTLE_MANUAL at entry",
+    "execute_key_press": "the input layer's bounded tap, behind Controller._execute_key_press "
+                         "(Code Review 023 R1); the same reason",
     "padlock_target_switch": "two padlock taps through _execute_key_press",
     "click_grid_region": "a mouse click, not flight input",
     "click_crop": "a mouse click, not flight input",
@@ -34,6 +38,10 @@ _EXEMPT = {
     "_on_auto_mission_hotkey": "the 'n' key's screen read (_scan_for_lobby_button): "
                                "OCR for at most LOBBY_KEY_SCAN_S, ends on the exit "
                                "event, presses no key and clicks nothing itself",
+    "_tap_emote": "ADR 245's 'Moving to' emote: holds '1', no flight key, for hold_s "
+                  "(at most 1 s), then saves one picture; ends by itself, its press is "
+                  "vetoed in a takeover, and takeover and cleanup release '1' as an "
+                  "INJECTABLE_KEY",
 }
 
 
@@ -48,7 +56,8 @@ def _real_ctrl(monkeypatch, state=GameState.GAME_BATTLE):
 
 
 # The hotkey handlers start mission threads for the controller (CR-018-13).
-_SCANNED = ("wingman/controller.py", "wingman/hotkeys.py")
+# Code Review 023 R1: and the input layer, whose tap runs on its own thread.
+_SCANNED = ("wingman/controller.py", "wingman/hotkeys.py", "wingman/input_layer.py")
 
 
 def _hold_tactic_attrs(tree):
@@ -179,3 +188,107 @@ def test_a_thread_that_ignores_its_stop_cannot_hang_shutdown(monkeypatch, caplog
         assert "spawn guard thread still running after its stop" in caplog.text
     finally:
         release.set()
+
+
+# --- ADR 261: the release that ends a session (SAF-007) ------------------------------
+
+class _Keyboard:
+    """Records the keys sent to it; what is down is what outlives the process."""
+
+    def __init__(self):
+        self.down, self.sent = set(), []
+
+    def press(self, key):
+        self.sent.append(("press", key))
+        self.down.add(key)
+
+    def release(self, key):
+        self.sent.append(("release", key))
+        self.down.discard(key)
+
+    def unhook_all(self):
+        self.sent.append(("unhook", None))
+
+
+def _live_ctrl(monkeypatch):
+    """A controller that sends its keys, to a keyboard that only records them."""
+    ctrl = _real_ctrl(monkeypatch)
+    keyboard = _Keyboard()
+    monkeypatch.setattr(controller_module, "keyboard_module", keyboard)
+    ctrl._simulate_os_input = False
+    return ctrl, keyboard
+
+
+def _press(key="k", owner="test"):
+    return controller_module._actuator.press(key, owner, focus_gate=False)
+
+
+def test_the_release_covers_every_key_and_refuses_the_next_press(monkeypatch, caplog):
+    """A thread that outlives its stop could put a key back down behind the release, and
+    XTest key state lives in the X server: nothing would lift it again."""
+    caplog.set_level(logging.INFO)
+    ctrl, keyboard = _live_ctrl(monkeypatch)
+    assert _press() and keyboard.down == {"k"}
+    ctrl.release_every_key("cleanup")
+    assert not keyboard.down
+    released = {key for what, key in keyboard.sent if what == "release"}
+    assert released == set(controller_module.INJECTABLE_KEYS)
+    assert "all injectable keys released (cleanup)" in caplog.text
+    assert not _press() and not keyboard.down, "a writer that outlived its stop pressed again"
+    assert "wingman is stopping (cleanup)" in caplog.text
+
+
+def test_a_simulated_session_sends_no_release(monkeypatch):
+    ctrl, keyboard = _live_ctrl(monkeypatch)
+    ctrl._simulate_os_input = True
+    ctrl.release_every_key("cleanup")
+    assert keyboard.sent == []
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt(), RuntimeError("join")],
+                         ids=["ctrl-c", "error"])
+def test_nothing_in_the_wait_for_the_writers_can_skip_the_release(monkeypatch, error):
+    """The wait can take _WRITER_JOIN_BUDGET_S, time enough for an impatient second Ctrl-C."""
+    ctrl, keyboard = _live_ctrl(monkeypatch)
+    _press()
+
+    def interrupted(_budget_s):
+        raise error
+
+    monkeypatch.setattr(ctrl, "_join_flight_writers", interrupted)
+    with pytest.raises(type(error)):
+        ctrl.cleanup()
+    assert not keyboard.down
+
+
+def test_the_keys_are_up_before_anything_else_cleanup_does(monkeypatch):
+    """The readers' stops and the summaries follow it, and none of them can skip the rest:
+    the lines for the chase used to run bare, between the wait and the release."""
+    ctrl, keyboard = _live_ctrl(monkeypatch)
+    _press()
+    seen = []
+
+    class _Reader:
+        def __init__(self, name):
+            self.name = name
+
+        def stop(self, timeout):
+            seen.append((self.name, set(keyboard.down)))
+            raise RuntimeError(f"{self.name} is wedged")
+
+    ctrl._path_perception = _Reader("clear path")
+    ctrl._target_range = _Reader("target range")
+    ctrl._depth_perception = _Reader("depth view")
+    monkeypatch.setattr(type(ctrl._target_lead), "summary_lines",
+                        lambda _self: 1 / 0)
+    ctrl.cleanup()
+    assert seen == [("clear path", set()), ("target range", set()), ("depth view", set())]
+    assert keyboard.sent[-1] == ("unhook", None), "the hooks go last"
+
+
+def test_what_the_operator_holds_is_asked_in_one_place(monkeypatch):
+    """The loops that must not steer, and a session that ends on a failure (ADR 260)."""
+    ctrl = _real_ctrl(monkeypatch)
+    assert ctrl.operator_holds() is None and ctrl._airframe_handed_back() is None
+    ctrl._analyzer.game_state = GameState.GAME_BATTLE_MANUAL
+    assert ctrl.operator_holds() and ctrl._airframe_handed_back() == ctrl.operator_holds()

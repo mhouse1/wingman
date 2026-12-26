@@ -57,13 +57,19 @@ _MIN_TOTAL_HEIGHT = 0.022
 _TOTAL_MAX_TOP = 0.06
 _TOTAL_MAX_LEFT = 0.10
 _LINE_LEFT = (-0.02, 0.12)   # a line's left edge, from the total's
-_LINE_GAP = 0.025            # the most space between a line and the one above it
+# The most space between a line and the one above it. A bonus line carries a
+# medal icon, so a kill's stack is looser: Avenger, Revenge and DESTROYED started
+# 0.053-0.055 apart, 0.031-0.034 between one line's bottom and the next one's
+# top, while the HUD's fuel line came 0.045 or more under the last line
+# (2026-12-13 15:11 and 14:59).
+_LINE_GAP = 0.04
 LABELS = ("DESTROYED", "CAPTURED", "HOLDING", "DEFENDED", "ASSIST")
 # Bonus lines the game stacks over a kill's DESTROYED (2026-12-13 08:04): each
 # means a kill. Matched on their letters, spaces dropped. A line with a word that
 # reads KILL is one too: KILL STREAK x2, Double Kill, Triple Kill, Priority Kill
-# (2026-12-13 08:42-08:46, read as Iouble KKill).
-KILL_BONUSES = ("KILLSTREAK", "FIRSTBLOOD", "REVENGE", "SAVIOR")
+# (2026-12-13 08:42-08:46, read as Iouble KKill). Avenger came over Revenge and
+# DESTROYED (2026-12-13 15:11).
+KILL_BONUSES = ("KILLSTREAK", "FIRSTBLOOD", "REVENGE", "SAVIOR", "AVENGER")
 _MIN_CONF = 0.3
 # A line's own floor is lower: it must also sit under a total, in line with it.
 # A kill line with a red name over mist read at 0.10 (2026-12-13 09:04); junk
@@ -109,15 +115,26 @@ def is_kill_bonus(text: str) -> bool:
                for b in KILL_BONUSES)
 
 
+def is_assist(text: str) -> bool:
+    """True when a line has a word that reads ASSIST: ASSIST, Suppression Assist
+    (2026-12-13), read as Syppression Assista or SuppressioniASsist."""
+    words = re.findall(r"[A-Z]+", (text or "").upper())
+    return any("ASSIST" in w or difflib.SequenceMatcher(None, w, "ASSIST").ratio() >= 0.8
+               for w in words)
+
+
 def stack_kind(label: str) -> str:
     """The event a popup's stack of lines (``label``, lines joined by `` | ``)
     stands for: DESTROYED when any line is DESTROYED or a kill bonus, else the
-    first line's objective or ASSIST, else ""."""
+    first line's objective, else ASSIST when a line reads it, else ""."""
     lines = [line for line in (label or "").split(" | ") if line]
     kinds = [label_kind(line) for line in lines]
     if "DESTROYED" in kinds or any(is_kill_bonus(line) for line in lines):
         return "DESTROYED"
-    return next((k for k in kinds if k), "")
+    kind = next((k for k in kinds if k), "")
+    if not kind and any(is_assist(line) for line in lines):
+        return "ASSIST"
+    return kind
 
 
 def parse_popup(items, frame_w: float = 1.0, frame_h: float = 1.0) -> "tuple[int | None, str]":
@@ -147,7 +164,9 @@ def parse_popup(items, frame_w: float = 1.0, frame_h: float = 1.0) -> "tuple[int
     found = max(totals, key=lambda r: r[1] - r[0])
     top, edge, left, text, _conf = found
     lines = []
-    for r in sorted((r for r in rows if r is not found and r[0] > top), key=lambda r: r[0]):
+    # Below the total's middle: a misread plus beside it ("7" next to "110") is not a line.
+    middle = (top + edge) / 2
+    for r in sorted((r for r in rows if r is not found and r[0] > middle), key=lambda r: r[0]):
         if r[0] > edge + _LINE_GAP:
             break
         if _LINE_LEFT[0] <= r[2] - left <= _LINE_LEFT[1]:

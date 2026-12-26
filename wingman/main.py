@@ -4,8 +4,6 @@ import sys
 import yaml
 import time
 import warnings
-import contextlib
-import faulthandler
 import logging
 import threading
 import socket
@@ -28,14 +26,14 @@ from .capture import Capture
 from .config_schema import assert_valid_config, schema_default
 from .icon_steering import IconSteeringConfig
 from .controller_config import ControllerConfig
-from .controller import Controller, REGION_CLICK_TO_CONTINUE, set_focus_guard
+from .controller import Controller, REGION_CLICK_TO_CONTINUE, flight_keys_held, set_focus_guard
 from .close_button import GenericCloseRecovery, click_region
 from .crop_region import CropCoords
 from .analyzer import GameStateAnalyzer, LOBBY_BUTTONS, POPUP_DISMISS_STATES
 from .state import GameState, GameEvent, BATTLE_STATES
 from .config_local import (local_path as local_config_path, merge as merge_config,
                            overlay_keys, read_overlay)
-from .suppressed import log_suppressed, suppressed_counts
+from .suppressed import log_suppressed
 from .transition_queue import TransitionQueue
 from .starting_backstop import StartingBackstop
 from .hud import HudRenderer
@@ -43,13 +41,13 @@ from .clear_path import PathPerception
 from .depth_view import DepthPerception
 from .kill_card import KillCardReader, read_card
 from .fast_pullout import start_fast_pullout
+from .flight_state import relay_fixes, start_flight_state
 from .warning_agreement import WarningAgreement
 from .agreement_trial import AgreementTrial
 from .terrain_loom import TerrainLoom
 from .golden_follow import GoldenFollower
 from .known_air import TerrainEscape
 from .overhang_way_out import OverhangWayOut
-from .score_ingest import ingest_scores
 from .golden_path import GoldenPaths
 from .terrain_service import TerrainService
 from .mission_stats import MissionStatsTracker
@@ -61,10 +59,13 @@ from .takeover_record import start_takeover_recorder
 from .score_popup import start_score_popup
 from . import jet_name
 from .jet_name import JetRecheck, read_jet
-from . import squadron_ranking
-from .squadron_ranking import Navigation as SquadronNavigation, SquadronRanking
+from . import lobby_errands                   # ADR 166, ADR 256
+from . import teams                           # ADR 256
 from .performance import PerformanceTracker
 from .resource_monitor import ResourceSampler, read_loadavg
+from . import session_end                      # ADR 260
+from . import shutdown                         # ADR 261
+from . import machine_card                     # Design 023
 from .game_stats import GameStatsWatcher
 from .heap_census import HeapCensus
 from .eject_stuck_detector import EjectStuckDetector
@@ -73,8 +74,8 @@ from .focus_guard import FocusGuard, config_for_display
 from .host_mode import log_host_mode
 from .keybindings import FINISH_ROUND_THEN_EXIT
 from . import session_cycle
-from .game_shutdown import (GamePresenceWatch, close_game,
-                            close_nested_display, find_game_pids)
+from .game_shutdown import GamePresenceWatch
+from .wing_sweep import WingSweepHandler
 from .tick_handlers import (
     AmmoEventsHandler,
     BehaviorTreeHandler,
@@ -131,11 +132,33 @@ def load_config(path, *, validate: bool = True, local_overlay: bool = False):
     return cfg
 
 
-def _terrain_service_config(cfg, hostname):
+def _terrain_service_config(cfg, repo_root=Path(".")):
+    """The terrain service's config, off where none of its maps' data is on disk.
+
+    ADR 249 (Design 023 Phase 1b): the service runs wherever its map data is. It ran only
+    on VEDA because only VEDA had the data; the fleet deploy now carries it to the peers."""
     service_cfg = dict(cfg or {})
-    if hostname != "veda":
+    if not machine_card.terrain_maps({"terrain_service": service_cfg}, Path(repo_root)):
         service_cfg["enabled"] = False
     return service_cfg
+
+
+def _record_machine_card(cfg, tracker, overlay, nested_size) -> None:
+    """Design 023: the machine card, in the run file in full and in the log by its hash only.
+    Log lines get quoted into tracked documents, and the card describes the operator's
+    machine."""
+    logger = logging.getLogger("wingman")
+    try:
+        card = machine_card.collect(
+            cfg, Path.cwd(), overlay_keys=overlay_keys(overlay) if overlay else [],
+            fleet_name=(cfg.get("fleet") or {}).get("name"),
+            display_host=machine_card.display_host(),
+            display_game=str(nested_size) if nested_size else None,
+            ocr_device=machine_card.ocr_device(cfg))
+        tracker.set_host_context(**{k: v for k, v in card.items() if k != "hostname"})
+        logger.info(machine_card.log_line(card))
+    except Exception as e:
+        logger.debug("Design 023: machine card unavailable: %s", e)
 
 
 def _learned_share(section, tag: str, share: float) -> float:
@@ -293,25 +316,6 @@ def _look_for_the_panel(read_performance, frame, page, save_frame, stamp, logger
 SQUADRON_PLAY_SEEN_S = 3.0
 
 
-def _squadron_ranking(cfg, analyzer, live: bool, logger) -> SquadronRanking:
-    """ADR 166's schedule: on when the config says so, in a live run, with every
-    crop the navigation uses calibrated; otherwise one that is never due."""
-    section = cfg.get("squadron_ranking") or {}
-    enabled = bool(section.get("enabled", schema_default("squadron_ranking.enabled")))
-    missing = [c for c in squadron_ranking.CROPS if c not in analyzer.crops]
-    if enabled and missing:
-        logger.warning("SQUADRON RANKING: off — crops not calibrated: %s", ", ".join(missing))
-    schedule = SquadronRanking(enabled and live and not missing, str(section.get(
-        "queue_at", schema_default("squadron_ranking.queue_at"))),
-        last_read_file=squadron_ranking.LAST_READ_FILE)
-    if schedule.due():
-        logger.info("SQUADRON RANKING: today's reading is still owed; the first lobby "
-                    "takes it (ADR 170)")
-    elif schedule.enabled:
-        logger.info("SQUADRON RANKING: next reading queues at %s (ADR 166)", schedule.next_queue)
-    return schedule
-
-
 def _save_jet_frame(frame, name: str) -> bool:
     return save_round_frame(jet_name.CAPTURE_DIR, frame, name)
 
@@ -333,37 +337,6 @@ def _note_jet(read, frame, logger, record, save_frame, stamp=None) -> None:
         save_frame(read.band, f"{stamp}_{jet_name.file_stem(name)}")
     else:
         save_frame(frame, f"{stamp}_unread")
-
-
-def _save_squadron_frame(frame, name: str) -> bool:
-    return save_round_frame(squadron_ranking.CAPTURE_DIR, frame, name)
-
-
-def _note_squadron_ranking(reading, why: str, navigation, logger, record, save_frame,
-                           stamp=None) -> None:
-    """Log and book one navigation's answer (ADR 166), and keep its frame: the
-    one read, or the last one seen when it gave up."""
-    stamp = stamp or time.strftime("%Y%m%d_%H%M%S")
-    if reading is not None:
-        logger.info("\033[93m🏆 SQUADRON RANKING: rank %d, trophies %s\033[0m",
-                    reading.rank, f"{reading.trophies:,}")
-        record(reading, time.time())
-    else:
-        logger.warning("SQUADRON RANKING: not read — %s%s", why, "".join(
-            f"; {squadron_ranking.describe(row)}" for _frame, row in navigation.reads[-2:]))
-    if "NOT back in the lobby" in why:
-        logger.warning("SQUADRON RANKING: not back in the lobby after the leaderboard — "
-                       "the lobby's own recovery takes over (ADR 166)")
-    if not save_frame:
-        return
-    if reading is not None:
-        frame = navigation.reads[-1][0]
-        name = f"{stamp}_read-{reading.rank}-{reading.trophies}"
-    else:
-        frame = navigation.last_frame
-        name = f"{stamp}_unread"
-    if frame is not None:
-        save_frame(frame, name)
 
 
 class _PanelReading:
@@ -548,6 +521,15 @@ def _watch_for_the_lobby(ctrl, analyzer, logger, grab_frame, sleep_fn, clock,
         sleep_fn(LOBBY_POLL_S)
 
 
+def _frames_until_held(ctrl, grab_frame):
+    """`grab_frame` for the end-of-round clicks: no frame once the operator holds the
+    game (SAF-001.5). Without one the click-through stops and takes the state to
+    GAME_LOBBY, where lobby manual reads the screen and leaves the clicks to them."""
+    def grab():
+        return None if grab_frame is None or ctrl.lobby_manual_active() else grab_frame()
+    return grab
+
+
 def _click_through_game_end(ctrl, analyzer, logger, settle_seconds: float = 0.8,
                             sleep_fn=time.sleep, on_complete=None, grab_frame=None,
                             read_performance=None, on_performance=None, save_frame=None,
@@ -559,7 +541,8 @@ def _click_through_game_end(ctrl, analyzer, logger, settle_seconds: float = 0.8,
     first, the prompt is re-read on a fresh frame from `grab_frame`. A miss is
     read again `PROMPT_RECHECK_S` later, and the pages are done only after two
     misses in a row (ADR 209). Without a frame nothing can be re-read, so only
-    the first click goes out.
+    the first click goes out. Enter, which hands the operator the screens, stops
+    the frames (`_frames_until_held`), but not those the panel is read from.
 
     Then the screen is watched until it shows the lobby (ADR 209,
     `_watch_for_the_lobby`): CONTINUE and a returning prompt are clicked there.
@@ -590,9 +573,10 @@ def _click_through_game_end(ctrl, analyzer, logger, settle_seconds: float = 0.8,
     later_pages = []
     settle_left = settle_seconds
     stamp = time.strftime("%Y%m%d_%H%M%S")
+    grab_page = _frames_until_held(ctrl, grab_frame)
     while clicks < GAME_END_MAX_CLICKS:
         if clicks:
-            frame = grab_frame() if grab_frame is not None else None
+            frame = grab_page()
             if (frame is not None and panel is not None and clicks >= 2
                     and not panel.known_read()):
                 later_pages.append((clicks, frame))
@@ -600,7 +584,7 @@ def _click_through_game_end(ctrl, analyzer, logger, settle_seconds: float = 0.8,
                 break
             if not analyzer.scan_region_for_click_to(frame):
                 sleep_fn(PROMPT_RECHECK_S)
-                frame = grab_frame()
+                frame = grab_page()
                 if frame is None or not analyzer.scan_region_for_click_to(frame):
                     settle_left = max(0.0, settle_seconds - PROMPT_RECHECK_S)
                     break
@@ -626,7 +610,7 @@ def _click_through_game_end(ctrl, analyzer, logger, settle_seconds: float = 0.8,
     sleep_fn(settle_left)
     lobby_frame = None
     if grab_frame is not None:
-        lobby_frame = _watch_for_the_lobby(ctrl, analyzer, logger, grab_frame, sleep_fn, clock,
+        lobby_frame = _watch_for_the_lobby(ctrl, analyzer, logger, grab_page, sleep_fn, clock,
                                            GAME_END_MAX_CLICKS - clicks, save_end_screen, stamp)
     if panel is not None:
         panel.wait_for_booking(PANEL_BOOK_WAIT_S)
@@ -934,159 +918,39 @@ def _claim_single_instance(name: str = "wingman-main") -> "socket.socket | None"
     return sock
 
 
-def _rss_mb() -> float:
-    """Resident set size in MB, or 0.0 if unavailable. Never raises."""
-    try:
-        with open("/proc/self/status", "r", encoding="utf-8") as fh:
-            for line in fh:
-                if line.startswith("VmRSS:"):
-                    return int(line.split()[1]) / 1024.0
-    except Exception:
-        pass
-    return 0.0
+def _write_json(path: str, what: str, data: dict) -> None:
+    """A run's own output file, with the time it was written."""
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps({"generated_at": time.time(), **data}, indent=2),
+                   encoding="utf-8")
+    logging.getLogger(__name__).info("%s saved to %s", what, out)
 
 
-SHUTDOWN_WATCHDOG_S = 90.0
-# 2x the rough worst-case a single tick can legitimately cost under
-# starvation, not just "much less than 90s" — analyzer.py's per-tick lock
-# acquires (background_ocr 5.0s; ammo/fuel/telemetry/health at 1.0s each) sum
-# to roughly 9s in a pathological single tick, and this watchdog must not
-# force-exit a merely-slow-but-healthy tick before it ever reaches the
-# exit_requested check. Found during code review of the first cut (10.0s,
-# no headroom above that ~9s figure) — see ADR 121's 2026-09-11 addendum.
-SIGNAL_ACK_WATCHDOG_S = 20.0
+def _replay_outputs(args, ctrl, assertions) -> tuple:
+    """A replay's two files, as shutdown steps: what it pressed, and what it asserted."""
+    run = {"replay_config": args.replay_config, "replay_path": args.replay_path}
+    return (
+        ("replay intents", lambda: _write_json(
+            args.replay_intents_output, "Replay action intents",
+            {**run, "action_intents": ctrl.get_action_intents()})),
+        ("replay assertions", lambda: _write_json(
+            args.replay_assertions_output, "Replay assertions",
+            {**run, "assertions": assertions.to_dict() if assertions is not None else None})),
+    )
 
 
-def _dump_stacks_and_force_exit(banner: str) -> None:
-    """Shared tail for both watchdogs below: log, dump every thread to the
-    log FILE (not just stderr — an unattended soak has no terminal), then
-    os._exit(2). ADR 121 D2/D3: the dump is the only record of where a hang
-    stuck, and os._exit (not sys.exit) is deliberate — normal shutdown is by
-    definition not happening, so anything that runs atexit handlers or joins
-    threads would stick in the same place this is guarding against.
-    """
-    _log = logging.getLogger(__name__)
-    try:
-        _log.error(banner)
-        for h in list(_log.handlers) + list(logging.getLogger().handlers):
-            with contextlib.suppress(Exception):
-                h.flush()
-        for h in logging.getLogger().handlers:
-            stream = getattr(h, "stream", None)
-            if stream is not None and not stream.closed:
-                with contextlib.suppress(Exception):
-                    faulthandler.dump_traceback(file=stream, all_threads=True)
-                    stream.flush()
-    finally:
-        os._exit(2)
-
-
-def _arm_shutdown_watchdog(timeout_s: float = SHUTDOWN_WATCHDOG_S) -> None:
-    """Force an exit if cleanup stalls, dumping every thread first. ADR 121.
-
-    Observed 2026-09-05: wingman took SIGTERM, stopped logging on the
-    same second, never wrote "Exit requested, shutting down", and was still
-    alive five minutes later. It had to be SIGKILLed, so no session summary and
-    no stats JSON were written — and the next start rotated its log away. The
-    overnight session left exactly that signature: no archive, no stats.
-
-    A hung shutdown is worse than a crash. A crash leaves a traceback; this
-    leaves nothing at all, and silently destroys the soak data ADR 106 needs.
-
-    Not reproducible on demand — a fresh session SIGTERMs cleanly in about 3 s
-    — so this captures evidence rather than guessing at a cause. The daemon
-    timer does not hold up a healthy exit.
-    """
-    _cancel_shutdown_watchdog()
-    # Cleanup has legitimately begun by definition of being called — whatever
-    # was guarding against the signal never being noticed has nothing left to
-    # guard. See _arm_signal_ack_watchdog. This is the ONLY place that cancels
-    # it on the normal path; every call site of THIS function (main-loop
-    # finally:, STANDBY's second Backspace, the Ctrl-C race handler) inherits
-    # the cancellation for free.
-    _cancel_signal_ack_watchdog()
-    t = threading.Timer(timeout_s, lambda: _dump_stacks_and_force_exit(
-        f"SHUTDOWN WATCHDOG: cleanup still running after {timeout_s:.0f}s — "
-        "dumping all thread stacks and forcing exit"))
-    t.daemon = True
-    t.start()
-    globals()["_SHUTDOWN_WATCHDOG_TIMER"] = t
-
-
-def _cancel_shutdown_watchdog() -> None:
-    """Disarm the watchdog. ADR 124.
-
-    STANDBY parks the process for as long as the operator wants to fly, so it
-    is an unbounded wait BY DESIGN — not a stalled cleanup. The watchdog was
-    armed at the top of the same `finally` block and killed a live standby
-    after 90 s on 2026-09-05, taking the SAF-010 handback with it.
-    """
-    t = globals().get("_SHUTDOWN_WATCHDOG_TIMER")
-    if t is not None:
-        with contextlib.suppress(Exception):
-            t.cancel()
-        globals()["_SHUTDOWN_WATCHDOG_TIMER"] = None
-
-
-def _arm_signal_ack_watchdog(signal_name: str, timeout_s: float = SIGNAL_ACK_WATCHDOG_S) -> None:
-    """Force an exit if a termination signal ran its handler but nothing
-    downstream ever noticed. ADR 121 (2026-09-11 addendum).
-
-    `_arm_shutdown_watchdog` bounds cleanup once the main loop has already
-    broken out of `while True:` — it is armed from the `finally:` block that
-    only runs after that break happens. On 2026-09-11 a SIGTERM produced no
-    such break for 75+ seconds: the loop kept ticking normally, once a
-    second, and `exit_requested.is_set()` — checked unconditionally at the
-    top of every tick, before anything else — never once returned True. The
-    90 s watchdog could not help, because the code that arms it was never
-    reached.
-
-    This is armed from INSIDE the SIGTERM/SIGHUP handler itself, the instant
-    `exit_requested.set()` runs, instead of waiting for the loop to react to
-    it. If `_arm_shutdown_watchdog` fires first for any reason — the loop DID
-    break, or STANDBY's own close path ran — it cancels this timer there,
-    because that is exactly the signal that cleanup has legitimately begun.
-
-    CALLERS MUST STAND THIS DOWN before entering any state where
-    exit_requested is deliberately not honored — STANDBY's parked wait for a
-    second Backspace does not check exit_requested at all, and does not run
-    through `_arm_shutdown_watchdog` until that second Backspace arrives. A
-    code-review pass on the first cut of this function found exactly that
-    gap: a signal arriving while parked in STANDBY force-killed the session
-    10s later with no cleanup, reproducing the ADR 124 incident on a 9x
-    shorter fuse. STANDBY's entry now calls _cancel_signal_ack_watchdog
-    explicitly, immediately after its existing _cancel_shutdown_watchdog call.
-
-    Still much shorter than the 90 s cleanup watchdog, deliberately: noticing
-    a flag at the top of a roughly 1.5 s tick loop should cost about one tick,
-    not most of a minute. Reusing SHUTDOWN_WATCHDOG_S here would let this
-    watchdog sleep through the exact failure it exists to catch.
-
-    This does NOT cover a signal that never reaches this handler at all — a
-    check that only runs once the handler has already run cannot detect the
-    handler not running. Per the 2026-09-11 log (no "Exit requested" line for
-    75+ seconds against a ~1 s tick cadence), that non-delivery case is the
-    more likely explanation for the incident that motivated this, and it
-    stays open. This closes the narrower case — the handler runs, the flag is
-    set, and something downstream still fails to act on it in time — which is
-    strictly worth closing regardless of which one actually happened.
-    """
-    _cancel_signal_ack_watchdog()
-    t = threading.Timer(timeout_s, lambda: _dump_stacks_and_force_exit(
-        f"SIGNAL ACK WATCHDOG: {signal_name} was handled {timeout_s:.0f}s ago "
-        "but cleanup never started — dumping all thread stacks and forcing exit"))
-    t.daemon = True
-    t.start()
-    globals()["_SIGNAL_ACK_WATCHDOG_TIMER"] = t
-
-
-def _cancel_signal_ack_watchdog() -> None:
-    """Stand the signal-ack watchdog down. Safe to call whether or not one is armed."""
-    t = globals().get("_SIGNAL_ACK_WATCHDOG_TIMER")
-    if t is not None:
-        with contextlib.suppress(Exception):
-            t.cancel()
-        globals()["_SIGNAL_ACK_WATCHDOG_TIMER"] = None
+def _write_capture_summary(args, live_capture, startup_failure_reason) -> None:
+    """An ADR 045 capture run's file, and the screenshots it did not update."""
+    missed = live_capture.not_updated_screenshot_names()
+    log = logging.getLogger(__name__)
+    if missed:
+        log.warning("Capture did not update %d screenshot(s): %s", len(missed), ", ".join(missed))
+    else:
+        log.info("Capture updated all requested screenshots")
+    _write_json(args.capture_summary, "Capture summary", {
+        "capture_config": args.capture_path_config, "capture_path": args.capture_path,
+        "startup_failure_reason": startup_failure_reason, "summary": live_capture.to_dict()})
 
 
 def _start_shadow_readers(cfg, cap, analyzer, stats_tracker, *, live: bool):
@@ -1396,7 +1260,8 @@ def main():
             window_frame_guard.start()
         # ADR 237 (Design 022 Phase 7): the operator's keys through each takeover.
         takeover_recorder = start_takeover_recorder(
-            cfg, nested_display, lambda: analyzer.game_state == GameState.GAME_BATTLE_MANUAL)
+            cfg, nested_display, lambda: analyzer.game_state == GameState.GAME_BATTLE_MANUAL,
+            grab_fn=lambda: cap.grab_from_thread())   # ADR 241: cap is bound below
         # ADR 099 V3: the game falls to one frame a second while its window on
         # the desktop is not shown (measured 2026-10-04). Off by default.
         if bool(_nested.get("block_page_flips", schema_default("nested.block_page_flips"))):
@@ -1459,7 +1324,7 @@ def main():
     # SEPARATE gap from ADR 121's shutdown watchdog, which only arms once
     # exit_requested is already set — SIGHUP previously never set it.
     #
-    # Each handler also arms _arm_signal_ack_watchdog immediately, rather than
+    # Each handler also arms the signal-ack watchdog immediately, rather than
     # relying solely on the main loop noticing exit_requested on its own next
     # tick. Observed 2026-09-11: a SIGTERM produced no break out of the main
     # loop for 75+ seconds despite the loop ticking normally throughout — see
@@ -1468,17 +1333,17 @@ def main():
     # Only arms it on the FIRST signal: exit_requested is one-way (nothing
     # ever clears it), so a repeat SIGTERM/SIGHUP arriving after the first has
     # already been acted on would otherwise re-arm a fresh, uncancelled timer
-    # with no later _arm_shutdown_watchdog call left to stand it down — found
+    # with no later arm_shutdown_watchdog call left to stand it down — found
     # in the same code-review pass as the STANDBY gap below, e.g. a second
     # signal landing mid-cleanup (systemd's stop-then-kill pattern) could
-    # force-exit before _close_session finishes, destroying the very
+    # force-exit before the game's close finishes, destroying the very
     # session-summary/stats artifacts ADR 121 exists to protect.
     def _make_terminate_handler(name):
         def _handler(_sig, _frm):
             first_signal = not exit_requested.is_set()
             exit_requested.set()
             if first_signal:
-                _arm_signal_ack_watchdog(name)
+                shutdown.arm_signal_ack_watchdog(name)
         return _handler
 
     try:
@@ -1608,8 +1473,7 @@ def main():
     # Party invites are DECLINED by default: accepting drops the aircraft into
     # someone else's squad mid-session, which silently changes what an unattended
     # soak is actually measuring.
-    accept_invite = bool(cfg.get("accept_invite", False))
-    logger.info("Party invites: %s", "ACCEPT" if accept_invite else "DECLINE (accept_invite=false)")
+    invite_policy = teams.invite_policy(cfg, not replay_mode and not capture_mode)  # ADR 256
 
     unattended_mode = cfg.get("unattended_mode", False)
     unattended_active = threading.Event()
@@ -1667,6 +1531,8 @@ def main():
         on_auto_mission_key=_on_auto_mission_key,
         crops=analyzer.crops,
     )
+    # SAF-007, ADR 261: what a forced exit runs before it ends the process.
+    shutdown.set_last_release(lambda: ctrl.release_every_key("forced exit"))
     # CR-018-13: the operator hotkeys, formerly registered inside Controller's
     # constructor. Same moment in startup; the controller skips it in replay and
     # capture modes (disable_hotkeys).
@@ -1785,12 +1651,12 @@ def main():
             return
         click_target = _POPUP_CLICK_TARGETS.get(popup, popup)
         if popup == "INVITED":
-            click_target = _invite_click_target(accept_invite, analyzer.crops)
+            accept = invite_policy.accept(analyzer, cap.grab_from_thread)  # ADR 256 D11
+            click_target = _invite_click_target(accept, analyzer.crops)
             if click_target is None:
-                logger.error(
-                    "INVITED: no '%s' crop calibrated — invite left undismissed rather than "
-                    "clicking the opposite button (run 'make calibrate-crop CROP=REJECT')",
-                    "INVITED" if accept_invite else "REJECT")
+                logger.error("INVITED: no '%s' crop calibrated — invite left undismissed rather "
+                             "than clicking the opposite button (run 'make calibrate-crop "
+                             "CROP=REJECT')", "INVITED" if accept else "REJECT")
                 return
         ctrl.click_crop(analyzer.crops[click_target], block=False, count=1, region_name=click_target)
         if popup == "REVEAL_ALL":
@@ -1815,7 +1681,7 @@ def main():
                 ctrl.click_crop(analyzer.crops["REVEAL_ALL"], block=False, count=1, region_name="REVEAL_ALL")
             threading.Thread(target=_reveal_all_second_click, daemon=True).start()
         elif popup == "INVITED":
-            if not accept_invite:
+            if not accept:
                 # REJECT closes the dialog outright — there is no squad to ready up in.
                 logger.info("\033[93m📋 INVITED declined — REJECT clicked\033[0m")
                 return
@@ -2111,12 +1977,10 @@ def main():
     stats_tracker = MissionStatsTracker(
         version=WINGMAN_VERSION,
         output_dir="docs/performance" if _stats_live_lane else "tests/test-output",
+        slow_spells=ctrl.stall_guard.spells,    # ADR 264
     )
-
-    def _stats_fsm_cb(trigger_name, prev_state_name, next_state_name, timestamp_s):
-        stats_tracker.on_fsm_transition(trigger_name, prev_state_name, next_state_name, timestamp_s)
-
-    analyzer.subscribe(GameEvent.FSM_TRANSITION, _stats_fsm_cb, name="mission_stats")
+    analyzer.subscribe(GameEvent.FSM_TRANSITION, stats_tracker.on_fsm_transition,
+                       name="mission_stats")
 
     # ADR 167: each round's jet, off the frame PLAY or READY was clicked on. Live
     # only, as the round's score. The read leaves the quick-scan's thread at once,
@@ -2181,33 +2045,16 @@ def main():
             return save_round_frame(END_SCREEN_DIR, frame, name)
 
     # Design 018 Phase 3, ADR 166: the squadron's rank and trophies, read off the
-    # game's squadron leaderboard in the lobby between rounds. Live only: a
-    # replay's lobby is archived screenshots with no menu behind them.
-    squadron = _squadron_ranking(cfg, analyzer, not replay_mode and not capture_mode, logger)
+    # game's squadron leaderboard in the lobby between rounds; ADR 256: a team's
+    # invite. Live only: a replay's lobby is archived screenshots with no menu behind.
+    errands = lobby_errands.build(cfg, analyzer, cap, ctrl, exit_requested,
+                                  stats_tracker,
+                                  not replay_mode and not capture_mode, logger,
+                                  alarms=tracker.alarms)
     analyzer.set_lobby_errand(
-        active=squadron.active,
-        pending=lambda: (squadron.holds_play() and not ctrl.finish_round_requested()
+        active=errands.active,
+        pending=lambda: (errands.holds_play() and not ctrl.finish_round_requested()
                          and not ctrl.operator_stop_requested()))
-    squadron_capture = bool((cfg.get("squadron_ranking") or {}).get(
-        "capture", schema_default("squadron_ranking.capture")))
-
-    def _squadron_navigation():
-        return SquadronNavigation(
-            analyzer.crops, cap.grab_from_thread,
-            lambda fn, *a: analyzer.run_ocr(fn, *a),
-            lambda name, coords=None: ctrl.click_crop(
-                coords or analyzer.crops[name], block=True, count=1, region_name=name),
-            lambda: (exit_requested.is_set() or ctrl.operator_stop_requested()
-                     or ctrl.finish_round_requested()),
-            str((cfg.get("squadron_ranking") or {}).get(
-                "squadron", schema_default("squadron_ranking.squadron"))),
-            step_timeout_s=float((cfg.get("squadron_ranking") or {}).get(
-                "step_timeout_s", schema_default("squadron_ranking.step_timeout_s"))))
-
-    def _on_squadron_done(reading, why, navigation):
-        _note_squadron_ranking(reading, why, navigation, logger,
-                               stats_tracker.record_squadron_ranking,
-                               squadron_capture and _save_squadron_frame)
 
     # Load loop interval from config
     loop_interval_sec = cfg.get("loop_interval_sec", 0.5)
@@ -2244,6 +2091,8 @@ def main():
         bt_owns_eject=bt_active,
         special_weapon_cfg=cfg.get("special_weapon", {}),
     )
+    ammo_events.flare_trigger.start(cfg)   # ADR 254: the burst as the warning is read
+    wing_sweep = WingSweepHandler(analyzer, ctrl, cfg)  # ADR 248, ticked after ammo_events
     enemy_presence = EnemyPresenceHandler(analyzer, ctrl)
     behavior_tree = BehaviorTreeHandler(
         analyzer, ctrl, cfg.get("behavior_tree", {}), j20_cfg, cfg.get("minimap", {}),
@@ -2254,6 +2103,7 @@ def main():
     # HLDD 001 Phase 1 overlay: the terrain reading on live_hud.png.
     if hud_renderer is not None:
         behavior_tree.set_hud_renderer(hud_renderer)
+    flight_state = None     # ADR 240: live only, started beside the terrain service
     # HLDD 001 Phase 2 (shadow): looming needs a second frame a moment after
     # the first. Live only: a replay capture would hand out its next scripted
     # screenshot, and the capture lane's frames are timed by its presenter.
@@ -2264,17 +2114,21 @@ def main():
         # Design 020 Phase 4 (shadow): the fix on the map and time to impact,
         # logged as TERRAIN: on battle ticks of a map with data. Live only, like
         # the looming: replay frames carry no map read at matchmaking.
-        terrain_hostname = socket.gethostname()
-        terrain_cfg = _terrain_service_config(cfg.get("terrain_service"), terrain_hostname)
-        if terrain_hostname != "veda":
-            logger.info("Terrain mapping disabled on %s; map data is VEDA-only",
-                        terrain_hostname)
+        terrain_cfg = _terrain_service_config(cfg.get("terrain_service"))
+        if (cfg.get("terrain_service") or {}).get("enabled") and not terrain_cfg["enabled"]:
+            logger.info("Terrain mapping disabled on %s: no map data on disk (ADR 249)",
+                        socket.gethostname())
         terrain = TerrainService(terrain_cfg)
         # ADR 223: ADR 174's map warning draws at its learned share (_learned_share).
         if terrain.enabled:
             terrain.trial_share = _learned_share(terrain_cfg, "map_warning", terrain.trial_share)
         terrain.start_preload()     # ADR 219: identify's maps load off the main loop
         behavior_tree.set_terrain_service(terrain, stats_tracker.on_event, OverhangWayOut.from_cfg(terrain_cfg))  # ADR 174, 232
+        # ADR 240 (shadow): the state on every picture, anchored by the terrain service's fixes.
+        if terrain.enabled:
+            flight_state = start_flight_state(cfg, cap, analyzer, padlock_fn=ctrl.padlock_state, keys_fn=flight_keys_held)
+            relay_fixes(terrain, flight_state)
+            ctrl.arena.follow(flight_state, terrain_cfg.get("maps"))   # ADR 266
         # Code Review 019 step 3a: the same measurement on the pursuit's own
         # frames, with its own detector instances. Live only, for the reason
         # above: the pursuit's grabs are scripted screenshots in those lanes.
@@ -2394,11 +2248,13 @@ def main():
         )
     except Exception as e:
         logger.debug("ADR095: host context unavailable at start: %s", e)
+    if _live_run:                                   # Design 023
+        _record_machine_card(cfg, tracker, _overlay, nested_display and _nested.get("size"))
     # Performance 008: off unless explicitly enabled — it walks the whole heap.
     # ADR 093: bound a session that has stopped making progress. The 2026-08-24
     # livelock ran 110 minutes inert because nothing was watching for absence of
     # work — this is the generic backstop, in the shape of ADR 090's guard.
-    liveness = LivenessGuard(cfg.get("liveness_guard", {}))
+    liveness = LivenessGuard(cfg.get("liveness_guard", {}), holds=errands.holds_lobby)  # ADR 256
     _liveness_ocr_offsets = None
     # Anomaly 003: diagnostic-only, checked below only when --record-session
     # is active. See docs/anomaly/003-eject-no-telemetry-false-death-leaves-
@@ -2414,8 +2270,9 @@ def main():
         )
     startup_time = time.time()
     battle_ever_reached = False
-    cycle_restart = False            # ADR 202: exit with session_cycle.EXIT_CODE
-    finish_round_exit = False        # ADR 094: set when the operator's deferred stop fires
+    # ADR 260: why the main loop ended. Each way out below names its own; this one
+    # is SIGTERM's, SIGHUP's and Backspace's, which set exit_requested.
+    end = session_end.EXIT_REQUESTED
     # ADR 202: the game's memory grows as long as it runs, so a live session
     # ends after a few rounds and make r relaunches the game and wingman.
     cycle = session_cycle.SessionCycle.from_config(
@@ -2423,9 +2280,6 @@ def main():
     if cycle.enabled:
         logger.info("SESSION CYCLE: stopping after %d rounds, then relaunching in "
                     "%.0f s (ADR 202)", cycle.rounds, cycle.wait_s)
-    game_gone_exit = False           # ADR 105: the game exited on its own
-    update_required_exit = False     # ADR 093 rev 2026-12-01: the game needs an update
-    update_reload_exit = False       # ADR 093 rev 2026-12-04: a relaunch loads the update
     game_watch = GamePresenceWatch(
         process_name=(cfg.get("resource_monitor", {}) or {}).get(
             "game_process_name", "Metalstorm.exe"))
@@ -2477,7 +2331,7 @@ def main():
             # would end the session under their hands.
             _safe = (analyzer.game_state == GameState.GAME_LOBBY
                      and not ctrl.is_mission_running()
-                     and not squadron.active()
+                     and not errands.active()
                      and not ctrl.lobby_manual_active())
             # ADR 094: the operator's deferred stop. Deliberately BROADER than
             # the guards' safe point above. The guards mean "restart wingman at
@@ -2509,14 +2363,16 @@ def main():
             if cycle.note_stop_flag(ctrl.finish_round_requested()):
                 logger.info("\033[93m🔁 SESSION CYCLE: the operator cancelled the "
                             "restart — no further cycle stop this session\033[0m")
-            # ADR 166: nor while the squadron leaderboard is up; the navigation
-            # sees the pending stop and comes straight back.
+            # ADR 166, ADR 256: nor while a lobby errand runs; its navigation sees
+            # the pending stop and comes straight back. SAF-001.5: nor the cycle's
+            # own stop while the operator holds the lobby.
             if ctrl.finish_round_requested() and not (_in_round or _ending_round
-                                                      or _settling or squadron.active()):
+                                                      or cycle.waits_for(ctrl.lobby_manual_active())
+                                                      or _settling or errands.active()):
                 logger.warning(
                     "\033[93m🏁 FINISH ROUND: stopping in %s — no round in progress "
                     "(ADR 094)\033[0m", analyzer.game_state.name)
-                finish_round_exit = True
+                end = session_end.finish_round_reason(cycle)
                 break
             # ADR 105: the game left without us. Everything downstream — OCR,
             # the FSM, the tactics — is reading an empty display, and on the
@@ -2531,7 +2387,7 @@ def main():
                 logger.warning(
                     "\033[93m🎮 GAME GONE: MetalStorm is no longer running — "
                     "ending the session (ADR 105)\033[0m")
-                game_gone_exit = True
+                end = session_end.GAME_GONE
                 break
             # ADR 093 rev 2026-12-01: MetalStorm's "Update Required" dialog. The
             # stall scan only reads it outside a battle, so no safe point is
@@ -2542,7 +2398,7 @@ def main():
                     "\033[93m⬇️ UPDATE REQUIRED: ending the session and closing "
                     "MetalStorm. Update the game, then start wingman again; make r "
                     "does not relaunch (ADR 093)\033[0m")
-                update_required_exit = True
+                end = session_end.UPDATE_REQUIRED
                 break
             # ADR 093 rev 2026-12-04: the reload prompt ("NEW UPDATES AVAILABLE!").
             # Read only outside a battle, like the dialog above. A fresh launch loads
@@ -2553,14 +2409,14 @@ def main():
                     logger.warning(
                         "\033[93m⬇️ UPDATE RELOAD: closing MetalStorm; make r's "
                         "relaunch loads the update (ADR 093)\033[0m")
-                    update_reload_exit = True
+                    end = session_end.UPDATE_RELOAD
                 else:
                     logger.warning(
                         "\033[93m⬇️ UPDATE RELOAD: ending the session and closing "
                         "MetalStorm without a relaunch (no round since this launch, "
                         "the cycle is off, or a stop is pending). Start wingman again "
                         "once the game is updated (ADR 093)\033[0m")
-                    update_required_exit = True
+                    end = session_end.UPDATE_REQUIRED
                 break
             # ADR 093 rev 2026-12-01: the liveness guard's own safe point is any state but
             # a battle, with no mission running. A stall means no state change for the hard
@@ -2569,18 +2425,20 @@ def main():
             # the hard limit logged "ending the session" and the session ran on.
             _liveness_safe = _safe or (analyzer.game_state not in BATTLE_STATES
                                        and not ctrl.is_mission_running()
-                                       and not squadron.active()
+                                       and not errands.active()
                                        and not ctrl.lobby_manual_active())
             if liveness.should_stop() and _liveness_safe:
                 logger.warning(
                     "\033[93m🛑 LIVENESS GUARD: ending session (%s) — wingman "
                     "stopped making progress (ADR 093)\033[0m", liveness.reason)
+                end = session_end.LIVENESS_GUARD.because(liveness.reason)
                 break
             if resource_sampler.should_stop(_safe):
                 logger.warning(
                     "\033[93m🛑 MEMORY GUARD: ending session (%s) — restart to "
                     "reset perception latency (ADR 090)\033[0m",
                     resource_sampler.guard_reason())
+                end = session_end.MEMORY_GUARD.because(resource_sampler.guard_reason())
                 break
             # Anomaly 003: diagnostic-only, and deliberately NOT gated on
             # _safe like the two guards above — the aircraft is already
@@ -2594,6 +2452,7 @@ def main():
                     "stuck with no resolution (telemetry fresh=%s at "
                     "termination); recording in progress for review\033[0m",
                     snap.altitude_fresh() if snap else "unavailable")
+                end = session_end.EJECT_STUCK
                 break
             # Capture and analyze frame
             frame = cap.get_frame()
@@ -2626,6 +2485,7 @@ def main():
                 now_s = time.time()
                 if live_capture.is_complete():
                     logger.info("Capture finished — exiting main loop")
+                    end = session_end.CAPTURE_FINISHED
                     break
 
             game_state = analyzer.analyze_frame(frame)
@@ -2683,8 +2543,7 @@ def main():
             for prev_game_state, new_game_state in state_changes.drain():
                 liveness.note_progress("state change")
                 logger.info("\033[96m🎮 Game state: %s → %s\033[0m",
-                            prev_game_state.name if prev_game_state else "UNKNOWN",
-                            new_game_state.name)
+                            getattr(prev_game_state, "name", "UNKNOWN"), new_game_state.name)
                 if new_game_state != GameState.GAME_UNKNOWN:
                     startup_classification_complete = True
                 ctrl.note_round_state(new_game_state)
@@ -2739,8 +2598,9 @@ def main():
                         while not _stop.wait(timeout=45.0):
                             if analyzer.game_state != GameState.GAME_LOBBY:
                                 return
-                            if squadron.active():
-                                # ADR 166: wingman is on the leaderboard by choice.
+                            if errands.holds_lobby():
+                                # ADR 166, ADR 256: wingman keeps the lobby by
+                                # choice (a navigation, or a wait for an invite).
                                 continue
                             if ctrl.lobby_manual_active():
                                 # SAF-001.5: the operator's menus are not a stall.
@@ -2799,33 +2659,34 @@ def main():
             # The stall is a wingman-level condition and gets a wingman-level
             # response — record why, then leave through the normal exit path so
             # cleanup() releases every held key and the stats/perf artifacts are
-            # still written.
+            # still written. Whether the game is closed and relaunched, or left
+            # up for the operator, is session_end's decision (ADR 260).
             if (not battle_ever_reached
                     and not replay_mode and not capture_mode
-                    and time.time() - startup_time > startup_stall_exit_after_s):
+                    and errands.unheld_for(startup_time) > startup_stall_exit_after_s):
+                _last_state = getattr(current_game_state, "name", current_game_state)
                 logger.error(
                     "STALL: GAME_BATTLE not reached within %.0fs of startup "
                     "(last state %s) — exiting wingman. The computer is left "
-                    "running; check the game window and relaunch.",
-                    startup_stall_exit_after_s,
-                    getattr(current_game_state, "name", current_game_state),
-                )
-                exit_requested.set()
+                    "running.", startup_stall_exit_after_s, _last_state)
+                end = session_end.STARTUP_STALL.because(
+                    f"no battle within {startup_stall_exit_after_s:.0f} s, "
+                    f"last state {_last_state}")
                 break
 
             missiles_snapshot = analyzer.get_ammo_missiles()
             ammo_events.tick_missile_count(missiles_snapshot, current_game_state)
 
-            # ADR 166: the squadron leaderboard, once the quick-scan has read PLAY
-            # in this lobby (a solo lobby, with nothing over it). The quick-scan
-            # holds the PLAY click meanwhile.
-            if (current_game_state == GameState.GAME_LOBBY and squadron.due()
+            errands.watch(current_game_state)       # ADR 262: a team seat left waiting
+            # ADR 166, ADR 256: a lobby errand, once the quick-scan has read PLAY in
+            # this lobby (a solo lobby, with nothing over it). The quick-scan holds
+            # the PLAY click meanwhile.
+            if (current_game_state == GameState.GAME_LOBBY and errands.due()
                     and analyzer.play_seen_within(SQUADRON_PLAY_SEEN_S)
                     and not ctrl.finish_round_requested()
                     and not ctrl.operator_stop_requested()
                     and not ctrl.lobby_manual_active()):          # SAF-001.5
-                logger.info("SQUADRON RANKING: opening the squadron leaderboard (ADR 166)")
-                squadron.start(_squadron_navigation(), _on_squadron_done)
+                errands.start_due()
 
             # ADR 168: before the fallback below, which can end the tick.
             if jet_recheck is not None:
@@ -2880,6 +2741,7 @@ def main():
 
             # Ammo events (GAME_BATTLE only).
             ammo_events.tick_events()
+            wing_sweep.tick(frame)
 
             # Legacy ENEMY_CLOSE_BY disengage — retired in active mode
             # (ADR 024 3.1b): the Disengage leaf owns the job there, firing on
@@ -2968,6 +2830,7 @@ def main():
 
             if replay_capture is not None and replay_capture.is_finished(grace_s=args.replay_exit_after):
                 logger.info("Replay finished (grace %.1fs) — exiting main loop", args.replay_exit_after)
+                end = session_end.REPLAY_FINISHED
                 break
 
             # Enforce configurable loop interval.
@@ -2975,6 +2838,7 @@ def main():
             # rather than spinning at 20 Hz.  The event is set by the background OCR thread
             # whenever a new incoming result is written; we clear it after acting on it.
             elapsed = time.time() - loop_start
+            tracker.record_tick(elapsed, loop_interval_sec)      # Design 023
             if elapsed < loop_interval_sec:
                 sleep_end = loop_start + loop_interval_sec
                 while True:
@@ -2988,392 +2852,47 @@ def main():
                     if analyzer.alive_event.is_set():
                         respawn.handle_alive_transition()
                     ammo_events.tick_events()
+                    wing_sweep.tick()
     except KeyboardInterrupt:
         logger.info("Exiting")
-    except Exception:
+        end = session_end.INTERRUPTED
+    except Exception as exc:
         logger.exception("Unhandled exception in main loop")
+        end = session_end.CRASH.because(f"{type(exc).__name__}: {exc}")
     finally:
-        _arm_shutdown_watchdog()
-        if replay_mode:
-            intents_output = Path(args.replay_intents_output)
-            intents_output.parent.mkdir(parents=True, exist_ok=True)
-            intents_output.write_text(
-                json.dumps(
-                    {
-                        "generated_at": time.time(),
-                        "replay_config": args.replay_config,
-                        "replay_path": args.replay_path,
-                        "action_intents": ctrl.get_action_intents(),
-                    },
-                    indent=2,
-                ),
-                encoding="utf-8",
-            )
-            logger.info("Replay action intents saved to %s", intents_output)
-
-            assertions_output = Path(args.replay_assertions_output)
-            assertions_output.parent.mkdir(parents=True, exist_ok=True)
-            assertions_output.write_text(
-                json.dumps(
-                    {
-                        "generated_at": time.time(),
-                        "replay_config": args.replay_config,
-                        "replay_path": args.replay_path,
-                        "assertions": replay_assertions.to_dict() if replay_assertions is not None else None,
-                    },
-                    indent=2,
-                ),
-                encoding="utf-8",
-            )
-            logger.info("Replay assertions saved to %s", assertions_output)
+        shutdown.arm_shutdown_watchdog()
+        # ADR 260: what this end closes, and whether make r relaunches.
+        ending = session_end.decide(
+            end, cfg=cfg, cycle=cycle, ctrl=ctrl, exit_requested=exit_requested,
+            nested_display=nested_display, run_id=tracker.run_id)
+        # ADR 261: every part put away in guarded steps, the keys first.
+        outputs = _replay_outputs(args, ctrl, replay_assertions) if replay_mode else ()
         if live_capture is not None:
-            summary_output = Path(args.capture_summary)
-            summary_output.parent.mkdir(parents=True, exist_ok=True)
-            not_updated = live_capture.not_updated_screenshot_names()
-            if not_updated:
-                logger.warning(
-                    "Capture did not update %d screenshot(s): %s",
-                    len(not_updated),
-                    ", ".join(not_updated),
-                )
-            else:
-                logger.info("Capture updated all requested screenshots")
-            summary_output.write_text(
-                json.dumps(
-                    {
-                        "generated_at": time.time(),
-                        "capture_config": args.capture_path_config,
-                        "capture_path": args.capture_path,
-                        "startup_failure_reason": capture_startup_failure_reason,
-                        "summary": live_capture.to_dict(),
-                    },
-                    indent=2,
-                ),
-                encoding="utf-8",
-            )
-            logger.info("Capture summary saved to %s", summary_output)
-        # ADR 062 Phase A: per-session shadow-detector agreement summary.
-        # Emitted BEFORE the cleanups — analyzer.cleanup() can block on stuck
-        # OCR futures (the 2026-08-01 session ended there and lost its
-        # summary and stats JSON), and this only reads analyzer fields.
-        shadow_summary = analyzer.shadow_respawn_summary()
-        if shadow_summary is not None:
-            logger.info("Shadow respawn detector (ADR 062 Phase A): %s", json.dumps(shadow_summary))
-        # ADR 080: live-flight health-dropout histogram — same
-        # emit-before-cleanup rule as the shadow summary above.
-        dropout_summary = analyzer.health_dropout_summary()
-        logger.info("Health dropout histogram (ADR 080): %s", json.dumps(dropout_summary))
-        # Code Review 019 cycle 19 and ADR 230: the shadow readers' last lines, before cleanup.
-        kill_card.stop()
-        if fast_pullout is not None:
-            fast_pullout.stop()
-        if score_popup is not None:
-            score_popup.stop()
-        # ADR 099: a first Backspace ends the session but leaves MetalStorm up so
-        # the operator can keep flying by hand. The hotkey hooks must therefore
-        # survive cleanup(), or the second press has nothing listening for it.
-        # Everything else in cleanup() still runs: the writers stop and every
-        # injectable key is released, so nothing wingman was holding carries
-        # into manual flight.
-        _fr_cfg = cfg.get("finish_round_then_exit", {}) or {}
-        _close_enabled = bool(_fr_cfg.get("close_game", True))
-        _grace = float(_fr_cfg.get("game_term_grace_s", 5.0))
-        standby_armed = (ctrl.operator_stop_requested()
-                         and not finish_round_exit
-                         and _close_enabled)
-        if hasattr(cap, "cleanup"):
-            cap.cleanup()
-        # Design 012: never let a recording failure block a normal shutdown —
-        # same defensive posture as every other cleanup step here.
-        if video_recorder is not None:
-            try:
-                video_recorder.stop()
-            except Exception as e:
-                logger.warning("Design 012: video recorder stop failed: %s", e)
-        if bt_trace_writer is not None:
-            try:
-                bt_trace_writer.close()
-            except Exception as e:
-                logger.warning("Design 012: trace writer close failed: %s", e)
-        # 2026-09-23: the feh window HudRenderer launches to display
-        # live_hud.png used to survive wingman exiting — nothing held a
-        # reference to it to close. Same defensive posture as the two
-        # cleanup steps above: never let this block a normal shutdown.
-        if hud_renderer is not None:
-            try:
-                hud_renderer.close()
-            except Exception as e:
-                logger.warning("HudRenderer: close failed: %s", e)
-        # ADR 157: stop the guard before the key cleanup below, so it cannot
-        # inject a release into a display that is being torn down.
-        if stuck_modifier_guard is not None:
-            stuck_modifier_guard.stop()
-        if window_frame_guard is not None:
-            window_frame_guard.stop()
-        if takeover_recorder is not None:
-            takeover_recorder.stop()
-        if present_copy_guard is not None:
-            present_copy_guard.stop()
-        if nested_size_guard is not None:
-            nested_size_guard.stop()
-        # Anomaly 014: the GAME_LOBBY escape loop stops only on a state change,
-        # and none comes once the loop above has exited. STANDBY keeps the
-        # process alive, so it pressed ESC into the operator's game every 45 s
-        # (2026-10-21, and 33 times on 2026-10-25).
-        _stop_lobby_escape_loop()
-        ctrl.cleanup(keep_hotkeys=standby_armed)
-        # ADR 156: make sure the operator's mouse is attached. A click normally
-        # reattaches it itself; this covers one that was cut short by the exit.
-        if pointer_isolated_display is not None:
-            try:
-                from .input_linux import set_pointer_isolation_display
-                from .pointer_isolation import set_host_pointer_isolated
-                set_pointer_isolation_display(None)
-                _restored = set_host_pointer_isolated(pointer_isolated_display, False)
-                if _restored:
-                    logger.info("ADR 156: host pointer reattached on %s (%s)",
-                                pointer_isolated_display, ", ".join(_restored))
-            except Exception as e:
-                logger.warning("ADR 156: host pointer restore failed: %s", e)
-        # ADR 095: the run file is written from inside analyzer.cleanup(), via
-        # on_session_end() once the OCR pool has joined. load_end has to be taken
-        # BEFORE that call or it misses the file entirely — the 2026-08-26
-        # session recorded load_start and no load_end for exactly this reason.
-        try:
-            _la_end = read_loadavg()
-            tracker.set_host_context(load_end=list(_la_end) if _la_end else None)
-        except Exception as e:
-            logger.debug("ADR095: host context unavailable at end: %s", e)
-        analyzer.cleanup()
-        if stats_tracker is not None:
-            try:
-                extra = {}
-                if shadow_summary is not None:
-                    extra["respawn_shadow"] = shadow_summary
-                extra["health_dropouts"] = dropout_summary
-                extra["suppressed_failures"] = suppressed_counts()   # CR-018-17
-                stats_tracker.finalize(run_id=tracker.run_id, extra=extra or None)
-                # Operator, 2026-10-09: the objectives flown through are
-                # printed here, as the session's totals, and nowhere else.
-                objectives = None
-                try:
-                    objectives = ctrl.objective_session_counts()
-                except Exception as e:
-                    logger.warning("Controller: objective_session_counts failed: %s", e)
-                stats_tracker.print_summary(objectives=objectives)
-            except Exception as e:
-                logger.warning("MissionStatsTracker: finalize failed: %s", e)
-        # Performance 008: growth rates and the leak-attribution verdict. Emitted
-        # after the stats summary so a long session ends with the one line the
-        # investigation actually reads.
-        try:
-            resource_sampler.summarize()
-        except Exception as e:
-            logger.warning("ResourceSampler: summarize failed: %s", e)
-        heap_census.stop()
-        # ADR 094: close MetalStorm LAST — after the session summary, the
-        # performance artifacts and the mission stats are on disk, so a hung or
-        # failed close cannot cost the session's data.
-        #
-        # Only an OPERATOR-INITIATED stop tears the session down: the deferred
-        # finish-round exit ('z') or Backspace. A guard exit means "restart
-        # wingman", and the startup-stall exit says in as many words that the
-        # game is left up for inspection — so neither closes anything. Both of
-        # those also set exit_requested, which is why Backspace needs its own
-        # flag rather than being inferred from it.
-        #
-        # ADR 099: Backspace closing the GAME is a change of meaning — it used
-        # to stop wingman and leave the client running. On the nested lane that
-        # is not separable: the black "Xwayland on :3" window the operator wants
-        # gone IS the game's display, so the window cannot be closed while the
-        # game still needs it. Closing the game first, cleanly, beats yanking
-        # the display out from under it. `close_game: false` still opts out of
-        # both.
-        def _close_session():
-            """Close the game, then the nested display that exists to host it.
-
-            Ordered deliberately: tearing the display down first yanks the
-            game's display out from under it mid-shutdown. Gated on the same
-            close_game flag, since killing the server while the game is
-            deliberately left running would close the game anyway.
-            """
-            close_game(
-                process_name=(cfg.get("resource_monitor", {}) or {}).get(
-                    "game_process_name", "Metalstorm.exe"),
-                grace_s=_grace,
-            )
-            if nested_display:
-                close_nested_display(nested_display, grace_s=_grace)
-
-        if game_gone_exit:
-            # ADR 105: there is no game to close, and the nested display exists
-            # only to host one — an empty server is the black window the
-            # operator reported. Deliberately NOT gated on close_game: that flag
-            # protects a RUNNING game from being killed, and there isn't one.
-            if nested_display:
-                logger.info("Game gone: closing the nested display it was "
-                            "hosted on")
-                close_nested_display(nested_display, grace_s=_grace)
-        elif not _close_enabled:
-            logger.info("Operator stop: close_game disabled — leaving "
-                        "MetalStorm and the nested display running")
-        elif update_required_exit:
-            # ADR 093 rev 2026-12-01: the game cannot play until it is updated,
-            # so close it and its display like 'z' does, and never cycle.
-            _close_session()
-        elif finish_round_exit:
-            # 'z' means "I am done" — close immediately.
-            _close_session()
-            if cycle.should_restart(finish_round_exit):
-                cycle_restart = _cycle_wait(cycle, exit_requested, logger)
-        elif update_reload_exit:
-            # ADR 093 rev 2026-12-04: close the game; the relaunch loads the update.
-            _close_session()
-            cycle_restart = _cycle_wait(cycle, exit_requested, logger)
-        elif standby_armed:
-            # Standby parks the process for as long as the operator flies, so
-            # hand freed arenas back to the OS first. glibc keeps them by
-            # default (the reason for MALLOC_ARENA_MAX=2, ADR 090), and the
-            # OCR pool has just been joined, so there is a lot to return.
-            # Best-effort: a failure here costs memory, not correctness.
-            try:
-                import ctypes
-                _rss_before = _rss_mb()
-                ctypes.CDLL("libc.so.6").malloc_trim(0)
-                logger.info("STANDBY: malloc_trim released %.0f MB (rss %.0f -> %.0f MB)",
-                            max(0.0, _rss_before - _rss_mb()), _rss_before, _rss_mb())
-            except Exception as e:
-                logger.debug("STANDBY: malloc_trim unavailable: %s", e)
-            # ADR 099: first Backspace. The session is over and every artifact
-            # is on disk; the game keeps running so the operator can fly it by
-            # hand, uninterrupted, including mid-battle. Wingman stays alive
-            # doing nothing but watching for a second Backspace.
-            logger.warning(
-                "\033[93m🖐  STANDBY: wingman has stopped — MetalStorm is still "
-                "running and is yours to fly. Press Backspace again or '%s' to "
-                "close MetalStorm%s and exit. Ctrl-C leaves everything up.\033[0m",
-                FINISH_ROUND_THEN_EXIT, " and the nested display" if nested_display else "")
-            # ADR 124: standby is an unbounded wait by DESIGN. The shutdown
-            # watchdog exists to bound a STALL, and it cannot tell the two
-            # apart from inside — so it is disarmed here and re-armed for the
-            # close that follows the second Backspace, which is bounded.
-            #
-            # The signal-ack watchdog (ADR 121, 2026-09-11 addendum) needs the
-            # identical treatment and was missing it in the first cut: the
-            # wait loop below only watches ctrl.wait_for_close_all(), never
-            # exit_requested, so a SIGTERM/SIGHUP arriving while parked here
-            # would otherwise force-exit 20s later with no cleanup — the
-            # ADR 124 incident again, on a much shorter fuse, found by code
-            # review before it shipped to a live session.
-            _cancel_shutdown_watchdog()
-            _cancel_signal_ack_watchdog()
-            _standby_game_gone = False
-            _game_process_name = (cfg.get("resource_monitor", {}) or {}).get(
-                "game_process_name", "Metalstorm.exe")
-
-            def _game_pids_now():
-                return find_game_pids(_game_process_name)
-
-            def _game_confirmed_gone():
-                """Two fast, back-to-back /proc scans, not GamePresenceWatch's
-                game_has_gone() — that one is tuned for the main tick loop and
-                only actually re-scans every poll_interval_s (default 5.0),
-                needing absent_reads (default 2) agreeing reads before it
-                reports True. STANDBY never re-enters that loop, so the first
-                cut of this fix (2026-09-12 AM) called game_has_gone() here
-                too and it read stale: a Ctrl-C landing 3.7s into STANDBY hit
-                a scan that was still mid-debounce and reported "still
-                running" even though the operator had already quit the game,
-                leaving the window up exactly as before. Kept at two reads
-                rather than one — a single scan can still race a crash or a
-                relaunch mid-flight (the same gap ADR 105 guards against) and
-                a false "gone" here would yank the nested display out from
-                under a game that is still there.
-                """
-                if not game_watch.armed or _game_pids_now():
-                    return False
-                time.sleep(0.3)
-                return not _game_pids_now()
-
-            try:
-                while not ctrl.wait_for_close_all(timeout=1.0):
-                    if _game_confirmed_gone():
-                        _standby_game_gone = True
-                        break
-                if _standby_game_gone:
-                    logger.info("STANDBY: MetalStorm exited on its own — "
-                                "closing the nested display it was hosted on "
-                                "(ADR 105)")
-                    if nested_display:
-                        close_nested_display(nested_display, grace_s=_grace)
-                else:
-                    logger.info("STANDBY: close requested — closing down")
-                    _arm_shutdown_watchdog()
-                    _close_session()
-            except KeyboardInterrupt:
-                # A SIGINT racing the second Backspace can win the wait loop
-                # by a millisecond and land here with the close request
-                # already set (observed 2026-09-08: "STANDBY: interrupted"
-                # logged one millisecond before "Backspace again — closing").
-                # Honor the close either way, or the operator's actual
-                # request is silently dropped and the nested display outlives
-                # the game once they close it by hand.
-                if ctrl.close_all_requested():
-                    logger.info("STANDBY: interrupted, but the second Backspace "
-                                "had already arrived — closing down anyway")
-                    _arm_shutdown_watchdog()
-                    _close_session()
-                elif game_watch.armed and not _game_pids_now():
-                    # A single immediate scan, not the two-read confirmation
-                    # helper the passive loop above uses: this branch is
-                    # already reacting to the operator's own Ctrl-C, so there
-                    # is no idle time to spend on a confirmation read (and a
-                    # second Ctrl-C landing inside that read's sleep would
-                    # escape this except block uncaught). The operator has
-                    # already said "stop" either way — the only question
-                    # this check answers is whether MetalStorm is still there
-                    # to protect.
-                    logger.info("STANDBY: interrupted, but MetalStorm had "
-                                "already exited on its own — closing the "
-                                "nested display it was hosted on (ADR 105)")
-                    if nested_display:
-                        close_nested_display(nested_display, grace_s=_grace)
-                else:
-                    logger.info("STANDBY: interrupted — leaving MetalStorm running")
-            finally:
-                ctrl.release_hotkeys()
-    if cycle_restart:
+            outputs += (("capture summary", lambda: _write_capture_summary(
+                args, live_capture, capture_startup_failure_reason)),)
+        report = shutdown.run_steps(shutdown.SessionShutdown(
+            shutdown.SessionParts(
+                ctrl=ctrl, analyzer=analyzer, tracker=tracker, stats_tracker=stats_tracker,
+                capture=cap, ammo_events=ammo_events, kill_card=kill_card,
+                resource_sampler=resource_sampler, heap_census=heap_census,
+                stop_lobby_escape=_stop_lobby_escape_loop, fast_pullout=fast_pullout,
+                score_popup=score_popup, flight_state=flight_state,
+                video_recorder=video_recorder, bt_trace_writer=bt_trace_writer,
+                hud_renderer=hud_renderer, stuck_modifier_guard=stuck_modifier_guard,
+                window_frame_guard=window_frame_guard, takeover_recorder=takeover_recorder,
+                present_copy_guard=present_copy_guard, nested_size_guard=nested_size_guard,
+                pointer_isolated_display=pointer_isolated_display, outputs=outputs),
+            end=ending.record(), keep_hotkeys=ending.standby).steps())
+        if report.interrupted or exit_requested.is_set():
+            ending = ending.cancelled("a stop was asked for during the shutdown")
+        # ADR 094: MetalStorm closes LAST, once the session's records are on disk, so a
+        # hung or failed close cannot cost them.
+        relaunch = session_end.carry_out(
+            ending, session_end.SessionCloser(cfg, nested_display), cycle=cycle, ctrl=ctrl,
+            game_watch=game_watch, exit_requested=exit_requested)
+    if relaunch:
         sys.exit(session_cycle.EXIT_CODE)
     return None
-
-
-def _cycle_wait(cycle, exit_requested, logger) -> bool:
-    """ADR 202: the wait between a cycle's close and its relaunch.
-
-    True when it ran out, so the session exits for the relaunch. A SIGTERM or
-    Ctrl-C during it means stop, and the make loop ends on exit 0. The shutdown
-    watchdog bounds a stalled cleanup and cannot tell this wait from one, so it
-    is stood down for the wait and armed again for the exit that follows. The
-    score ingest runs first, so the session's rounds are loaded even if the
-    wait is cut short (Design 018 Phase 2).
-    """
-    _cancel_shutdown_watchdog()
-    interrupted = ingest_scores(logger)
-    if not interrupted:
-        logger.info("\033[93m🔁 SESSION CYCLE: MetalStorm closed after %d rounds — "
-                    "relaunching in %.0f s (ADR 202). Ctrl-C or SIGTERM now ends the "
-                    "loop.\033[0m", cycle.finished, cycle.wait_s)
-        try:
-            interrupted = exit_requested.wait(timeout=cycle.wait_s)
-        except KeyboardInterrupt:
-            interrupted = True
-    _arm_shutdown_watchdog()
-    if interrupted:
-        logger.info("SESSION CYCLE: stop requested during the wait — not relaunching")
-        return False
-    logger.info("SESSION CYCLE: exiting %d for make r to relaunch (ADR 202)",
-                session_cycle.EXIT_CODE)
-    return True
 
 
 if __name__ == "__main__":

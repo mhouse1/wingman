@@ -11,8 +11,8 @@ import yaml
 
 from wingman import score_popup
 from wingman.config_schema import schema_default
-from wingman.score_popup import (POPUP_BOX, PopupTracker, ScorePopupReader, is_kill_bonus,
-                                 label_kind, parse_popup, read_popup, stack_kind,
+from wingman.score_popup import (POPUP_BOX, PopupTracker, ScorePopupReader, is_assist,
+                                 is_kill_bonus, label_kind, parse_popup, read_popup, stack_kind,
                                  start_score_popup)
 
 REPO = Path(__file__).resolve().parent.parent
@@ -44,7 +44,8 @@ def test_labels_are_matched_loosely_on_their_first_word(text, kind):
 @pytest.mark.parametrize("text, bonus", [
     ("KILL STREAK x2", True), ("KILL SIREAK x2", True), ("FFirst Blood", True), ("Revenge", True),
     ("Savior", True), ("Double Kill", True), ("Iouble KKill", True), ("Triple Kill", True),
-    ("Priority Kill", True), ("DESTROYED", False), ("Point 8", False), ("RE", False), ("VG", False),
+    ("Priority Kill", True), ("Avenger", True), ("DESTROYED", False), ("Missile Evader", False),
+    ("Target Secured", False), ("Suppression Assist", False), ("Point 8", False), ("RE", False), ("VG", False),
     ("KD A", False), ("Net Master", False), ("Wild Goose", False), ("SC0 RE", False),
     ("ASSIST ION", False), ("HOLDING Point B", False), ("", False)])
 def test_kill_bonuses_are_matched_on_their_letters(text, bonus):
@@ -56,9 +57,21 @@ def test_kill_bonuses_are_matched_on_their_letters(text, bonus):
     ("KILL SIREAK x2 | DESTROYED X", "DESTROYED"), ("KILL STREAK x2", "DESTROYED"),
     ("FFirst Blood", "DESTROYED"), ("Savior | Revenge", "DESTROYED"),
     ("CAPTURED Point C | HOLDING", "CAPTURED"), ("Point 8 | DLFENdEd", "DEFENDED"),
-    ("ASSIST", "ASSIST"), ("RE | VG", ""), ("", "")])
+    ("ASSIST", "ASSIST"), ("RE | VG", ""), ("", ""),
+    # 2026-12-13: a kill made while defending, an Avenger stack, the assist variants.
+    ("DEFENDED Point B | DESTROYED XJec", "DESTROYED"), ("Avenger | Revenge | DESTROYED Bloodline", "DESTROYED"),
+    ("Suppression Assist", "ASSIST"), ("Syppression Assista", "ASSIST"), ("SuppressioniASsist", "ASSIST"),
+    ("Wingmu | ASSIST Biggest", "ASSIST"), ("Target Secured | Wild Goose", ""), ("Missile Evader", ""),
+    ("CAPTURED Point A | Suppression Assist", "CAPTURED")])
 def test_a_stack_is_a_kill_when_any_line_is_one(label, kind):
     assert stack_kind(label) == kind
+
+
+@pytest.mark.parametrize("text, assist", [
+    ("ASSIST Stuka", True), ("Suppression Assist", True), ("supppression AAssist", True),
+    ("Z4SSIST' Luckyshpt", True), ("Missile Evader", False), ("Wild Goose", False), ("", False)])
+def test_assists_are_matched_on_any_word(text, assist):
+    assert is_assist(text) is assist
 
 
 def test_the_total_is_where_the_popup_puts_it_and_the_label_its_stack():
@@ -87,6 +100,24 @@ def test_lines_join_only_while_they_stack_under_the_total():
     items = [_total("+50"), _line("ASSIST Stuka", 0.074), _item("Gansteri@X", 0.098, 0.024, left=0.001),
              _item("67% FUEL", 0.194, 0.017, left=0.105)]
     assert parse_popup(items) == (50, "ASSIST Stuka")        # the name is out of line, the fuel too far
+
+
+def test_a_kills_bonus_stack_joins_though_its_lines_sit_further_apart():
+    # 2026-12-13 15:11: each bonus line has a medal icon, so the lines start 0.053-0.055 apart.
+    items = [_item("110", 0.029, 0.030, left=0.052), _item("Avenger", 0.076, 0.022, left=0.078),
+             _item("Revenge", 0.129, 0.021, left=0.076), _item("DESTROYED Bloodline", 0.184, 0.017, left=0.071)]
+    assert parse_popup(items) == (110, "Avenger | Revenge | DESTROYED Bloodline")
+    # 14:59: the fuel line 0.045 under the last line is not one of them.
+    items = [_total("+405"), _item("Target Secured", 0.076, 0.023, left=0.076),
+             _item("Wild Goose", 0.129, 0.022, left=0.078), _item("43% FUEL", 0.196, 0.015, left=0.106)]
+    assert parse_popup(items) == (405, "Target Secured | Wild Goose")
+
+
+def test_a_misread_plus_beside_the_total_is_not_a_line():
+    # 2026-12-13 15:06: "+110" read as "7" and "110" side by side.
+    items = [_item("7", 0.036, 0.020, left=0.039), _item("110", 0.029, 0.035, left=0.047),
+             _item("Kvengel", 0.078, 0.020, left=0.074)]
+    assert parse_popup(items) == (110, "Kvengel")
 
 
 def test_a_misread_plus_leaves_the_last_digits():
@@ -276,10 +307,10 @@ def test_start_attaches_the_reader_to_the_capture(monkeypatch):
     assert reader._audit_dir == Path("x/popups")
 
 
-def test_main_starts_it_with_the_shadow_readers_and_stops_it():
+def test_main_starts_it_with_the_shadow_readers():
+    """Its stop is in test_session_shutdown.py."""
     src = (REPO / "wingman" / "main.py").read_text(encoding="utf-8")
     assert "start_score_popup(cfg, cap, analyzer) if live else None" in src
-    assert src.count("score_popup.stop()") == 1
 
 
 # -- real OCR on the 2026-11-04 demonstration's popups ---------------------------
@@ -289,7 +320,9 @@ def test_main_starts_it_with_the_shadow_readers_and_stops_it():
 # second version's first live step (2026-12-13 09:02, 1920x1200): no popup, an enemy's "F-14".
 # From the same round: score_popup_destroyed_250.png and score_popup_destroyed_150_mist.png
 # (its red name over mist reads at 0.10), and score_popup_scoreboard_2430.png, the end-of-round
-# scoreboard, up while the state is still GAME_BATTLE.
+# scoreboard, up while the state is still GAME_BATTLE. score_popup_avenger_stack_110.png
+# (15:11: Avenger, Revenge, DESTROYED Bloodline, each line with a medal icon) and
+# score_popup_target_secured_405.png (14:59: Target Secured, Wild Goose; no kill).
 
 def _frame(name, size):
     """A black frame of `size` with the fixture pasted where POPUP_BOX takes it."""
@@ -319,7 +352,9 @@ def reader():
     ("score_popup_enemy_label_f14.png", (1200, 1920), None, None),
     ("score_popup_destroyed_250.png", (1200, 1920), 250, "DESTROYED"),
     ("score_popup_destroyed_150_mist.png", (1200, 1920), 150, "DESTROYED"),
-    ("score_popup_scoreboard_2430.png", (1200, 1920), None, None)])
+    ("score_popup_scoreboard_2430.png", (1200, 1920), None, None),
+    ("score_popup_avenger_stack_110.png", (1200, 1920), 110, "DESTROYED"),
+    ("score_popup_target_secured_405.png", (1200, 1920), 405, "")])
 def test_real_popups_read_their_total_and_label(reader, name, size, total, kind):
     frame = _frame(name, size)
     h, w = size
@@ -328,4 +363,6 @@ def test_real_popups_read_their_total_and_label(reader, name, size, total, kind)
     assert got_total == total
     if kind is not None:
         assert stack_kind(label) == kind
+    if name == "score_popup_avenger_stack_110.png":
+        assert "DESTROYED" in label.split(" | ")[-1]
     assert score_popup.parse_popup([]) == (None, "")

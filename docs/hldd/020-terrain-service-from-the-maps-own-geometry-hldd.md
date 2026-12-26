@@ -33,7 +33,7 @@ results").
 |---|---|---|---|
 | 0 | One map's height map from its collision meshes | Height map built 2026-11-07; matches the game's own minimap texture. The ten-frame check is open | "Phase 0 results" |
 | 1 | Position on the map from the minimap | Live, full resolution, 2026-11-07: a fix on 92% of crops where the compass reads, 99.6% continuous. The HUD altitude offset is open | "Phase 1 results" |
-| 2 | State brought up to now: the reading carried forward, bank from the picture | Not started | |
+| 2 | State brought up to now: the reading carried forward, bank from the picture | Position, altitude and turn rate built 2026-12-13 in shadow ([ADR 240](../adr/240-the-flight-state-is-carried-forward-on-every-picture-in-shadow.md)): the last fix carried on every picture along the fixes' track as the compass turns it, scored against the next fix beside today's straight carry and two variants (`STATE:`, `FLIGHTSTATE:`). In the first live hour the compass led the track flown by a median of 16 deg in turns of 8 deg/s and more, so the compass gives the turn, not the direction. Bank from the picture not started | ADR 240 |
 | 3 | Trajectory predictor and the two queries, scored offline | Passes on 39 live Crimson Canyon crashes (2026-11-07): with no margin it warns before 67% at 4.6% of ordinary ticks, against the pull-out's 26.4% at 5.3%. One map only; `way_out()` not built | "Clearance margin sweep" |
 | 4 | Shadow live | Built 2026-11-07: `wingman/terrain_service.py` logs a `TERRAIN:` line each battle tick on Crimson Canyon (day and sunrise): the fix, the ground, the speed, and the time to impact under both HUD readings. Median 7.3 ms a tick. Until 2026-12-09 it tested paths against the top surface alone, so the air under an overhang read as rock (`inside_ground`); from then [ADR 215](../adr/215-the-terrain-service-sees-the-air-under-an-overhang.md) uses the overhang layer, as Phase 0 specified | "Phase 4 shadow", ADR 215 |
 | 5 | The way out flies, as a per-round trial | First step built 2026-11-08 ([ADR 174](../adr/174-the-map-warning-starts-the-emergency-climb-in-half-the-rounds.md)): in half the rounds a `ttc_y` of 2 s or less starts the existing emergency climb; ADR 174's revision flies the mesh's best way out (left, right or the climb). From 2026-12-08, a second per-round trial ([ADR 214](../adr/214-a-terrain-warning-flies-into-known-good-air.md), share 0.5) chooses the way out by known-good air: on a 3 s warning, the mesh-clear way out that stays longest in Design 017's record and golden-path corridors, held from the chase for 4 s | ADR 174, ADR 214 |
@@ -1011,6 +1011,62 @@ summary is in `maps-summary.json` beside the data.
   - Crucible's islands float over a kill floor (-1,480 m).
   - Countdown's water plane is treated as covering the whole map at 12 m. Where the valleys lie below
     it, warnings come early by up to their depth.
+
+## The seventh arena: Colossus (2026-12-21)
+
+The game's 2026-12-18 content build (`expectedSourceMapInfo client-aircombat-archive-49874b0f_2026-12-18_14-36`)
+added COLOSSUS. Wingman first flew it on 2026-12-21 at 08:02, with no data for it, so `terrain_service` logged
+nothing there. Its data is in `test_screenshots/terrain/content-2026-12-18_14-36/colossus-day/`. The other six maps'
+day scenes and minimaps are byte-identical in that build, so their data stays in the 2026-10-28 folder.
+
+| Map (game name) | Triangles | Water plane | Ring spacing | Variants |
+|---|---|---|---|---|
+| colossus (COLOSSUS) | 938,118 | 0.0 (a `waterplane` mesh) | 102 px on a 2,048 px texture | none: a day scene only |
+
+- **Colliders (measured).** 1,846 colliders. 268 are inactive pipes, ladders and platforms under `map_geo`, the
+  first inactive colliders on any map. Inactive objects have no collider in Unity's physics, so
+  `extract_colliders.py` now leaves out any collider whose object, or an ancestor, is inactive. Crucible
+  re-extracted gives the same 2,113,617 triangles.
+- **The render matches the minimap by eye.** The central island and the statue line up, and so does the 7.2 km
+  bridge east of centre at 555 to 573 m. The bridge's span is an overhang (ADR 215), with air under it.
+- **Scale (measured).** The texture is half the size of the others' but covers the same ±10 km, so it takes the
+  shared 34 m/px with no `mpp_at_320px`. Method: the real `TerrainService.fix` over the 142 black-box crops of
+  the day's seven Colossus deaths that had a compass reading.
+
+  | Scale, m/px at 320 | 24 | 28 | 30 | 32 to 34 | 36 | 38 |
+  |---|---|---|---|---|---|---|
+  | Fixed | 0 | 11 | 112 | 140 | 136 | 78 |
+
+  As a control, the session's Icebound Snow death fixed 25 of 26 crops at 22 to 26 and none at 34.
+- **Registration (measured).** The one no-kill-card death, at 08:13:06, fixed into the statue at
+  (-1,681, 468): 1,581 m against a mesh top of 1,111 to 2,130 m.
+- **Record and scene.** No log has a fix on Colossus yet, so `scripts/airspace-record.py` now writes an empty
+  record for every configured arena. `export_scene.py` then draws the geometry, and `make airspace` shows it,
+  before the first fix.
+- **Live check (passed, 2026-12-22).**
+
+  | Session | Code | Colossus rounds | `TERRAIN:` fixes on Colossus | Deaths (crashes) on Colossus |
+  |---|---|---|---|---|
+  | `make r4`, 2026-12-21 05:37 to 08:33, 30 rounds (`logs/wingman_20261221_083552.log`) | before: no COLOSSUS entry | 6 | 0 (the other maps: 95 to 170 a round) | 15 (4) |
+  | `make r4`, 2026-12-21 08:36 to 11:33, 30 rounds (`logs/wingman_20261221_113415.log`) | COLOSSUS entry, shared 34 m/px | 0: the rotation served none | none | none |
+  | `make r3`, 2026-12-21 11:34 to 12:24, 7 rounds, ended by a `z` in `GAME_STARTING` (not wingman's) | the same | 0: Countdown, then Stormbreak | none | none |
+
+  | session ending 2026-12-21 22:14 (`logs/wingman_20261221_221443.log`) | the same | 7 | 92 to 175 a round, 982 in all | 17 (11) |
+  | session from 2026-12-21 22:48 (live on 12-22 at 01:46) | the same | 4 | 178 to 211 a round | 19 (6) |
+
+  In the 08:36 session Colossus was one of the maps ADR 219 can name when it re-identifies a
+  round. Over 30 rounds it re-identified none, so no other map was misread as Colossus.
+
+  Verdict (measured). Colossus rounds fix at the other maps' rate, 92 to 211 a round against 84 to 234.
+  The match is about as sure as on the other maps: mean score 0.85, against 0.91 on Stormbreak and Countdown,
+  and mean margin over the runner-up 0.48, against 0.52 (n = 585 and 659). No round in either session was
+  re-identified. The 22:48 airspace rebuild gave Colossus 526 samples, 11 crash samples, 4 re-arms,
+  one ring site by the statue and 2 golden paths. `KNOWN AIR: COLOSSUS ... record loaded, 2 golden paths`
+  from 00:31. The crash counts are small samples: the four sessions on Colossus so far are too few to
+  judge crashes by.
+
+  Passes when Colossus rounds fix at about the other maps' rate, with no ADR 219 re-identification
+  to another map.
 
 ## Open decisions
 

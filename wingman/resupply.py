@@ -165,16 +165,36 @@ def find_resupply_marker(frame, region_pct=None,
     return max(candidates, key=lambda marker: marker.area, default=None)
 
 
-# The direction icon's centroid measured 199 to 208 px from the centre of a
-# 1920 x 1200 frame (median 203): fractions of the frame height.
-_INDICATOR_RADIUS_PCT = (0.158, 0.18)
+# The ring the game draws an off-screen objective's pin on, as fractions of the
+# frame height from its centre. On 2026-10-02 the pin's centroid measured 199 to
+# 208 px from the centre of a 1920 x 1200 frame (median 203, 0.170). From
+# 2026-12-02 the game draws it further out: 0.207 to 0.212 in 20 operator
+# screenshots from 12-02 05:36 to 12-20 23:20 (none at 0.170 after 12-01 03:48).
+# The old band (0.158 to 0.18) read no pin from then on: 19 of about 17,000
+# empty-rack search ticks from 12-15 to 12-20 named one, and the search circled
+# blind with the pin on screen (Anomaly 027).
+_INDICATOR_RADIUS_PCT = (0.198, 0.222)
+
+# The pin's yellow (hue, saturation, value floors). Since 2026-12-02 the pointer
+# is a pale, see-through yellow and the outline fades over bright or red ground:
+# over Crimson Canyon's rock at 23:20:58 on 12-20 the outline measured S 130 to
+# 160 and V 176 to 203, under the 150 and 190 the 2026-10-02 pins were found with.
+_PIN_YELLOW_STRICT_LO = (22, 150, 190)
+_PIN_YELLOW_LO = (17, 110, 160)
+_PIN_YELLOW_HI = (32, 255, 255)
+# How far out the pins' discs sit, in px at 1200 px of frame height (248 to 251 on eight
+# red, blue and grey pins, 2026-12-16 to 23).
+INDICATOR_RADIUS_PX = 249.0
+_PIN_SAME_PX = 10.0     # two masks' pins this close (at 1200 px) are one pin
 
 
 # The crossed missiles put 40% or more of their glyph in the corners of the
 # pin's hole, the crown 5% to 22% (96 pins in the frames of 2026-10-02, 6 of
 # them crowns; 3 more crowns on 2026-10-09 at 11% to 16%).
 RESUPPLY_PIN_MIN_CORNER_SHARE = 0.30
-_PIN_MIN_AREA_PX = 60.0
+# The outline alone, without the pale pointer, is 50 to 56 px (2026-12 frames);
+# with the pointer about 100. The crown's pin already used 45 (priority_target).
+_PIN_MIN_AREA_PX = 45.0
 
 
 def red_mask(hsv):
@@ -188,17 +208,26 @@ def red_mask(hsv):
                           np.array([180, 255, 255], dtype=np.uint8)))
 
 
+def grey_mask(hsv, lo: int, hi: int, max_sat: int):
+    """A grey between two values. The game draws a control point nobody holds in one
+    (ADR 263): flat on its marker, and see-through on its pin."""
+    return cv2.inRange(hsv, np.array([0, 0, lo], dtype=np.uint8),
+                       np.array([180, max_sat, hi], dtype=np.uint8))
+
+
 def ring_pins(frame, min_area_px: float = _PIN_MIN_AREA_PX,
               color: str = "yellow") -> "list[tuple[RingIcon, float]]":
     """Pins of one color on the indicator ring, with each one's glyph corner share.
 
-    The game draws a small pin on the ring the red aircraft icons use for an
-    objective that is off screen: a circle around a glyph, with a solid
-    pointer. Its place on the ring is the direction. A pin is told from
+    The game draws a small pin on a ring around the centre for an objective
+    that is off screen: a circle around a glyph, with a pointer (solid until
+    2026-12-01, pale since). Its place on the ring is the direction. Since
+    2026-12-02 that ring is 0.21 of the frame height out, outside the red
+    aircraft icons' (Anomaly 027). A pin is told from
     exhaust glow and from the aircraft icons on the ring by the hole its
     circle encloses. Which objective it is, the color and the glyph say:
     yellow for the resupply point and the crown, red for a control point the
-    enemy holds (`air_superiority`). The second value is the share of the
+    enemy holds (`air_superiority`), grey for one nobody holds. The second value is the share of the
     glyph's pixels in the corners of the hole. `min_area_px` is the outline's
     area floor at 1200 px of frame height.
     """
@@ -217,13 +246,30 @@ def ring_pins(frame, min_area_px: float = _PIN_MIN_AREA_PX,
         return []
     hsv = cv2.cvtColor(np.ascontiguousarray(frame[y1:y2, x1:x2, :3]), cv2.COLOR_BGR2HSV)
     if color == "red":
-        mask = red_mask(hsv)
+        masks = [red_mask(hsv)]
+    elif color == "grey":
+        masks = [grey_mask(hsv, 130, 215, 40)]
     else:
-        mask = cv2.inRange(
-            hsv,
-            np.array([22, 150, 190], dtype=np.uint8),
-            np.array([32, 255, 255], dtype=np.uint8),
-        )
+        # The 2026-10-02 yellow first, then the faded one. Over exhaust glow the faded
+        # yellow joins the pin to the glow (12-06 09:39:44), so each mask's pins count,
+        # and a pin both find is kept once.
+        masks = [cv2.inRange(hsv, np.array(lo, dtype=np.uint8),
+                             np.array(_PIN_YELLOW_HI, dtype=np.uint8))
+                 for lo in (_PIN_YELLOW_STRICT_LO, _PIN_YELLOW_LO)]
+    pins: "list[tuple[RingIcon, float]]" = []
+    for mask in masks:
+        for pin in _pins_in_mask(hsv, mask, x1, y1, centre_x, centre_y, r_min, r_max,
+                                 scale, min_area_px):
+            if all(math.hypot(pin[0].x - kept.x, pin[0].y - kept.y) > _PIN_SAME_PX * scale
+                   for kept, _share in pins):
+                pins.append(pin)
+    return pins
+
+
+def _pins_in_mask(hsv, mask, x1: int, y1: int, centre_x: float, centre_y: float,
+                  r_min: float, r_max: float, scale: float,
+                  min_area_px: float) -> "list[tuple[RingIcon, float]]":
+    """`ring_pins` on one colour mask of the crop at (x1, y1)."""
     count, labels, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
     pins: "list[tuple[RingIcon, float]]" = []
     for index in range(1, count):

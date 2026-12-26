@@ -76,7 +76,8 @@ def test_the_account_comes_from_the_run_id_suffix():
     ("20261030_162007", "mobius1"),           # its end screen reads MOBIUS1
     ("20261031_043634_acct2", "mobius2"),
     ("20261030_223038_acct3", "mobius3"),
-    ("20261031_043634_acct4", "acct4")])      # not named yet: it keeps its tag
+    ("20261031_043634_acct4", "mobius4"),
+    ("20261031_043634_acct9", "acct9")])      # not named yet: it keeps its tag
 def test_each_prefix_is_its_pilot_and_the_numbers_do_not_line_up(run_id, pilot):
     """Operator, 2026-10-31. The tag belongs to the prefix, so sessions from before
     the Makefile swapped r and r1 keep their pilot."""
@@ -278,7 +279,7 @@ def test_the_load_is_one_transaction_that_upserts_and_replaces_the_changes():
     script = rs.load_script("r\n", "c\n")
     assert script.startswith("BEGIN;") and script.rstrip().endswith("COMMIT;")
     assert "FROM STDIN WITH (FORMAT csv);\nr\n\\.\n" in script
-    assert "ON CONFLICT (run_id, mission_index) DO UPDATE" in script
+    assert "ON CONFLICT (run_id, mission_index, host) DO UPDATE" in script   # Design 023
     assert "DELETE FROM changes;" in script
     assert "DELETE FROM rounds" not in script, "a round is never deleted"
 
@@ -308,9 +309,9 @@ def test_a_logs_squadron_lines_become_rows_with_the_account_it_names():
 def test_the_load_upserts_the_squadron_readings_in_the_same_transaction():
     script = rs.load_script("r\n", "c\n", "q\n")
     body = script[:script.index("COMMIT;")]
-    assert "COPY incoming_rankings (run_id, read_at, rank, trophies, tags)" in body
+    assert "COPY incoming_rankings (run_id, read_at, rank, trophies, tags, host)" in body
     assert "q\n\\.\n" in body
-    assert "ON CONFLICT (run_id, read_at) DO UPDATE" in body
+    assert "ON CONFLICT (run_id, read_at, host) DO UPDATE" in body
     assert "DELETE FROM squadron_rankings" not in script
 
 
@@ -422,7 +423,7 @@ def test_the_account_and_jet_chart_keeps_the_account_colours():
 def test_every_panel_that_names_a_jet_names_it_through_the_view():
     """A panel that groups by the spelling read splits one jet in two again."""
     by_jet = [(title, sql) for title, sql in _dashboard_sql() if "tags->>'jet'" in sql]
-    assert len(by_jet) == 5
+    assert len(by_jet) == 7
     for title, sql in by_jet:
         assert "JOIN jet_names ON spelling = tags->>'jet'" in sql, title
         assert "tags->>'jet' AS" not in sql and "coalesce(tags->>'jet'" not in sql, title
@@ -470,7 +471,9 @@ def test_every_round_panel_filters_by_the_tags_box_quoted():
     dashboard = json.loads(Path("grafana/dashboards/score-per-round.json").read_text(encoding="utf-8"))
     sqls = [t["rawSql"] for p in dashboard["panels"] for t in p["targets"]]
     rounds = [sql for sql in sqls if "squadron_rankings" not in sql and "resource_" not in sql
-              and "run_timings" not in sql]
+              and "run_timings" not in sql and "session_cards" not in sql
+              and "FROM team_standings" not in sql      # every round on record (ADR 259)
+              and "FROM regressions" not in sql]        # its own two windows (ADR 265)
     assert rounds and all("tags @> ${tags:sqlstring}::jsonb" in sql for sql in rounds)
     assert not any("tags:raw" in sql for sql in sqls)
 
@@ -486,7 +489,8 @@ _SAMPLE_1 = ("RESOURCE elapsed=900s rss_mb=2542 d_rss=+1864 anon_mb=2199 d_anon=
              "mi_use_mb=1543 d_mi_use=+1403 mi_free_mb=272 d_mi_free=+272 shmem_mb=n/a "
              "d_shmem=n/a peak_rss_mb=3032 swap_mb=0 threads=31 d_threads=+22 fds=17 d_fds=+3 "
              "gc=(134,2,8) ocr_med=0.34 ocr_p95=0.50 n_ocr=894 pool_depth=0 game_rss_mb=1404 "
-             "d_game_rss=+901 game_swap_mb=0 sys_swap_mb=5039 load=18.19/11.16/4.89")
+             "d_game_rss=+901 game_swap_mb=0 sys_swap_mb=5039 sys_used_mb=13863 "
+             "vscode_anon_mb=2511 load=18.19/11.16/4.89")
 _SESSION_START = datetime(2026, 10, 29, 4, 0, 0, tzinfo=rs.TZ)
 # The session-end block as the logger writes it: one stamped line, then the rest
 # of the message on lines of its own.
@@ -515,6 +519,9 @@ def test_each_resource_line_is_a_sample_at_its_time_with_its_figures():
     assert (second["mi_use_mb"], second["mi_free_mb"], second["ocr_p95"]) == (1543, 272, 0.5)
     assert (second["load1"], second["load5"], second["load15"]) == (18.19, 11.16, 4.89)
     assert set(first) == set(rs.RESOURCE_FIGURES)
+    # 2026-12-19: logged from then on; a line from before is NULL, not 0.
+    assert (second["sys_used_mb"], second["vscode_anon_mb"]) == (13863, 2511)
+    assert first["sys_used_mb"] is None and first["vscode_anon_mb"] is None
 
 
 def test_the_summary_line_is_not_a_sample():
@@ -559,8 +566,8 @@ def test_the_resource_rows_are_upserted_and_never_deleted():
     script = rs.load_script("r\n", "c\n", "q\n", rs.resources_csv(samples),
                             rs.sessions_csv([session]))
     body = script[:script.index("COMMIT;")]
-    assert "ON CONFLICT (session_start, elapsed_s) DO UPDATE" in body
-    assert "ON CONFLICT (session_start) DO UPDATE" in body
+    assert "ON CONFLICT (session_start, elapsed_s, host) DO UPDATE" in body
+    assert "ON CONFLICT (session_start, host) DO UPDATE" in body
     assert "DELETE FROM resource" not in script
     first = next(csv.reader(io.StringIO(rs.resources_csv(samples))))
     assert len(first) == len(rs.RESOURCE_COLUMNS)
@@ -573,7 +580,8 @@ def test_the_resource_rows_are_upserted_and_never_deleted():
 def test_the_schema_has_every_resource_column():
     schema = Path("grafana/schema.sql").read_text(encoding="utf-8")
     for column in rs.RESOURCE_COLUMNS + rs.SESSION_COLUMNS:
-        assert re.search(rf"^\s+{column}\s", schema, re.M), column
+        assert re.search(rf"^(?:\s+|ALTER TABLE \w+ ADD COLUMN IF NOT EXISTS ){column}\s",
+                         schema, re.M), column
 
 
 def test_the_resource_panels_sit_under_the_score_panels_and_ignore_the_tags_box():
@@ -589,6 +597,19 @@ def test_the_resource_panels_sit_under_the_score_panels_and_ignore_the_tags_box(
     assert min(p["gridPos"]["y"] for p in rest) == max(
         p["gridPos"]["y"] + p["gridPos"]["h"] for p in others + panels[:1])
     assert not any("tags @>" in t["rawSql"] for p in panels for t in p["targets"])
+
+
+def test_memory_per_sample_plots_the_machine_and_vs_code_on_its_one_axis():
+    """2026-12-19 (operator, ADR 244): the machine's memory in use and VS Code's
+    share beside wingman's and the game's, so a session without VS Code, and a
+    later regression, show on the same panel."""
+    dashboard = json.loads(Path("grafana/dashboards/score-per-round.json").read_text(encoding="utf-8"))
+    (panel,) = [p for p in dashboard["panels"] if p["title"] == "Memory per sample (MB)"]
+    sql = panel["targets"][0]["rawSql"]
+    for column, series in (("sys_used_mb", "system used"), ("vscode_anon_mb", "vs code")):
+        assert f'{column} AS "{series}"' in sql
+    overrides = panel["fieldConfig"]["overrides"]
+    assert not any(p["id"] == "custom.axisPlacement" for o in overrides for p in o["properties"])
 
 
 def test_the_session_rates_start_after_the_summarys_warm_up():
@@ -653,7 +674,7 @@ def test_the_run_timings_are_upserted_and_never_deleted():
     rows = rs.timings_from_run(_run())
     script = rs.load_script("r\n", "c\n", timings_text=rs.timings_csv(rows))
     body = script[:script.index("COMMIT;")]
-    assert "ON CONFLICT (run_id, figure) DO UPDATE" in body
+    assert "ON CONFLICT (run_id, figure, host) DO UPDATE" in body
     assert "DELETE FROM run_timings" not in script
     first = next(csv.reader(io.StringIO(rs.timings_csv(rows))))
     assert len(first) == len(rs.TIMING_COLUMNS)
@@ -730,7 +751,7 @@ def test_a_round_with_a_manual_takeover_is_kept_with_its_count():
                                       _mission(1, performance=_READ, manual_takeover_count=4),
                                       _mission(2, manual_takeover_count=0)]))
     assert [(r.mission_index, r.manual_takeovers) for r in rows] == [(0, 0), (1, 4), (2, 0)]
-    assert rs.rounds_csv(rows[1:2]).rstrip().endswith(",4")
+    assert rs.rounds_csv(rows[1:2]).rstrip().endswith(",4,veda,,,,,")     # no pair
 
 
 def test_a_log_round_counts_its_takeovers_and_they_do_not_carry_over():

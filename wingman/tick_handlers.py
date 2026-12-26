@@ -35,6 +35,7 @@ from .special_weapon import (
     MissileAlert,
     SpecialWeaponPresser,
     hold_alongside,
+    pursuit_in_range,
     resolve_profile,
     special_hold_plan,
 )
@@ -42,6 +43,7 @@ from .state import GameState, BATTLE_STATES
 from .suppressed import log_suppressed
 from .terrain_loom import fmt_tau, fmt_taus
 from .terrain_shapes import TerrainShapes, fmt_middle, fmt_shape
+from .arena import ArenaGuide, CentreSteer, EdgeTurn
 from .behavior_tree import (
     TACTIC_ATTACK_SUPPORT,
     TACTIC_CLIMB,
@@ -64,9 +66,10 @@ from .behavior_tree import (
     tree_status_text,
 )
 from .engage_nav import RING_LONG, RING_MID, RING_SHORT, EngageNavigator, bin_rings
+from .flare_trigger import FlareTrigger
 from .golden_follow import FOLLOW, descent_ring
 from .icon_steering import find_ring_icons
-from .known_air import escape_act
+from .known_air import escape_act, log_low_air
 from .resupply import HandRearmWatch
 
 logger = logging.getLogger(__name__)
@@ -127,6 +130,18 @@ def update_waiting_fallback(
 
 # Single definition lives in analyzer; aliased to keep the local name.
 _BATTLE_STATES = BATTLE_STATES
+
+# The controller's per-round trial draws, called in this order at each round start
+# (the round tags they send are TRIAL_SPECS's): ADR 172's terrain agreement, Design
+# 021 Phase 3's gun ring, ADR 247's lead aim, ADR 250's chase roll, ADR 179's
+# closing brake, the turn brake (operator, 2026-11-21), ADR 181's chase hold, ADR
+# 222's pull-out rock, ADR 204's start climb and ADR 205's golden-path follower.
+_ROUND_START_DRAWS = (
+    "agreement_trial_new_round", "gun_aim_new_round", "lead_aim_new_round",
+    "flare_roll_new_round", "closing_brake_new_round", "turn_brake_new_round",
+    "pursuit_hold_new_round", "pullout_rock_new_round", "start_climb_new_round",
+    "golden_follow_new_round", "point_run_new_round",
+)
 
 # ADR 173: a low_flares special weapon without its own `flares_at` fires at the
 # low-flares reload's count.
@@ -936,7 +951,8 @@ class AmmoEventsHandler:
     """Flares, missiles, and the padlock target-spread counter.
 
     Owns: `last_flare_reload_ts`, `no_missiles_zero_streak`, `battle_started_ts`,
-    `missile_ignore_until`, `last_incoming_alert_ts`, and the padlock
+    `missile_ignore_until`, the `flare_trigger` (ADR 254: the burst, and
+    `last_incoming_alert_ts`), and the padlock
     `missiles_fired_since_padlock` / `last_missile_count_for_padlock` pair.
 
     The post-respawn suppression window that the respawn flow used to set by
@@ -988,7 +1004,10 @@ class AmmoEventsHandler:
         self._zero_streak = 0
         self._battle_started_ts = 0.0
         self._ignore_until = 0.0
-        self._last_incoming_alert_ts = 0.0
+        # ADR 254: the flare half of each alert edge; main starts its thread.
+        self.flare_trigger = FlareTrigger(analyzer, ctrl, held_why=self._flares_held_why,
+                                          ignore_until=lambda: self._ignore_until,
+                                          perf=perf_tracker, stats=stats_tracker)
         self._fired_since_padlock = 0
         self._last_missile_count = None
         self._in_battle = False
@@ -1008,46 +1027,13 @@ class AmmoEventsHandler:
         in_battle = new_state in _BATTLE_STATES
         if in_battle and not self._in_battle:
             self._reset_auxiliary_feature()
-            # ADR 172: the terrain trial draws its arm at the round start.
-            try:
-                self._ctrl.agreement_trial_new_round()
-            except Exception as exc:
-                log_suppressed(logger, "agreement_trial_new_round", exc)
-            # Design 021 Phase 3: and the gun aim trial.
-            try:
-                self._ctrl.gun_aim_new_round()
-            except Exception as exc:
-                log_suppressed(logger, "gun_aim_new_round", exc)
-            # ADR 179: and the closing brake trial.
-            try:
-                self._ctrl.closing_brake_new_round()
-            except Exception as exc:
-                log_suppressed(logger, "closing_brake_new_round", exc)
-            # Operator, 2026-11-21: and the turn brake trial.
-            try:
-                self._ctrl.turn_brake_new_round()
-            except Exception as exc:
-                log_suppressed(logger, "turn_brake_new_round", exc)
-            # ADR 181: and whether the chase stays on its target this round.
-            try:
-                self._ctrl.pursuit_hold_new_round()
-            except Exception as exc:
-                log_suppressed(logger, "pursuit_hold_new_round", exc)
-            # ADR 222: and whether the chase-hold bypass measures the pull-out from the rock.
-            try:
-                self._ctrl.pullout_rock_new_round()
-            except Exception as exc:
-                log_suppressed(logger, "pullout_rock_new_round", exc)
-            # ADR 204: and whether this round's lives may skip the start climb.
-            try:
-                self._ctrl.start_climb_new_round()
-            except Exception as exc:
-                log_suppressed(logger, "start_climb_new_round", exc)
-            # ADR 205: and whether the golden-path follower flies this round's resupply runs.
-            try:
-                self._ctrl.golden_follow_new_round()
-            except Exception as exc:
-                log_suppressed(logger, "golden_follow_new_round", exc)
+            # Each per-round trial draws its arm at the round start, and one
+            # failing costs the others nothing.
+            for draw in _ROUND_START_DRAWS:
+                try:
+                    getattr(self._ctrl, draw)()
+                except Exception as exc:
+                    log_suppressed(logger, draw, exc)
         self._in_battle = in_battle
 
     def suppress_after_respawn(self, seconds: float = 10.0):
@@ -1071,7 +1057,7 @@ class AmmoEventsHandler:
         """ADR 143: read by RespawnHandler to classify a died-armed death
         as a likely enemy-fire kill — was there a confirmed incoming-missile
         alert recently, not just historically this life."""
-        return self._last_incoming_alert_ts
+        return self.flare_trigger.last_alert_ts
 
     # -- tick ---------------------------------------------------------------
 
@@ -1101,78 +1087,14 @@ class AmmoEventsHandler:
         self._last_missile_count = missiles_snapshot
 
     def deploy_flares_on_new_incoming(self) -> bool:
-        """Deploy flares in a burst when a new incoming OCR detection arrives."""
-        incoming_detected, _, _ = self._analyzer.get_incoming_cache_result()
-        incoming_ts = self._analyzer.get_incoming_cache_timestamp()
-
-        if not (incoming_detected and incoming_ts > self._last_incoming_alert_ts):
+        """The main loop's pickup of a new alert edge. ADR 254: the trigger thread drops
+        the flares as soon as the warning is read; this drops them only if it has not
+        (no thread, or not yet), then answers the edge with the roll, the special weapon
+        and the drone. True when an edge was answered."""
+        self.flare_trigger.fire()
+        flares_done = self.flare_trigger.take_edge()
+        if flares_done is None:
             return False
-
-        if time.time() < self._ignore_until:
-            logger.debug("Missile alert suppressed — post-respawn grace period (%.1fs remaining)",
-                         self._ignore_until - time.time())
-            self._last_incoming_alert_ts = incoming_ts
-            return False
-
-        self._last_incoming_alert_ts = incoming_ts
-        held_why = ("LOCK WARNING, not INCOMING (ADR 201)" if self._lock_warning_only()
-                    else "the special weapon is lit (ADR 198)"
-                    if self._flares_held_by_special() else None)
-        if held_why:
-            # ADR 198/200: no flares. The roll, the evade and the jet's own
-            # presses still answer the alert.
-            logger.info("\033[95m🚀 INCOMING MISSILE DETECTED - flares held: "
-                        "%s\033[0m", held_why)
-            flares_done = threading.Event()
-            flares_done.set()
-            self._flare_roll(flares_done)
-            self.tick_special_weapon(incoming_edge=True)
-            self.tick_auxiliary_feature(incoming_edge=True)
-            return True
-        logger.info("\033[95m🚀 INCOMING MISSILE DETECTED - Deploying flares\033[0m")
-        if self._perf is not None:
-            now = time.time()
-            try:
-                self._perf.record_reaction(now - incoming_ts)
-            except Exception as e:
-                logger.warning("PerformanceTracker: record_reaction failed: %s", e)
-            # ADR 096: split that total into detector versus dispatch. Guarded
-            # separately so a diagnostic failure cannot cost the flare burst,
-            # and skipped when the marks are absent (pre-instrumentation logs).
-            try:
-                frame_ts, pass_ts, detect_done_ts = \
-                    self._analyzer.get_incoming_latency_marks()
-                if frame_ts and detect_done_ts and detect_done_ts >= pass_ts:
-                    self._perf.record_reaction_segments(
-                        capture_to_pass=max(0.0, pass_ts - frame_ts),
-                        detect=max(0.0, detect_done_ts - pass_ts),
-                        dispatch=max(0.0, now - detect_done_ts))
-                    logger.debug(
-                        "ADR096 reaction split: capture->pass %.3fs, detect %.3fs, "
-                        "dispatch %.3fs (total %.3fs)",
-                        pass_ts - frame_ts, detect_done_ts - pass_ts,
-                        now - detect_done_ts, now - frame_ts)
-            except Exception as e:
-                logger.debug("ADR096: reaction split unavailable: %s", e)
-        alert_ts = time.time()
-        if self._stats is not None:
-            self._stats.on_event("flare_burst_deployed", alert_ts)
-
-        flares_done = threading.Event()
-
-        def _flare_burst():
-            try:
-                for n in range(3):
-                    if n:
-                        time.sleep(0.3)
-                    self._ctrl.deploy_flares(hold_seconds=0.05, block=True, ignore_cancel=True)
-            finally:
-                # FR-011: the roll holds flare_roll_after_s from the last flare.
-                flares_done.set()
-            time.sleep(0.3)
-            logger.info("\033[95m🚀 Flare burst complete\033[0m")
-
-        threading.Thread(target=_flare_burst, daemon=True).start()
         self._flare_roll(flares_done)
         # ADR 173 D4: a jet whose special weapon answers an incoming missile (the
         # MiG-23's flare burst) spends it here, after the flares are under way.
@@ -1181,6 +1103,11 @@ class AmmoEventsHandler:
         # incoming missile of a life, if the missile count has not already sent it.
         self.tick_auxiliary_feature(incoming_edge=True)
         return True
+
+    def _flares_held_why(self) -> "str | None":
+        """Why this alert drops no flares (ADR 201, ADR 198), or None."""
+        return ("LOCK WARNING, not INCOMING (ADR 201)" if self._lock_warning_only()
+                else "the special weapon is lit (ADR 198)" if self._flares_held_by_special() else None)
 
     def _lock_warning_only(self) -> bool:
         """ADR 201: the alert is LOCK WARNING, not INCOMING: no flares."""
@@ -1409,8 +1336,9 @@ class AmmoEventsHandler:
         count reads `flares_at` or fewer; `ready` (the JAS39's cloak) whenever the
         icon is lit; `hold_while_incoming` (ADR 234) holds `q` from an INCOMING
         alert until its warning has gone; `hold_while_steering` (ADR 239) holds it
-        only while wingman holds a flight control key. A jet without a `special_weapon` profile, or with the ability
-        not unlocked (no icon), gets no press. Returns True when `q` went out."""
+        only while wingman holds a flight control key; `pursuit_in_range` (ADR 243)
+        taps it while a pursuit's target reads under `max_range_km`. No profile, or no
+        icon, gets no press. Returns True when `q` went out."""
         sw = self._special_weapon_profile()
         if not sw:
             return False
@@ -1423,7 +1351,7 @@ class AmmoEventsHandler:
         if trigger in AIMED_TRIGGERS:
             # ADR 186: aimed on the pursuit's own pictures (Controller), not here.
             return False
-        ability = sw.get("ability") or "special_weapon"
+        ability, detail = sw.get("ability") or "special_weapon", ""   # detail: ADR 243's range
         if trigger in HOLD_TRIGGERS and self._special_hold_active():
             # ADR 203/207: `q` is down already; the controller lets it go.
             return False
@@ -1472,6 +1400,8 @@ class AmmoEventsHandler:
             except Exception as exc:
                 log_suppressed(logger, "flight_keys_held", exc)
                 fired = False
+        elif trigger == "pursuit_in_range":   # ADR 243
+            fired, detail = pursuit_in_range(sw, self._ctrl)
         else:
             fired = True
         if trigger == "charged":
@@ -1488,8 +1418,8 @@ class AmmoEventsHandler:
                 self._stats.on_event("special_weapon_skipped", time.time())
         if not press:
             return False
-        logger.info("\033[93m✨ Special weapon %s: trigger %s, icon %s\033[0m",
-                    ability, trigger,
+        logger.info("\033[93m✨ Special weapon %s: trigger %s%s, icon %s\033[0m",
+                    ability, trigger, detail,
                     "charged" if trigger == "charged" else "READY")
         if trigger in HOLD_TRIGGERS:
             if not self._start_special_hold(trigger, sw, ability):
@@ -2092,16 +2022,15 @@ class BoundaryPerceptionHandler:
                 # (Controller.is_secondary_weapon_active's own docstring) —
                 # a known-wrong reading, not an unknown one, so it must not
                 # fall through to the "unknown counts as armed" rule above.
-                if (self._stats is not None
-                        and not had_secondary_weapon_active
-                        and (missiles is None or missiles > 0)):
+                # Every crossing counts on its round (ADR 265).
+                if self._stats is not None:
+                    armed = not had_secondary_weapon_active and (missiles is None or missiles > 0)
                     try:
-                        self._stats.on_event(
-                            "return_to_battle_with_missiles", time.time())
+                        self._stats.on_event("boundary_crossing", time.time())
+                        if armed:
+                            self._stats.on_event("return_to_battle_with_missiles", time.time())
                     except Exception:
-                        logger.debug(
-                            "stats.on_event(return_to_battle_with_missiles) "
-                            "failed", exc_info=True)
+                        logger.debug("stats.on_event for a crossing failed", exc_info=True)
                 return
             # Nothing to retract any more — the count was never incremented.
             self._rtb_false_positives += 1
@@ -2259,10 +2188,6 @@ class BehaviorTreeHandler:
         # not self._ctl_cfg, since that dict is EngageNavigator's combat gain
         # and splatting it here would silently ignore these config keys.
         attack_support_cfg = bt_cfg.get("attack_support", {}) or {}
-        self._seek_center_enabled = bool(
-            attack_support_cfg.get("seek_center_enabled", False))
-        self._seek_center_trigger_frac = float(
-            attack_support_cfg.get("seek_center_trigger_frac", 0.55))
         self._seek_center_cfg = {
             "deadband": float(
                 attack_support_cfg.get("seek_center_deadzone_deg", 15.0)) / 90.0,
@@ -2274,12 +2199,10 @@ class BehaviorTreeHandler:
             "cooldown_sec": float(
                 attack_support_cfg.get("seek_center_cooldown_s", 2.0)),
         }
-        # Rear-sector commit state (HLDD 013 Actuation): its own instance,
-        # copied from EngageNavigator._steer_intent's mechanism rather than
-        # shared with self._nav's, so an unrelated mode switch on one cannot
-        # reset the other.
-        self._seek_center_committed_sign: "float | None" = None
-        self._seek_center_shadow_count = 0
+        # ADR 266: where the aircraft is in the arena. The tree's own turn back from the
+        # edge and its way to the centre; the chase has its own.
+        self._edge_turn = EdgeTurn(ArenaGuide.of(ctrl))
+        self._centre_steer = CentreSteer(ArenaGuide.of(ctrl))
         # ADR 073 Phase 3.2a: while the Climb leaf is disabled it stays OUT of
         # the selector (a selection-only leaf would pre-empt Engage actuation —
         # not shadow). Instead an independent instance of the same condition is
@@ -2417,7 +2340,8 @@ class BehaviorTreeHandler:
                 alt_floor_override_fn=getattr(ctrl, "altitude_floor_override_m", None),
                 sustain_suppressed_fn=getattr(ctrl, "sustain_climb_suppressed", None),
                 boundary_scale_fn=(self._boundary_speed_scale
-                                   if self._boundary_speed_ref > 0 else None))
+                                   if self._boundary_speed_ref > 0 else None),
+                boundary_edge_fn=self._edge_turn.verdict)
             self._writer = make_snapshot_writer()
             self._climb_emergency_fn = getattr(self._tree, "climb_emergency_fn", None)
             self._climb_hard_emergency_fn = getattr(
@@ -2467,6 +2391,7 @@ class BehaviorTreeHandler:
         """ADR 214: the known-air way out, drawn per round at the terrain service's round edge.
         Live only, as the terrain service is."""
         self._escape = escape if escape is not None and escape.enabled else None
+        self._low_air = escape if escape is not None and escape.shadow_hold else None   # ADR 242
 
     def set_golden_paths(self, golden) -> None:
         """Design 017 phase 5b (shadow): the golden paths, logged as GOLDENPATH: on the ticks of
@@ -2648,13 +2573,12 @@ class BehaviorTreeHandler:
                 except Exception as exc:
                     log_suppressed(logger, "terrain_rock_under", exc)
             escape = self._escape
-            if escape is not None and escape.flies():
-                act = escape_act(self._ctrl, terrain, escape, map_name, reading, altitude, altitude_rate)
-            else:
-                act = terrain.action(reading)
+            act = (escape_act(self._ctrl, terrain, escape, map_name, reading, altitude, altitude_rate)
+                   if escape is not None and escape.flies() else terrain.action(reading))
             logger.debug("TERRAIN: %s arm=%s%s act=%s ms=%.0f", reading.log_text(map_name),
                          terrain.arm or "off", " WARN" if warns else "", act or "-",
                          (time.monotonic() - started) * 1000.0)
+            log_low_air(terrain, getattr(self, "_low_air", None), map_name, altitude, altitude_rate)  # ADR 242
             self._observe_golden(map_name, reading, altitude, heading)
             return act
         except Exception as exc:
@@ -2933,6 +2857,10 @@ class BehaviorTreeHandler:
         A 2-tuple (older stub or recording) leaves lateral None and the turn
         keeps its fixed direction.
         """
+        if self._edge_turn.banking:      # ADR 266
+            self._ctrl.boundary_turn_mode(
+                lateral=1.0 if self._edge_turn.banking == "left" else -1.0, from_fix=True)
+            return
         lat = None
         reading = self._boundary.reading
         if reading and len(reading) > 2:
@@ -3417,7 +3345,7 @@ class BehaviorTreeHandler:
         elif _may_fly and selection == TACTIC_ATTACK_SUPPORT:
             # HLDD 013 Phase 1: the fallback slot every other tactic already
             # outranks — nothing else is steering at all on this tick.
-            self._actuate_seek_center(_b_dist, _b_fwd, _b_lat)
+            self._actuate_seek_center()
         return False
 
     def _actuate_engage(self, components, altitude, now, steer_only: bool = False):
@@ -3487,48 +3415,12 @@ class BehaviorTreeHandler:
                                           "dir": intent.direction, "err": None,
                                           "mode": intent.mode}
 
-    def _seek_center_error_norm(self, bearing_deg: float) -> float:
-        """Rear-sector commit/release for the reciprocal boundary bearing
-        (HLDD 013 Actuation), ported from EngageNavigator._steer_intent —
-        its own instance (self._seek_center_committed_sign), reusing only
-        self._nav's configured thresholds, not its state, since the two must
-        not reset each other on an unrelated mode switch.
-        """
-        abs_bearing = abs(bearing_deg)
-        if self._seek_center_committed_sign is not None:
-            if abs_bearing < self._nav.rear_release_deg:
-                self._seek_center_committed_sign = None
-            else:
-                return self._seek_center_committed_sign
-        if abs_bearing >= self._nav.rear_commit_deg:
-            self._seek_center_committed_sign = 1.0 if bearing_deg >= 0 else -1.0
-            return self._seek_center_committed_sign
-        return max(-1.0, min(1.0, bearing_deg / 90.0))
-
-    def _actuate_seek_center(self, dist, fwd, lat):
-        """TACTIC_ATTACK_SUPPORT actuation (HLDD 013 Phase 1): roll away from
-        the nearest map-boundary point on a tick where nothing else steers at
-        all. Shadow-only until seek_center_enabled — logs what it would
-        command instead, rate-limited like ADR 117 D9's blind-skip counters.
-        """
-        if lat is None or dist is None or dist > self._seek_center_trigger_frac:
-            return
-        # Reciprocal steering error in vector space — negate both components
-        # before atan2, not bearing-plus-180 with manual wrap handling (same
-        # reason MinimapEma smooths in (x, y) rather than on the angle).
-        bearing_deg = math.degrees(math.atan2(-lat, -fwd))
-        error_norm = self._seek_center_error_norm(bearing_deg)
-        if not self._seek_center_enabled:
-            self._seek_center_shadow_count += 1
-            n = self._seek_center_shadow_count
-            if n in (1, 10, 100) or n % 500 == 0:
-                logger.info(
-                    "SEEK CENTER[shadow]: would roll err=%.2f dist=%.2f (%d so far)",
-                    error_norm, dist, n)
-            return
-        cmd = self._ctrl.orient_nose_to_target(error_norm, **self._seek_center_cfg)
-        if cmd is not None:
-            logger.debug("SEEK CENTER: roll_%s err=%.2f dist=%.2f", cmd, error_norm, dist)
+    def _actuate_seek_center(self) -> None:
+        """AttackSupport: no other tactic flies, so toward the centre of the map (ADR 266).
+        Until then this steered away from the nearest arc on the minimap, in shadow (HLDD 013)."""
+        error_norm = self._centre_steer.error_norm()
+        if error_norm:
+            self._ctrl.orient_nose_to_target(error_norm, **self._seek_center_cfg)
 
 
 class WaitingFallbackHandler:

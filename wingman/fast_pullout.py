@@ -394,6 +394,18 @@ def in_battle_fn(analyzer):
     return active
 
 
+def build_check(cfg: dict, reaction_s: float) -> FastPulloutCheck:
+    """A check with the telemetry filter's bounds and dropped-digit hold. ADR 240's
+    flight state fits its altitude with the same check."""
+    tele = (cfg or {}).get("telemetry") or {}
+    return FastPulloutCheck(
+        reaction_s=float(reaction_s),
+        min_altitude_m=float(tele.get("min_altitude_m", schema_default("telemetry.min_altitude_m"))),
+        # The telemetry filter's own settings; absent means off, as in TelemetryProcessor.
+        digit_drop_ratio=float(tele.get("digit_drop_ratio") or 0.0),
+        digit_drop_window_s=float(tele.get("digit_drop_window_s") or 0.0))
+
+
 def start_fast_pullout(cfg: dict, capture, analyzer) -> "FastPulloutMonitor | None":
     """ADR 230: build the monitor, attach it to the capture and start it, when the
     config turns it on. Returns None when it is off or cannot run: no HUD crop,
@@ -404,15 +416,9 @@ def start_fast_pullout(cfg: dict, capture, analyzer) -> "FastPulloutMonitor | No
     coords = (getattr(analyzer, "crops", None) or {}).get("ALTITUDE_SPEED")
     if coords is None or not hasattr(capture, "add_frame_observer"):
         return None
-    tele = cfg.get("telemetry") or {}
     try:
-        check = FastPulloutCheck(
-            reaction_s=float(pull.get("fast_reaction_s",
-                                      schema_default("behavior_tree.climb.pullout.fast_reaction_s"))),
-            min_altitude_m=float(tele.get("min_altitude_m", schema_default("telemetry.min_altitude_m"))),
-            # The telemetry filter's own settings; absent means off, as in TelemetryProcessor.
-            digit_drop_ratio=float(tele.get("digit_drop_ratio") or 0.0),
-            digit_drop_window_s=float(tele.get("digit_drop_window_s") or 0.0))
+        check = build_check(cfg, float(pull.get(
+            "fast_reaction_s", schema_default("behavior_tree.climb.pullout.fast_reaction_s"))))
         monitor = FastPulloutMonitor(
             coords,
             floor_m=float(pull.get("floor_m", schema_default("behavior_tree.climb.pullout.floor_m"))),

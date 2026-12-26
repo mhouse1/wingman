@@ -97,7 +97,8 @@ _STR_LIST = Leaf(types=(list,), item_types=(str,))
 # tuple (tests/test_aimed_ability.py checks), kept here so the schema stays numpy-free.
 SPECIAL_WEAPON_TRIGGERS = ("incoming", "low_flares", "low_fuel", "gun_heat", "ready",
                            "lead_aligned", "charged", "hold_to_empty", "hold_for",
-                           "hold_while_incoming", "hold_while_steering")
+                           "hold_while_incoming", "hold_while_steering",
+                           "pursuit_in_range")
 _NUM_LIST = Leaf(types=(list,), item_types=NUMBER)
 _HSV = Leaf(types=(list,), item_types=(int,), length=3)
 
@@ -136,6 +137,9 @@ _JET_PROFILE = Section(children={
         "lead": Leaf(types=(str,), choices=("green", "yellow")),
         # hold_for (ADR 207): how long `q` is held, in seconds.
         "hold_s": _num(0.1, 30),
+        # pursuit_in_range (ADR 243): the pursued target's range, in km, under which
+        # it is pressed.
+        "max_range_km": _num(0.1, 20),
     }, required=frozenset({"ability", "trigger"})),
     # Operator, 2026-11-16: the jet's auxiliary feature on `w` (was the wing
     # sweep), pressed once a life when the missile count reads `missiles_at` or
@@ -150,6 +154,9 @@ _JET_PROFILE = Section(children={
     # alert only while the special weapon's icon is greyed out (not READY).
     # Absent or false: flares on every alert, as before.
     "flares_only_when_special_grey": BOOL,
+    # ADR 248 (operator, 2026-12-22): a swing-wing jet; `w` sweeps its wings
+    # (wing_sweep.py). Not with auxiliary_feature, which also presses `w`.
+    "wing_sweep": BOOL,
     # Design 021 hit counter rev 7: the largest rise of the damage text that
     # is the gun's on this jet. Absent: gun_damage.GUN_STEP_MAX.
     "gun_step_max": _num(1),
@@ -294,6 +301,13 @@ SCHEMA = Section(
             "mode": Leaf(types=(str,), choices=("ocr", "template", "dual")),
         }),
 
+        # ADR 253: the OCR pool, sized to the machine (wingman/ocr_pool.py).
+        "ocr_pool": Section(children={
+            "workers": Leaf(types=(int,), minimum=1, default=13),
+            "torch_threads": Leaf(types=(int,), minimum=0, default=0),
+            "reserve_cpus": Leaf(types=(int,), minimum=0, default=4),
+        }),
+
         # ADR 080 / SAF-004
         "health": Section(children={
             "death_no_digits_s": SECONDS,
@@ -323,6 +337,34 @@ SCHEMA = Section(
             }),
         }),
 
+        # ADR 248: the swing-wing jets' wing sweep on `w` (wingman/wing_sweep.py).
+        "wing_sweep": Section(children={
+            # false: no press; the glyph is still read and the round line logged.
+            "enabled": Leaf(types=(bool,), default=True),
+            # Reads in a row that must agree before the wing state changes.
+            "confirm_reads": Leaf(types=(int,), minimum=1, default=2),
+            # A read older than this is no reading.
+            "stale_after_s": Leaf(types=NUMBER, minimum=0, default=5.0),
+            # The glyph's width over its length: under it swept, from it spread.
+            "split_ratio": Leaf(types=NUMBER, minimum=0.1, maximum=2, default=0.78),
+            # A pursued target under this spreads the wings (one reading).
+            "spread_under_km": Leaf(types=NUMBER, minimum=0, maximum=20, default=2.0),
+            # At or past this, on far_reads readings in a row, sweeps them back.
+            "swept_from_km": Leaf(types=NUMBER, minimum=0, maximum=20, default=2.5),
+            "far_reads": Leaf(types=(int,), minimum=1, default=2),
+            # A near reading holds the near side this long: a target around 2 km
+            # makes at most one spread and sweep-back pair in this time.
+            "near_hold_s": Leaf(types=NUMBER, minimum=0, default=10.0),
+            # D3 rules 3 and 4: nothing sweeps back under this HUD speed (kph).
+            "sweep_from_kph": Leaf(types=NUMBER, minimum=0, maximum=3000, default=650),
+            # The game ignores `w` for about 3 s after a press.
+            "min_interval_s": Leaf(types=NUMBER, minimum=0, default=3.5),
+            # A press the reading has not answered by then is repeated, up to
+            # max_presses for one wanted state.
+            "retry_s": Leaf(types=NUMBER, minimum=0, default=4.5),
+            "max_presses": Leaf(types=(int,), minimum=1, default=2),
+        }),
+
         # ADR 180 D1: the selected weapon, by its name on the weapon panel.
         "weapon": Section(children={
             "enabled": Leaf(types=(bool,), default=True),
@@ -331,10 +373,20 @@ SCHEMA = Section(
             # FR-012: battle seconds without a usable count or weapon-name read
             # before a WARNING says the crop is off the HUD. 0 = no warning.
             "panel_silent_warn_s": Leaf(types=NUMBER, minimum=0, default=120.0),
-            # Class name -> how `f` fires it and the words its weapons' names
-            # contain. Tried in order; a name in no class is tapped.
+            # ADR 246: switch to the long-range rack for a target past min_km.
+            "long_range_switch": Section(children={
+                "enabled": Leaf(types=(bool,), default=True),
+                "min_km": Leaf(types=NUMBER, minimum=0.1, maximum=20, default=2.0),
+                "confirm_reads": Leaf(types=(int,), minimum=1, default=2),
+                "settle_s": Leaf(types=NUMBER, minimum=0, default=3.0),
+                "empty_reads": Leaf(types=(int,), minimum=1, default=3),
+            }),
+            # Class name -> how `f` fires it, its range (ADR 246) and the words
+            # its weapons' names contain. Tried in order; a name in no class is
+            # tapped.
             "classes": MapOf(Section(children={
                 "fire": Leaf(types=(str,), choices=("tap", "hold_on_lead")),
+                "range": Leaf(types=(str,), choices=("short", "long")),
                 "names": _STR_LIST,
             }, required=frozenset({"fire", "names"}))),
         }),
@@ -387,6 +439,9 @@ SCHEMA = Section(
                 "charge_at": _int(1),
                 # hold_for (ADR 207): how long `q` is held, in seconds.
                 "hold_s": _num(0.1, 30),
+                # pursuit_in_range (ADR 243): the pursued target's range, in km,
+                # under which it is pressed.
+                "max_range_km": _num(0.1, 20),
             }, required=frozenset({"glyph", "trigger"}))),
             # ADR 186: an ability fired on its lead diamond.
             "aimed": Section(children={
@@ -414,6 +469,8 @@ SCHEMA = Section(
             "incoming_debounce_ms": _num(0),
             "incoming_template_scales": _NUM_LIST,
             "incoming_template_sources": _STR_LIST,
+            # ADR 254: how often the flare trigger looks for a new detection; 0 = no thread
+            "flare_trigger_poll_s": Leaf(types=NUMBER, minimum=0, default=0.025),
         }),
 
         "mission": Section(children={
@@ -583,6 +640,14 @@ SCHEMA = Section(
                 # long after its last flare, and at most flare_roll_max_s.
                 "flare_roll_after_s": Leaf(types=NUMBER, minimum=0, default=2.0),
                 "flare_roll_max_s": Leaf(types=NUMBER, minimum=0, default=15.0),
+                # ADR 250: in a `short` round (share; 0 = off) a roll begun while the
+                # chase had its target within view_s lets go of the key at max_s, and
+                # its wait goes on, so the same warning starts no second roll.
+                "chase_roll": Section(children={
+                    "share": Leaf(types=NUMBER, minimum=0, maximum=1, default=0.0),
+                    "max_s": Leaf(types=NUMBER, minimum=0, default=1.5),
+                    "view_s": Leaf(types=NUMBER, minimum=0, default=2.0),
+                }),
             }),
             # ADR 134: hold the afterburner whenever fuel is above the floor
             # and nothing higher-priority (eject/evade/climb) needs the key.
@@ -737,8 +802,6 @@ SCHEMA = Section(
             # coarse_min_hold_s/etc (see the HLDD's Actuation section for why
             # this must not resolve to self._ctl_cfg's combat tuning).
             "attack_support": Section(children={
-                "seek_center_enabled": BOOL,
-                "seek_center_trigger_frac": FRACTION,       # matches boundary_near_frac
                 "seek_center_deadzone_deg": _num(0, 180),   # matches bearing_deadzone_deg's range
                 "seek_center_kp": _num(0),
                 "seek_center_min_hold_s": SECONDS,
@@ -919,6 +982,24 @@ SCHEMA = Section(
             "squadron": Leaf(types=(str,), default="Mobius Squadron"),
             "capture": Leaf(types=(bool,), default=False),
         }),
+        # ADR 256: teams of two wingmen in one party, each seat a WINGMAN_ACCOUNT
+        # ("main" for make r1). None ship: the roster and the names are the
+        # operator's (config.local.yaml).
+        "teams": Section(children={
+            "enabled": Leaf(types=(bool,), default=False),
+            "names": MapOf(STR),
+            "roster": MapOf(Section(children={"leader": STR, "member": STR},
+                                    required=frozenset({"leader", "member"}))),
+            "join_wait_s": Leaf(types=(int, float), default=90.0, minimum=5.0),
+            "retry_after_s": Leaf(types=(int, float), default=60.0, minimum=0.0),
+            "alone_alarm_s": Leaf(types=(int, float), default=900.0, minimum=0.0),  # ADR 262
+            "step_timeout_s": Leaf(types=(int, float), default=8.0, minimum=0.5),
+            "capture": Leaf(types=(bool,), default=True),
+            # ADR 258, `make team-report`: two seats' rounds are one when their starts are
+            # this close, and sessions this close are one team session.
+            "pair_within_s": Leaf(types=(int, float), default=60.0, minimum=1.0),
+            "session_gap_s": Leaf(types=(int, float), default=900.0, minimum=0.0),
+        }),
         # ADR 167: each round's jet, read off the lobby.
         "jet_name": Section(children={
             "capture": Leaf(types=(bool,), default=False),
@@ -928,6 +1009,28 @@ SCHEMA = Section(
         # Off unless the operator turns it on in config.local.yaml.
         "score_dashboard": Section(children={
             "enabled": Leaf(types=(bool,), default=False),
+        }),
+        # Design 023: the fleet link between VEDA and its peers (wingman/fleet.py,
+        # scripts/fleet.py). Off unless a host turns it on in config.local.yaml, where its
+        # peers' names and addresses go: the repository is public.
+        "fleet": Section(children={
+            "enabled": Leaf(types=(bool,), default=False),
+            # This host's fleet name: its folder under fleet/ and `host` in Postgres.
+            # None: the hostname.
+            "name": Leaf(types=(str,), allow_none=True, default=None),
+            # Where a peer leaves its finished files for VEDA's pull, outside the checkout.
+            "outbox": Leaf(types=(str,), default="~/.local/share/wingman/outbox"),
+            # A file stays in the outbox this many days after it entered.
+            "outbox_days": Leaf(types=NUMBER, minimum=1, maximum=365, default=14),
+            "pull": Section(children={
+                # VEDA only. Each peer: {name, address, checkout}. `checkout` is the peer's
+                # checkout relative to its login's home, when not at this one's path.
+                "hosts": Leaf(types=(list,), item_types=(dict,), default=[]),
+                # The pull key, which a peer's authorized_keys roots at its outbox.
+                "key": Leaf(types=(str,), default="~/.ssh/wingman_fleet"),
+                "bwlimit_kbps": Leaf(types=(int,), minimum=100, maximum=1000000, default=2000),
+                "interval_min": Leaf(types=NUMBER, minimum=1, maximum=1440, default=15),
+            }),
         }),
         "depth_view": Section(children={
             "enabled": Leaf(types=(bool,), default=False),
@@ -1241,8 +1344,36 @@ SCHEMA = Section(
                 "max_step": Leaf(types=NUMBER, minimum=0, maximum=1, default=0.10),
                 "step_rounds": Leaf(types=NUMBER, minimum=1, default=30),
             }),
-            # Design 021 Phase 5 (shadow): where the tracked target is going,
-            # logged and drawn on the HUD. Nothing flies on it.
+            # ADR 245: `1`, the game's "Moving to" emote, when the chase takes a
+            # target, so the other players know where wingman is going.
+            "moving_to_emote": Section(children={
+                "enabled": Leaf(types=(bool,), default=True),
+                # A target that takes the steering after this long with none is
+                # a new engagement, and so is one the tracker locked afresh after
+                # forgetting the last.
+                "gap_s": Leaf(types=NUMBER, minimum=0, default=10.0),
+                # The least time between two emotes.
+                "cooldown_s": Leaf(types=NUMBER, minimum=0, default=5.0),
+                # How long the key is held: a shorter tap can fall inside one
+                # game frame, press and release together, and go unseen.
+                "hold_s": Leaf(types=NUMBER, minimum=0.05, maximum=1.0, default=0.15),
+                # Look for the bubble this long after a press, and press again
+                # without one, up to `retries` times; 0 = no check. A picture
+                # with no bubble is kept as emote_none_*.png in tests/test-output.
+                "check_after_s": Leaf(types=NUMBER, minimum=0, maximum=10, default=1.0),
+                "retries": Leaf(types=(int,), minimum=0, maximum=3, default=1),
+                # Press only with the target's marker this close to the
+                # crosshair (the larger normalised error), so the game pins the
+                # bubble on wingman's target; 0 = press at once.
+                "aim_err": Leaf(types=NUMBER, minimum=0, maximum=1, default=0.2),
+                # A new goal must hold this long before its emote: the goal can
+                # flip between resupply and target every half second.
+                "dwell_s": Leaf(types=NUMBER, minimum=0, maximum=10, default=1.0),
+                # Repeat the emote this often while one objective holds; 0 = once.
+                "refresh_s": Leaf(types=NUMBER, minimum=0, maximum=120, default=20.0),
+            }),
+            # Design 021 Phase 5: where the tracked target is going, logged and
+            # drawn on the HUD; ADR 247's `lead` rounds steer on it.
             "target_projection": Section(children={
                 "enabled": Leaf(types=(bool,), default=True),
                 # Seconds of the target's own motion the point leads by, for
@@ -1254,6 +1385,12 @@ SCHEMA = Section(
                 "offset_px": Leaf(types=(list,), item_types=NUMBER, length=2,
                                   default=[14, 4]),
                 "smooth_s": Leaf(types=NUMBER, minimum=0, default=0.4),
+                # ADR 247: the share of rounds whose chase steers on the point
+                # (arm `lead`), the longest lead it steers on (px at 1200 high,
+                # direction kept), and the smoothing of that lead.
+                "aim_share": Leaf(types=NUMBER, minimum=0, maximum=1, default=0.0),
+                "aim_max_px": Leaf(types=NUMBER, minimum=0, default=120.0),
+                "aim_smooth_s": Leaf(types=NUMBER, minimum=0, default=0.3),
             }),
             "empty_confirm_reads": _int(1),
             "steer_interval_s": SECONDS,    # CR-018-01
@@ -1309,10 +1446,39 @@ SCHEMA = Section(
             "air_superiority": Section(children={
                 "enabled": Leaf(types=(bool,), default=False),
                 "actuate": Leaf(types=(bool,), default=False),
+                # ADR 263: the share of rounds that fly low through such a point and
+                # come back until it is captured. 0 = off.
+                "point_run": Section(children={
+                    "share": Leaf(types=NUMBER, minimum=0, maximum=1, default=0.0),
+                    "start_within_m": Leaf(types=NUMBER, minimum=300, maximum=8000, default=4500.0),
+                    "level_m": Leaf(types=NUMBER, minimum=0, maximum=8000, default=1000.0),
+                    "above_m": Leaf(types=NUMBER, minimum=0, maximum=1000, default=200.0),
+                    "max_dive_deg": Leaf(types=NUMBER, minimum=0, maximum=60, default=25.0),
+                    "max_below_deg": Leaf(types=NUMBER, minimum=0, maximum=20, default=8.0),
+                    "pass_within_m": Leaf(types=NUMBER, minimum=300, maximum=5000, default=1500.0),
+                    "climb_deg": Leaf(types=NUMBER, minimum=0, maximum=45, default=15.0),
+                    "over_m": Leaf(types=NUMBER, minimum=0, maximum=2000, default=400.0),
+                    "away_m": Leaf(types=NUMBER, minimum=0, maximum=5000, default=1400.0),
+                    "max_passes": Leaf(types=(int,), minimum=1, maximum=10, default=3),
+                    "max_s": Leaf(types=NUMBER, minimum=1, maximum=300, default=90.0),
+                    "lost_s": Leaf(types=NUMBER, minimum=1, maximum=60, default=10.0),
+                    "rest_s": Leaf(types=NUMBER, minimum=0, maximum=300, default=30.0),
+                }),
             }),
             "search_look_down_pulse_s": SECONDS,
             "search_look_down_interval_s": SECONDS,
             "search_look_down_min_deg": _num(-90, 0),
+            # ADR 266 (operator, 2026-12-25): the turn back from the arena's edge, and toward
+            # the centre with nothing to fly at.
+            "arena": Section(children={
+                "enabled": Leaf(types=(bool,), default=False),
+                "edge_turn_s": Leaf(types=NUMBER, minimum=0, maximum=30, default=7.0),
+                "edge_release_deg": Leaf(types=NUMBER, minimum=5, maximum=90, default=60.0),
+                "edge_max_s": Leaf(types=NUMBER, minimum=1, maximum=60, default=20.0),
+                "centre_beyond_m": Leaf(types=NUMBER, minimum=0, default=3000.0),
+                "centre_off_deg": Leaf(types=NUMBER, minimum=1, maximum=90, default=25.0),
+                "centre_on_deg": Leaf(types=NUMBER, minimum=1, maximum=90, default=10.0),
+            }),
             "search_climb_alt_m": Leaf(types=NUMBER, minimum=0, default=0.0),
             "search_climb_max_deg": Leaf(types=NUMBER, minimum=0, maximum=90, default=30.0),
             "dive_safety": BOOL,   # operator, 2026-09-26
@@ -1474,6 +1640,8 @@ SCHEMA = Section(
             # kill floor at -1,480 m (measured 2026-11-07).
             "min_altitude_m": Leaf(types=NUMBER, maximum=0, default=-1600.0),
             "max_speed_change_mph_s": _num(0),
+            # ADR 264: a fall in speed faster than this waits for a second reading.
+            "max_speed_fall_kph_s": Leaf(types=NUMBER, minimum=0, default=300.0),
             "max_altitude_change_fps": _num(0),
             "plausibility_margin": _num(0),
             "max_gate_dt_s": SECONDS,
@@ -1531,7 +1699,9 @@ SCHEMA = Section(
             # Crucible: 0 fixes in 13 rounds at the shared 34; 10 of 12 live grabs fixed at
             # 19 to 23 (Design 020, 2026-11-08).
             "maps": MapOf(Section(children={"minimap": STR, "height": STR,
-                                            "mpp_at_320px": Leaf(types=NUMBER, minimum=1)})),
+                                            "mpp_at_320px": Leaf(types=NUMBER, minimum=1),
+                                            # ADR 266: the arena's edge, from the map's centre.
+                                            "arena_radius_m": Leaf(types=NUMBER, minimum=1000)})),
             # ttc_m: the path must clear the ground by this much (Design 020, 39 live
             # crashes: 0 m warned 67% at 4.6% of ordinary ticks, 150 m 85% at 6.6%).
             "clearance_margin_m": Leaf(types=NUMBER, minimum=0, default=150.0),
@@ -1695,6 +1865,9 @@ SCHEMA = Section(
                 "min_known_s": Leaf(types=NUMBER, minimum=0, maximum=10, default=1.0),
                 "hold_s": Leaf(types=NUMBER, minimum=0, maximum=10, default=4.0),
                 "golden_halfwidth_m": Leaf(types=NUMBER, minimum=0, maximum=1000, default=150.0),
+                # ADR 242 (shadow): on every fix, holding course over the way-out horizon scored
+                # against known-good air, logged as LOWAIR:. Steers nothing; false stops the line.
+                "shadow_hold": Leaf(types=(bool,), default=True),
             }),
         }),
 
@@ -1723,16 +1896,36 @@ SCHEMA = Section(
             "max_step": Leaf(types=(int,), minimum=1, default=1000),
             "audit_dir": Leaf(types=(str,), default=""),
         }),
+        # ADR 240 (Design 022 low flight, step 1): the state on every picture, shadow.
+        "flight_state": Section(children={
+            "enabled": Leaf(types=(bool,), default=False),
+            "turn_window_s": Leaf(types=NUMBER, minimum=0.2, default=1.0),
+            "max_heading_age_s": Leaf(types=NUMBER, minimum=0.1, default=1.0),
+            "speed_fixes": Leaf(types=(int,), minimum=2, default=3),
+            "max_fix_gap_s": Leaf(types=NUMBER, minimum=0.5, default=3.0),
+            "max_carry_s": Leaf(types=NUMBER, minimum=0.5, default=4.0),
+            "log_every_s": Leaf(types=NUMBER, minimum=1, default=600.0),
+        }),
         # ADR 237 (Design 022 Phase 7): the operator's keys through each takeover.
         "demonstration": Section(children={
             "enabled": Leaf(types=(bool,), default=False),
             "dir": Leaf(types=(str,), default="test_screenshots/demonstrations"),
             "poll_s": Leaf(types=NUMBER, minimum=0.005, default=0.02),
+            # ADR 241: the picture at the operator's press of these keys, at most
+            # one a shot_gap_s. None by default.
+            "shot_keys": Leaf(types=(list,), item_types=(str,), default=[]),
+            "shot_gap_s": Leaf(types=NUMBER, minimum=0.0, default=1.0),
         }),
         "session_cycle": Section(children={
             "enabled": Leaf(types=(bool,), default=False),
             "rounds": Leaf(types=(int,), minimum=1, default=2),
             "wait_s": Leaf(types=NUMBER, minimum=0, default=120.0),
+            # ADR 260 — a failure closes the game and relaunches, within a limit.
+            "recovery": Section(children={
+                "max_relaunches": Leaf(types=(int,), minimum=0, default=3),
+                "window_s": Leaf(types=NUMBER, minimum=0, default=7200.0),
+                "operator_quiet_s": Leaf(types=NUMBER, minimum=0, default=900.0),
+            }),
         }),
         # ADR 092 — leak gate thresholds.
         "leak_gate": Section(children={

@@ -8,11 +8,10 @@ the dialog and exited 0, so make r3 did not relaunch.
 
 A fresh launch loads the update, so wingman now clicks nothing, closes the game
 and exits with the ADR 202 code. The pixels are tested in
-tests/test_stall_crops_ocr.py (slow, real OCR); these pin the relaunch rule, the
-gate and the wiring.
+tests/test_stall_crops_ocr.py (slow, real OCR) and main()'s exit in
+tests/test_main_exits.py; these pin the relaunch rule, the gate and the handler.
 """
 
-import re
 import time
 from pathlib import Path
 
@@ -113,18 +112,3 @@ def test_the_handler_sets_the_flag_and_clicks_nothing():
     for call in ("ctrl.", "click_crop(", "press_escape("):
         assert call not in branch, "RELOAD NOW applies the update; wingman clicks nothing"
     assert handler.index(f'if crop == "{CROP}":') < handler.index("popup_click_allowed")
-
-
-def test_the_loop_asks_the_cycle_and_breaks_either_way():
-    block = MAIN_SRC[MAIN_SRC.index("if update_reload.is_set():"):]
-    block = block[:block.index("break") + len("break")]
-    assert "cycle.relaunch_for_reload(ctrl.finish_round_requested())" in block
-    assert re.search(r"update_reload_exit = True\n", block)
-    assert re.search(r"else:\n(.*\n){1,8}?\s+update_required_exit = True\n", block)
-
-
-def test_the_shutdown_closes_the_game_and_cycles():
-    close = MAIN_SRC[MAIN_SRC.index("elif update_reload_exit:"):]
-    close = close[:close.index("elif standby_armed:")]
-    assert "_close_session()" in close
-    assert "cycle_restart = _cycle_wait(cycle, exit_requested, logger)" in close

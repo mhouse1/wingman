@@ -46,6 +46,16 @@ def main(argv) -> int:
         return 2
 
     reg = prefix / "user.reg"
+    if not prefix.exists():
+        # A new account's prefix: Proton builds it fresh on its first launch
+        # (Job Aid 014, Step 1). Never cp -a another prefix — a real copy
+        # carries that account's login.
+        print(f"ERROR: {prefix} does not exist yet. Build it once (Job Aid 014, Step 1):\n"
+              f"  make g WINE_PREFIX={prefix}\n"
+              f"then quit from inside the game (ESC, Exit to Desktop) without logging in,\n"
+              f"and launch the account's gN target to log in (Step 2).\n"
+              f"Either launch stops any game that is running.")
+        return 1
     if not reg.is_file():
         print(f"ERROR: no user.reg under {prefix} — is that a Wine prefix?")
         return 1

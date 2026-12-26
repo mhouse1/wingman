@@ -2,11 +2,14 @@
 
 | Status | Date       | Wingman Version |
 |--------|------------|-----------------|
-| Draft  | 2026-10-02 | 1.9.0           |
+| Resolved | 2026-10-02 | 1.9.0         |
 
 ## Summary
 
-**Status: cause measured 2026-10-02; fix in ADR 157, live validation pending.**
+**Status: resolved. Cause measured 2026-10-02; prevented by
+[ADR 157](../adr/157-release-modifiers-left-held-on-the-nested-display.md) and, since it came back on
+2026-12-09, repaired by [ADR 220](../adr/220-a-framed-game-window-is-put-back-to-borderless.md). Both
+seen working live by 2026-12-20. The frame can still show for about a second.**
 Pressing Enter in the game window (the manual-takeover key) made the Metalstorm
 window inside the Wine desktop grow a title bar with minimise, maximise and
 close buttons. The game had switched from borderless to a framed window:
@@ -62,3 +65,34 @@ the time of the toggle.
 |---|---|---|---|---|
 | 2026-10-02 06:43 (`make r1`) | `85e66ab`+ ADR 156, no guard | framed at about 06:53, 07:01:28, 07:10:13 and 07:11:06, each on an Enter after Alt had been left held (6.3 s, 3.3 s, 14.3 s) | none (no guard) | put back by hand with XTest Alt+Enter, or by the operator's next Enter. Session ended 07:12:55 by SIGTERM when the harness stopped its 30-minute background task |
 | 2026-10-02 07:15 (`make r1 GAME_LAUNCH_DEPS=`, attached) | `85e66ab`+ ADR 156 and ADR 157 guard | none | 0: no modifier was left held during the run | guard loaded (`ADR 157: releasing modifier keys held on :3 for more than 1.5s`), not exercised. 7m 21s, 1 mission; operator stopped it with `z` at the lobby at 07:22:36 |
+
+## Recurrence, 2026-12-09
+
+The operator reported the frame again on entering manual mode
+([Action Item 006](../action-item/006-fix-window-frame-appearing.md)). Four Enters between 06:04:20
+and 06:04:29 all logged `mods=none`, and the 06:08:47 screenshot shows the title bar. The session
+logged no `XKey: released` line, so ADR 157's guard never saw a modifier held for 1.5 s. That is the
+gap ADR 157 names: after an Alt+Tab away and back within 1.5 s, Xwayland clears the key before the
+guard looks, and Wine keeps it. ADR 220 repairs the frame itself, whatever caused it.
+
+## Live check, 2026-12-15 to 2026-12-23
+
+VEDA's logs that load both guards: 141 sessions, 160 hours.
+
+- **ADR 157:** 174 releases of a held modifier. In 55 cases an Enter followed in the same session,
+  and the first one never framed the window.
+- **ADR 220:** one frame, put back by the first Alt+Enter. Its Enter came 4.5 minutes after the last
+  ADR 157 release, and an Enter 4 s earlier had not framed the window, so this was probably the same
+  short Alt+Tab gap (inferred: the log does not show the Alt key).
+
+From `logs/wingman_20261221_004130.log`, 2026-12-20:
+
+```
+23:35:25,323  maneuver key 'enter' pressed - entering GAME_BATTLE_MANUAL … mods=none
+23:35:26,208  XKey: 'enter' on :3 not delivered (state=0x18)
+23:35:26,208  ADR 220: game window on :3 grew a frame (1928x1234 in 1920x1200) … sent Alt+Enter … (attempt 1, 1 this session)
+23:35:26,709  ADR 220: game window on :3 is borderless again, 1.0s after it grew a frame
+23:40:03,442  Game state: GAME_BATTLE_MANUAL → GAME_END_B
+```
+
+Impulse adds nothing either way: 41 sessions with no frame, but no Enter was pressed there.

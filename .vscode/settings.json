@@ -1,0 +1,9 @@
+{
+  // Anomaly 026: wingman's capped capture folders turn over hundreds of files an
+  // hour. Watching them floods the Explorer and freezes the VS Code window.
+  // Excluded folders still show in the Explorer; refresh it to see new files.
+  "files.watcherExclude": {
+    "**/test_screenshots/**": true,
+    "**/docs/performance/current/**": true
+  }
+}

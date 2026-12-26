@@ -32,6 +32,10 @@ class PerceptionFake:
     def get_telemetry(self):
         return None
 
+    def hud_telemetry_age_s(self) -> float:
+        # The real analyzer stamps the HUD as seen when it is built (ADR 195).
+        return 0.0
+
     def get_ammo_missiles(self):
         return None
 

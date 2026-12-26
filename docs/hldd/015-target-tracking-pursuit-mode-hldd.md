@@ -2011,7 +2011,9 @@ one:
    Strategy item 4) is what should answer it. **Now live (2026-09-24):** with
    the time cap removed nothing bounds a pursuit's duration; see "No time
    cap" in Configuration Additions for the measured exposure and what
-   guards exist.
+   guards exist. **Answered 2026-12-25: yes.** 43 of 44 crossings came in the
+   chase, and it now turns back from the edge itself
+   ([ADR 266](../adr/266-wingman-turns-back-from-the-arenas-edge-and-flies-to-the-centre-when-nothing-guides-it.md)).
 4. Should target selection during pursuit mode reuse Design 005's existing
    nearest-to-last/nearest-to-center persistence rule as-is, or would the
    extra time (versus a brief dive window) justify more willingness to

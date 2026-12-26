@@ -550,11 +550,15 @@ def test_flares_remain_the_sole_automation_during_takeover():
 def test_the_guard_sits_at_the_single_key_press_choke_point():
     """Enforcing at each caller would leave wingman holding a control surface
     the first time one is missed — there are mission threads, tactic holds,
-    weapon and padlock loops and recovery paths."""
+    weapon and padlock loops and recovery paths. Since Code Review 023 R1 the
+    choke point is the input layer's tap, which asks the controller's takeover
+    check through the callable the controller gives it."""
     import pathlib
-    src = pathlib.Path("wingman/controller.py").read_text()
-    body = src[src.index("def _execute_key_press("):src.index("def _execute_key_press(") + 2000]
-    assert "_manual_takeover_active()" in body
+    src = pathlib.Path("wingman/input_layer.py").read_text()
+    body = src[src.index("def execute_key_press("):src.index("def execute_key_press(") + 2000]
+    assert "self.takeover_active()" in body
+    ctrl_src = pathlib.Path("wingman/controller.py").read_text()
+    assert "takeover_active=lambda: self._manual_takeover_active()" in ctrl_src
 
 
 def test_takeover_is_driven_from_the_fsm_entry_hook():

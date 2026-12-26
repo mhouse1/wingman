@@ -6,6 +6,7 @@ import pytest
 
 from wingman.mission_stats import MissionStatsTracker
 from wingman.round_performance import RoundPerformance
+from wingman.stall_guard import SlowSpells
 
 
 # ---------------------------------------------------------------------------
@@ -458,6 +459,21 @@ class TestJsonSerialisation:
         assert data["run_id"] == "test_run_002"
         assert len(data["missions"]) == 1
         assert data["missions"][0]["outcome"] == "click_to"
+
+    def test_each_round_records_its_slow_spells(self, tmp_path):
+        """ADR 264: the count and the seconds are filled while the round is flown."""
+        spells = SlowSpells(floor_kph=300.0, confirm=2)
+        t = MissionStatsTracker(version="test", output_dir=str(tmp_path), slow_spells=spells)
+        t._startup_done = True
+        for battle, speeds in ((0.0, (500, 280, 250, 310)), (100.0, (500, 600))):
+            _enter_battle(t, ts=battle)
+            for i, speed in enumerate(speeds):
+                spells.note(speed, battle + 1.5 * i)
+            _leave_battle(t, ts=battle + 50.0)
+        t.finalize(run_id="test_run_003")
+        data = json.loads((tmp_path / "current" / "run_test_run_003_stats.json").read_text())
+        assert [m["slow_spells"] for m in data["missions"]] == [
+            {"count": 1, "seconds": 3.0}, {"count": 0, "seconds": 0.0}]
 
     def test_run_id_defaults_to_session_timestamp(self, tmp_path):
         t = _tracker(tmp_path)
@@ -1044,6 +1060,19 @@ class TestMissionTrialTag:
         t.on_event("death_card_no_card", 250.0)
         _leave_battle(t, ts=400.0)
         assert t.finalize()["missions"][0]["no_card_deaths"] == 2
+
+    def test_arena_exits_are_counted_by_round(self, tmp_path):
+        """ADR 265: each confirmed flight out of the arena, on the round it happened in."""
+        t = _tracker(tmp_path)
+        t._startup_done = True
+        t.on_event("boundary_crossing", 50.0)         # before any round: not counted
+        _enter_battle(t, ts=100.0)
+        t.on_event("boundary_crossing", 150.0)
+        t.on_event("boundary_crossing", 250.0)
+        _leave_battle(t, ts=400.0)
+        _enter_battle(t, ts=500.0)
+        _leave_battle(t, ts=800.0)
+        assert [m["arena_exits"] for m in t.finalize()["missions"]] == [2, 0]
 
     def test_a_stale_arm_does_not_tag_a_later_round(self, tmp_path):
         """A draw with no round after it (a launch that never reached battle) must not

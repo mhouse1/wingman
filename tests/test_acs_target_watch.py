@@ -207,12 +207,14 @@ def test_the_last_lifes_climb_ends_when_the_respawn_starts(monkeypatch):
     assert _wait(lambda: not ctrl.is_spawn_guarding())
 
 
-def test_a_j20_respawn_leaves_a_running_climb_alone(monkeypatch):
+def test_every_respawn_ends_the_last_lifes_climb(monkeypatch):
+    """ADR 266: 21% of the lives it held the nose up into began facing out of the arena,
+    against 7% with the guard's own pulses."""
     ctrl, presses, ts = _guard_ctrl(monkeypatch, "j20")
     ctrl._climbing.set()
     ctrl._climb_stop.clear()
     ctrl.start_spawn_guard()
-    assert not ctrl._climb_stop.is_set()
+    assert ctrl._climb_stop.is_set()
     ts["v"] = 2.0
     assert _wait(lambda: not ctrl.is_spawn_guarding())
 

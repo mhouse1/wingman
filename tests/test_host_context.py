@@ -123,21 +123,8 @@ def test_nothing_warns_about_load():
 
 
 # --- ordering: load_end must beat the run-file write ------------------------
-
-def test_load_end_is_captured_before_analyzer_cleanup():
-    """The run file is written from inside analyzer.cleanup() -> on_session_end().
-    A load_end recorded after that call is silently dropped: the file writes
-    fine, just without the field. That is what happened on 2026-08-26 14:37,
-    which produced a session record with load_start and no load_end."""
-    lines = Path("wingman/main.py").read_text().splitlines()
-    def find(needle):
-        # Code only: prose about analyzer.cleanup() appears in nearby comments.
-        return [i for i, l in enumerate(lines)
-                if needle in l and not l.strip().startswith("#")]
-    end, cleanup = find("load_end="), find("analyzer.cleanup()")
-    assert end and cleanup, (end, cleanup)
-    assert max(end) < min(cleanup), "load_end is captured after the run file is written"
-
+# test_session_shutdown.py runs the shutdown and checks it; test_main_exits.py reads the
+# load_end that the real main() wrote.
 
 def test_on_session_end_is_what_writes_the_run_file():
     """Pins the coupling the test above depends on. If the write moves out of

@@ -43,8 +43,10 @@ def test_punctuation_keys_resolve_through_the_alias_table():
 
 
 @pytest.mark.parametrize("closure, expected", [
-    ("_stop_watcher", {"iter_done", "d_ctrl", "d_rec", "ctx", "tally", "deaf_restart"}),
-    ("_record_handler", {"_ef", "d_rec", "display_name"}),
+    ("_stop_watcher", {"iter_done", "d_ctrl", "d_rec", "ctx", "tally", "deaf_restart",
+                       "started", "heard"}),
+    ("_record_handler", {"_ef", "d_rec", "display_name", "tally", "started", "heard",
+                         "operator_keycodes"}),
 ])
 def test_listener_closures_bind_their_loop_variables(closure, expected):
     """ruff B023. `_stop_watcher` runs in its own thread and can outlive the
@@ -1237,3 +1239,191 @@ def test_a_deaf_listener_that_will_not_restart_is_an_error(monkeypatch, caplog):
         until=lambda: any("did not restart" in r.getMessage() for r in caplog.records))
     errors = [r.getMessage() for r in records if r.levelname == "ERROR"]
     assert any(m.startswith("XKey[:9]: the deaf listener did not restart") for m in errors)
+
+
+# --- Anomaly 024: a listener deaf from its start is probed, not waited out ---
+# Six sessions from 2026-12-10 to 2026-12-13 had the :3 listener hear nothing
+# from the moment it started. The watchdog above needs wingman's own presses,
+# which come only in battle, so the operator's Enter went unheard for 1 to 4
+# minutes of lobby, matchmaking and battle. A new recording on the injection
+# display is now tested with one press of a keycode that has no keysym.
+
+def test_the_probe_key_is_the_highest_keycode_with_no_keysym():
+    import types
+
+    def _display(mapping):
+        return types.SimpleNamespace(
+            display=types.SimpleNamespace(info=types.SimpleNamespace(
+                min_keycode=8, max_keycode=8 + len(mapping) - 1)),
+            get_keyboard_mapping=lambda first, count: mapping)
+
+    assert input_linux._probe_keycode(_display([[0, 0], [5, 6], [0], [7], [0, 0, 0], [9]])) == 12
+    assert input_linux._probe_keycode(_display([[1], [2]])) is None
+
+
+def test_the_probe_key_is_pressed_and_released_without_counting_as_wingmans(
+        xtest_env, monkeypatch):
+    monkeypatch.setattr(input_linux, "_probe_keycode", lambda d: 248)
+    monkeypatch.setattr(input_linux, "_injected_press_counts", {})
+    assert input_linux._send_probe_key(":9") == 248
+    assert [(t, k) for _, t, k in xtest_env.xtest.injected] == [(2, 248), (3, 248)]
+    assert input_linux.injected_presses(":9") == 0
+
+
+def test_a_probe_key_that_cannot_be_sent_is_not_judged(xtest_env, monkeypatch):
+    def _boom(d):
+        raise ConnectionError("gone")
+
+    monkeypatch.setattr(input_linux, "_probe_keycode", _boom)
+    assert input_linux._send_probe_key(":9") is None
+    assert input_linux._shared_display is None       # dropped, so the next use reconnects
+
+
+def _probe_rec(created, deaf_contexts, starts=True):
+    """A recording that reports StartOfData (unless `starts` is False) and hears
+    a delivered key unless its context (counted from 1) is in `deaf_contexts`."""
+    import types
+
+    class _Ctx:
+        def __init__(self, n):
+            self.n = n
+            self.disabled = threading.Event()
+
+    class _Rec:
+        active = []
+
+        def __init__(self, name):
+            self.name = name
+            self.display = types.SimpleNamespace(
+                socket=None, info=types.SimpleNamespace(min_keycode=8, max_keycode=255))
+
+        def get_keyboard_mapping(self, first, count):
+            return [(0,)] * count
+
+        def keysym_to_keycode(self, ks):
+            return 36
+
+        def record_create_context(self, *a, **k):
+            created.append(self.name)
+            return _Ctx(len(created))
+
+        def record_enable_context(self, ctx, handler):
+            self.ctx, self.handler = ctx, handler
+            _Rec.active.append(self)
+            if starts:
+                handler(types.SimpleNamespace(category=4))
+            ctx.disabled.wait(timeout=20)
+
+        def deliver(self):
+            if self.ctx.n not in deaf_contexts:
+                self.handler(types.SimpleNamespace(category=0, data=b"\0" * 32))
+
+        def record_disable_context(self, ctx):
+            ctx.disabled.set()
+
+        def record_free_context(self, ctx):
+            pass
+
+        def flush(self):
+            pass
+
+        def close(self):
+            pass
+
+    return _Rec
+
+
+def _run_probe(monkeypatch, caplog, rec_class, display, until, settle_s=0.5):
+    import sys
+    import types
+
+    _fake_xlib(monkeypatch, rec_class)
+    event = types.SimpleNamespace(type=2, detail=248, send_event=0, state=0)
+    sys.modules["Xlib.protocol"].rq = types.SimpleNamespace(
+        EventField=lambda *_: types.SimpleNamespace(
+            parse_binary_value=lambda data, *_: (event, b"")))
+    monkeypatch.setattr(input_linux, "_TALLY_INTERVAL_S", 60.0)   # no battle watchdog here
+    monkeypatch.setattr(input_linux, "_PROBE_START_WAIT_S", 0.3)
+    monkeypatch.setattr(input_linux, "_PROBE_HEAR_WAIT_S", 0.2)
+    monkeypatch.setenv("DISPLAY", ":0")
+    monkeypatch.setattr(input_linux, "_injection_display", ":9")
+    sent = []
+
+    def _send(name):
+        sent.append(name)
+        rec_class.active[-1].deliver()
+        return 248
+
+    monkeypatch.setattr(input_linux, "_send_probe_key", _send)
+    kbd = input_linux._LinuxXTestKeyboard()
+    with caplog.at_level("INFO", logger="wingman.input_linux"):
+        loop = threading.Thread(target=kbd._listener_loop, args=(display,), daemon=True)
+        loop.start()
+        deadline = time.time() + 8.0
+        while time.time() < deadline and not until():
+            time.sleep(0.05)
+        time.sleep(settle_s)
+        kbd._stop.set()
+        for rec in rec_class.active:
+            rec.ctx.disabled.set()
+        loop.join(timeout=5.0)
+    assert not loop.is_alive()
+    return [(r.levelname, r.getMessage()) for r in caplog.records], sent
+
+
+def _logged(records, text):
+    return [m for _, m in records if text in m]
+
+
+def test_a_listener_deaf_from_its_start_is_restarted_before_wingman_presses_anything(
+        monkeypatch, caplog):
+    created = []
+    rec_class = _probe_rec(created, deaf_contexts={1})
+    records, sent = _run_probe(monkeypatch, caplog, rec_class, ":9",
+                               until=lambda: "listener hears keys" in caplog.text)
+    assert input_linux.injected_presses(":9") == 0          # no battle keys at all
+    assert _logged(records, "XKey[:9]: did not hear its probe key (keycode 248) within 0s; "
+                            "the recording had started - the listener is deaf; restarting it")
+    assert created.count(":9") == 2, created               # restarted once, then kept
+    assert _logged(records, "XKey[:9]: heard its probe key (keycode 248)")
+    assert sent == [":9", ":9"]
+
+
+def test_a_listener_that_hears_its_probe_is_kept(monkeypatch, caplog):
+    created = []
+    rec_class = _probe_rec(created, deaf_contexts=set())
+    records, sent = _run_probe(monkeypatch, caplog, rec_class, ":9",
+                               until=lambda: "listener hears keys" in caplog.text)
+    assert created.count(":9") == 1, created
+    assert sent == [":9"]
+    assert not [m for lvl, m in records if lvl in ("WARNING", "ERROR")]
+
+
+def test_a_recording_that_never_starts_and_hears_nothing_is_restarted(monkeypatch, caplog):
+    created = []
+    rec_class = _probe_rec(created, deaf_contexts={1}, starts=False)
+    records, _ = _run_probe(monkeypatch, caplog, rec_class, ":9",
+                            until=lambda: created.count(":9") >= 2)
+    assert _logged(records, "the recording never reported starting - the listener is deaf")
+
+
+def test_the_probe_stops_restarting_after_three_misses(monkeypatch, caplog):
+    created = []
+    rec_class = _probe_rec(created, deaf_contexts=set(range(1, 100)))
+    records, sent = _run_probe(monkeypatch, caplog, rec_class, ":9",
+                               until=lambda: "probe keys in a row went unheard" in caplog.text,
+                               settle_s=1.0)
+    assert len(sent) == 3
+    assert created.count(":9") == 4, created     # three restarts, then left to the watchdog
+    errors = [m for lvl, m in records if lvl == "ERROR"]
+    assert errors == ["XKey[:9]: 3 probe keys in a row went unheard - no more probe restarts "
+                      "this session; the battle watchdog still runs (SAF-001 takeover path)"]
+
+
+def test_the_operators_display_is_never_probed(monkeypatch, caplog):
+    created = []
+    rec_class = _probe_rec(created, deaf_contexts={1})
+    _, sent = _run_probe(monkeypatch, caplog, rec_class, ":0",
+                         until=lambda: bool(rec_class.active), settle_s=0.8)
+    assert sent == []
+    assert created.count(":0") == 1

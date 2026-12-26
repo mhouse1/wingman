@@ -149,12 +149,13 @@ operator presses MANUAL_TAKEOVER_KEY again in GAME_BATTLE_MANUAL; the handback
 by either key starts the mission. A press within half a second of the previous
 press is the key's auto-repeat and changes nothing. When the hold ends, the
 respawn return the takeover suspended is restored. When the
-operator presses it in GAME_UNKNOWN, wingman shall start no mission for the
-coming round and shall enter GAME_BATTLE_MANUAL, under the same hold, when that
-round reaches GAME_BATTLE; the claim ends if the state reaches GAME_LOBBY,
-GAME_WAITING or GAME_END_B first. A press in GAME_LOBBY, GAME_WAITING,
-GAME_STARTING or GAME_STARTING_STALLED is SAF-001.5's, whose hold hands the
-coming round to the operator the same way.
+operator presses it in any other state while wingman commands flight, that
+flight shall stop, and in GAME_UNKNOWN, GAME_STARTING or GAME_STARTING_STALLED
+the press also claims the coming round: wingman shall start no mission for it
+and shall enter GAME_BATTLE_MANUAL, under the same hold, when it reaches
+GAME_BATTLE; the claim ends if the state reaches GAME_LOBBY, GAME_WAITING or
+GAME_END_B first. Any other press outside the battle states is SAF-001.5's,
+whose hold hands the coming round to the operator the same way.
 <<<
 RATIONALE: >>>
 **Amended 2026-12-05 — a second Enter hands the aircraft back, and the hold's
@@ -194,19 +195,22 @@ RELATIONS:
 [REQUIREMENT]
 UID: SAF-001.5
 STATUS: Draft
-TITLE: MANUAL_TAKEOVER_KEY in the lobby hands the operator the lobby
+TITLE: MANUAL_TAKEOVER_KEY outside a battle hands the operator the game
 STATEMENT: >>>
-When the operator presses MANUAL_TAKEOVER_KEY (Enter) in GAME_LOBBY,
-GAME_WAITING, GAME_STARTING or GAME_STARTING_STALLED (the states in which the
-game shows the lobby), wingman shall hold the lobby for the operator: in those
-states it shall click nothing and press no key, and shall still read the screen
-so that the game state follows a match the operator starts or cancels. The hold
-ends when the operator
-presses MANUAL_TAKEOVER_KEY again in any state outside the battle states, or
-presses MISSION_J20_KEY, MISSION_ACS_KEY or AUTO_MISSION_KEY. A press within
-half a second of the previous press is the key's auto-repeat and changes
-nothing. If the state reaches GAME_BATTLE while the hold is in place, the round
-is the operator's under SAF-001.4's hold.
+When the operator presses MANUAL_TAKEOVER_KEY (Enter) in any state outside the
+battle states while wingman commands no flight, wingman shall hold the game for
+the operator: outside the battle states it shall click nothing and press no key,
+and shall still read the screen so that the game state follows a match the
+operator starts or cancels. While the hold is in place, a key pressed at the
+game's window shall reach no hotkey unless it is MANUAL_TAKEOVER_KEY, an arrow
+key, or pressed with ctrl+alt, and neither the session cycle's own stop nor a
+stall watchdog shall end the session. The hold ends when the operator presses
+MANUAL_TAKEOVER_KEY again in any state outside the battle states, or starts
+wingman's own work with MISSION_J20_KEY, MISSION_ACS_KEY or AUTO_MISSION_KEY. A
+press that follows text just typed at the game's window sends a message and
+leaves the hold in place. A press within half a second of the previous press is
+the key's auto-repeat and changes nothing. If the state reaches GAME_BATTLE
+while the hold is in place, the round is the operator's under SAF-001.4's hold.
 <<<
 RATIONALE: >>>
 Operator, 2026-11-30: "during game_lobby we may want to manually control the
@@ -226,9 +230,27 @@ became SAF-001.4's claim, the claim lapsed in GAME_LOBBY, and wingman clicked
 PLAY 3 s later. Three more presses in GAME_WAITING were ignored as chat. The
 operator goes by the screen, so the hold starts wherever the screen is the lobby.
 
-Enter is also the lobby chat key. A chat opened and sent with Enter toggles the
-hold twice and leaves wingman where it was; the log names each toggle. On the
-operator's desktop display Enter needs ctrl+alt (ADR 099), so typing there
+**Amended 2026-12-25 — it holds until Enter, whatever is typed.** Operator,
+2026-12-25: "in lobby manual only allow manual input until 'enter' is pressed
+again? this would allow chat to work", and of the key that stops wingman: it
+"terminates the wingman session, and requires restart, backspace is pressed in
+frustration when 'enter' key doesnt work". From 2026-12-17 to 2026-12-25 there
+were 91 holds. 30 ended on an `n` typed into the party chat, the hotkey for
+unattended mode, and at least 9 on the Enter that sent a message; wingman then
+clicked PLAY or READY under the operator's hands. On 2026-12-25 four minutes of
+chat ended the hold five times, and the operator ended the session.
+
+The operator opens the chat with the mouse, and wingman cannot see the chat box.
+It does hear every key pressed at the game's window. So under the hold those keys
+are typing and reach no hotkey, and an Enter with text typed before it is the one
+that sends the message. Text typed long ago is no message waiting to be sent: it
+went by the mouse, or was dropped. The hold starts on the end-of-round screens
+and in GAME_UNKNOWN too, where Enter was ignored or only claimed a round, because
+the operator goes by the screen. A session that ended itself under the hold,
+after its rounds or by a watchdog that counts minutes without a battle, would
+take the game from the operator just as Backspace did.
+
+On the operator's desktop display Enter needs ctrl+alt (ADR 099), so typing there
 does not toggle it.
 <<<
 RELATIONS:
@@ -333,10 +355,13 @@ key left held is auto-repeated into whatever window has focus, indefinitely.
 Incident class: NOSE_DOWN/AFTERBURNER left pressed for the whole X session
 after a mid-eject exit (pre-ADR 069 cleanup hardening), and the 2026-08-14
 stuck-'i' incident (a test-suite mission thread outliving its keyboard stub —
-CR-016-01). Enforced by Controller.cleanup()'s unconditional release of the
-full injectable-key list (audit 2026-08-14 added the previously missing
-'escape' and MISSION_J20_KEY), SIGTERM routing through the graceful path, and
-stoppable daemon threads. The test suite carries its own session-end
+CR-016-01). Enforced by Controller.release_every_key(), the unconditional
+release of the full injectable-key list (audit 2026-08-14 added the previously
+missing 'escape' and MISSION_J20_KEY), which refuses every later press.
+Controller.cleanup() runs it once the writers have stopped. ADR 261: the
+shutdown runs in guarded steps, so that no failure ahead of the release can
+skip it, and a forced exit tries it too. SIGTERM routes through the same path,
+and daemon threads are stoppable. The test suite carries its own session-end
 release-all net in tests/conftest.py as defense in depth.
 <<<
 
@@ -545,9 +570,9 @@ assumed the trigger would at least be noticed, eventually, if not acted on
 cleanly) — see ADR 121, "SIGTERM had no effect at all on a live, ticking
 process."
 
-Enforced by `_arm_signal_ack_watchdog`, armed from inside the SIGTERM/SIGHUP
+Enforced by `arm_signal_ack_watchdog`, armed from inside the SIGTERM/SIGHUP
 handlers themselves at the instant `exit_requested.set()` runs, independent
-of `_arm_shutdown_watchdog`'s existing 90 s cleanup-stall guard; the operator's
+of `arm_shutdown_watchdog`'s existing 90 s cleanup-stall guard; the operator's
 second Backspace is covered by that existing 90 s guard directly, since its
 own detection loop polls reliably and was never the silent-absorption risk
 SIGTERM/SIGHUP had. It does not cover a signal that never reaches the handler

@@ -21,6 +21,22 @@ def test_incoming_text_and_the_template_are_incoming():
     assert not is_lock_warning_only("none", None)
 
 
+def test_lock_warning_read_as_warming_is_lock_warning_only():
+    """OCR reads LOCK WARNING's N as M, and "WARMING" holds MING: 200 detections in
+    135 logs to 2026-12-23 dropped flares as INCOMING (Anomaly 029). INCOMING has no
+    R, so MING after an R is LOCK WARNING's. The texts are from those logs."""
+    for text in ("LUCKWARMING", "LOCKWARMING", "LCKWARMING", "LUCKWRMING", "L@CKWARMING",
+                 "LUCKWAARMING", "LOCKWA4RMING", "LUERIARMING", "LOEK-WARRMING"):
+        assert is_lock_warning_only("ocr_fallback", text), text
+
+
+def test_incoming_misreads_stay_incoming():
+    """INCOMING's misreads from the same logs, and a doubled M, still drop flares:
+    a flare held on a real missile costs more than one dropped on a LOCK WARNING."""
+    for text in ("INC@MING", "ICCOMING", "INCOMINGILAC", "INCOMINGKIN", "INCOMMING"):
+        assert not is_lock_warning_only("ocr_fallback", text), text
+
+
 def test_incoming_right_after_a_lock_warning_is_not_debounced():
     assert incoming_debounced(10.2, 10.0, 0.5, last_was_lock_warning=False,
                               lock_warning=False)
@@ -105,7 +121,7 @@ def _alert(lock_warning):
 
 
 def test_lock_warning_rolls_and_drops_no_flares(caplog):
-    with caplog.at_level("INFO", logger="wingman.tick_handlers"):
+    with caplog.at_level("INFO", logger="wingman.flare_trigger"):
         ctrl = _alert(lock_warning=True)
     assert ctrl.flares == 0
     assert ctrl.rolls == 1, "LOCK WARNING still starts the flare roll (ADR 184)"

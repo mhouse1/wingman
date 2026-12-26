@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import yaml
 
 from wingman.airspace import (FREE, GROUND, INSIDE_GROUND_M, NOT_KNOWN, AirspaceQuery,
                               AirspaceRecord, Crash, HeightMap, Rearm, Sample, build_record,
@@ -447,6 +448,26 @@ def test_a_log_that_vanishes_is_skipped_and_the_live_log_is_never_cached(tmp_pat
     entries, notes = ar.collect([str(live)], ARENAS, str(cache))
     assert notes["parsed"] == 1 and len(entries) == 1
     assert not cache.exists() or not list(cache.iterdir())
+
+
+def test_a_configured_map_with_no_fix_still_gets_an_empty_record(tmp_path):
+    """2026-12-21: Colossus was flown before terrain_service knew it, so no log held a fix on it,
+    and with no record export_scene.py drew no scene and `make airspace` could not show the map."""
+    maps = {}
+    for name, key in (("CRIMSON CANYON SUNRISE", "crimson-canyon"), ("COLOSSUS", "colossus")):
+        folder = tmp_path / f"{key}-day"
+        folder.mkdir()
+        height = folder / f"{key}-height-16m.npz"
+        np.savez(height, top=np.zeros((160, 160), np.float32), cell=16.0, origin=-1280.0, water=0.0)
+        maps[name] = {"minimap": str(folder / f"{key}-minimap.png"), "height": str(height)}
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(yaml.safe_dump({"terrain_service": {"maps": maps}}))
+    log = _session(tmp_path)
+    assert ar.main([str(log), "--config", str(cfg), "--cache-dir", ""]) == 0
+    flown = AirspaceRecord.load(str(tmp_path / "crimson-canyon-day" / "crimson-canyon-airspace.npz"))
+    empty = AirspaceRecord.load(str(tmp_path / "colossus-day" / "colossus-airspace.npz"))
+    assert flown.passes.sum() > 0
+    assert empty.passes.sum() == 0 and not np.isfinite(empty.floor).any()
 
 
 def test_lives_stay_separate_across_cached_logs(tmp_path):

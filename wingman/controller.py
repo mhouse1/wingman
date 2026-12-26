@@ -8,7 +8,6 @@ import random
 import sys
 import threading
 import time
-from collections import deque
 from dataclasses import replace
 from pathlib import Path
 from typing import Callable, NamedTuple
@@ -26,7 +25,9 @@ from .actuator import Actuator
 from .agreement_trial import AgreementTrial
 from .hold_model import HoldModel, PictureClock
 from .hold_tactic import HoldTactic
+from .input_layer import InputLayer
 from .hotkeys import register_hotkeys as _register_hotkeys
+from .stall_guard import StallGuard
 from .controller_config import ControllerConfig
 from .cue import play_cue
 from .suppressed import log_suppressed
@@ -41,17 +42,25 @@ from .round_trial import RoundTrial
 from .pursuit_goal import GoalInputs, PursuitGoalRecord, goal as _pursuit_goal
 from .golden_follow import FOLLOW, GoldenFollowTrial, PathAltitude, RingDescent
 from .start_climb import StartClimbTrial
-from .target_projection import TargetProjection
+from .lead_aim import TargetLead
+from .flare_roll import FlareRollTiming
 from .closing_brake import ClosingBrake
 from .turn_brake import TurnBrake
+from .moving_to_emote import MovingToEmote, hold_and_check
 from .target_range import TargetRangeReader
+from .weapon_loop import WeaponLoop
+from .weapon_range import WeaponRangeSwitch
 from .crop_region import CropCoords, crop_centre
 from .icon_steering import IconPoints, IconSteeringConfig, find_ring_icons
 from .jet_name import mission_for_jet, profile_for_jet
+from .arena import ArenaGuide, CentreSteer, EdgeTurn
+from .blind_search import BlindSearch
 from .air_superiority import find_control_point_marker, find_control_point_ring_icons
 from .objective_tally import AIR_SUPERIORITY as TALLY_AIR_SUPERIORITY
 from .objective_tally import RESUPPLY as TALLY_RESUPPLY
 from .objective_tally import ObjectiveTally
+from .objective_log import MarkedObjectiveLog
+from .point_run import PointRun
 from .priority_target import find_priority_marker, find_priority_ring_icons
 from .resupply import (
     ControlledDescent,
@@ -74,7 +83,10 @@ from .input_linux import (  # noqa: F401  — re-exported: conftest.py, move_gam
     _XKeyEvent,
     describe_key_source,
     maybe_install_linux_keyboard,
+    set_lobby_manual,
+    text_typed_at,
 )
+from .lobby_manual import ENTER_REPEAT_S, LobbyManual
 
 try:
     import keyboard as keyboard_module
@@ -141,7 +153,7 @@ def _may_inject(what: str = "key") -> bool:
 # CR-018-09 Phase 1: every key press and release goes through this object. The
 # lambdas read the module globals on each call, so tests that monkeypatch
 # `keyboard_module` or `_may_inject` still intercept every press.
-# Phase 2 (2026-09-27): the throttle is leased; see Actuator and _THROTTLE_YIELDS.
+# Phase 2 (2026-09-27): the throttle is leased; see Actuator and InputLayer.THROTTLE_YIELDS.
 # The pitch keys too (2026-10-24): on 2026-10-23 another owner's release lifted
 # the climb's nose-up 713 times (533 the pursuit's ADR 148 yield, 180 the spawn
 # guard's hand-off), each costing the climb the rest of its 1.5 s pulse. Once
@@ -149,6 +161,13 @@ def _may_inject(what: str = "key") -> bool:
 # aircraft hit the hillside about 4 s later, still 16 deg nose-down.
 # The roll keys too (ADR 163): the missile evade holds roll-right through a pursuit,
 # and the pursuit's yield releases its own tracking roll, which may be the same key.
+def _forward_to_input_layer(name: str) -> property:
+    """A Controller attribute that is now the input layer's (Code Review 023 R1): the
+    name stays for the tests and readers that still use it."""
+    return property(lambda self: getattr(self.input_layer, name),
+                    lambda self, value: setattr(self.input_layer, name, value))
+
+
 _actuator = Actuator(lambda: keyboard_module, lambda what: _may_inject(what),
                      leased_keys=(_keybindings.AFTERBURNER_KEY,
                                   _keybindings.NOSE_UP_KEY, _keybindings.NOSE_DOWN_KEY,
@@ -237,6 +256,7 @@ from .keybindings import (                                          # noqa: F401
     FIRE_ACTIVE_WEAPON,
     FIRE_MACHINE_GUN,
     GOOD_LUCK_EMOTE_KEY,
+    MOVING_TO_EMOTE_KEY,
     MISSION_J20_KEY,
     MISSION_ACS_KEY,
     NOSE_DOWN_KEY,
@@ -262,30 +282,11 @@ from .keybindings import (                                          # noqa: F401
 TAKEOVER_KEYS = ((MANUAL_TAKEOVER_KEY, NOSE_UP_KEY, NOSE_DOWN_KEY,
                   ROLL_LEFT_KEY, ROLL_RIGHT_KEY) + tuple(ALT_FLIGHT_KEYS))
 
-# SAF-001.5: an Enter this soon after the previous one is auto-repeat, not a
-# second press. The same half second the other toggle hotkeys debounce with.
-LOBBY_ENTER_REPEAT_S = 0.5
-
 # AUTO_MISSION_KEY ('n'): how often and how long the key reads the screen for a
 # lit PLAY or READY. A lobby still loading shows the button greyed for up to
 # about 3 s (2026-12-06 frames, ADR 209 D5).
 LOBBY_KEY_POLL_S = 0.3
 LOBBY_KEY_SCAN_S = 5.0
-
-# SAF-001.5: the states in which the game shows the lobby screen, where Enter
-# turns lobby manual on. Not GAME_LOBBY alone: after the operator cancels
-# matchmaking the FSM reads GAME_STARTING for the ~6 s ADR 102 takes to see PLAY
-# come back, and GAME_WAITING lasts until CANCEL shows. Enter there claimed the
-# round (SAF-001.4), the claim lapsed in GAME_LOBBY, and wingman clicked PLAY
-# under the operator (2026-12-01 05:45:50 and 05:46:09; three Enters in
-# GAME_WAITING after them were ignored). A battle that begins under the hold is
-# still the operator's round, so the claim loses nothing here.
-LOBBY_MANUAL_STATES = frozenset({
-    GameState.GAME_LOBBY,
-    GameState.GAME_WAITING,
-    GameState.GAME_STARTING,
-    GameState.GAME_STARTING_STALLED,
-})
 
 # SAF-007: every key wingman injects anywhere must be in this list, or it is
 # left pressed when the process dies. ADR 099 gives it a second job — these are
@@ -296,9 +297,57 @@ INJECTABLE_KEYS = (
     YAW_LEFT, AFTERBURNER_KEY, AIRBRAKE_KEY, AUXILIARY_FEATURE_KEY,
     DEPLOY_FLARES_KEY, FIRE_MACHINE_GUN, FIRE_ACTIVE_WEAPON,
     PADLOCK_CAMERA, SPECIAL_ABILITY, GOOD_LUCK_EMOTE_KEY,
-    SWITCH_WEAPON,
+    MOVING_TO_EMOTE_KEY, SWITCH_WEAPON,
     'escape',
 )
+
+
+def _tap_emote(ctrl: "Controller") -> None:
+    """ADR 245: press the "Moving to" emote for `ctrl`. Recorded as an intent. Unless
+    input is simulated, a thread of its own holds the key for hold_s through the
+    Actuator (whose veto refuses it in a takeover), looks for the bubble
+    check_after_s later and presses again without one, so the steering cycle
+    does not wait."""
+    ctrl._record_action_intent("key_tap", key=MOVING_TO_EMOTE_KEY, action="moving_to_emote")
+    if ctrl._simulate_os_input or not keyboard_module:
+        return
+    emote, capture = ctrl._moving_to_emote, ctrl._capture
+    threading.Thread(
+        target=hold_and_check, name="moving_to_emote", daemon=True,
+        args=(lambda: _actuator.press(MOVING_TO_EMOTE_KEY, "moving_to_emote", focus_gate=True),
+              lambda: _actuator.release(MOVING_TO_EMOTE_KEY, "moving_to_emote"),
+              emote.hold_s, capture.grab_from_thread if capture is not None else None,
+              emote.check_after_s, emote.retries)).start()
+
+
+def _emote_tick(ctrl: "Controller", goal: "str | None", resupply_marker=None,
+                priority_marker=None) -> None:
+    """ADR 245, every pursuit cycle, from the goal the pursuit steers by
+    (`pursuit_goal.goal`, the PURSUITGOAL line): an objective to mark is a
+    "target", the "resupply" marker or a "priority" (marked) objective; follow,
+    climb-out and search mark nothing. Also whether the tracker has forgotten
+    its target (ACQUIRING: a fresh lock comes next), and how far the objective
+    is from the crosshair: the tracker's marker for a target, else that goal's
+    marker (frame pixels). In a pursuit only the pursuit loop
+    updates the tracker, so its mode and observation are this cycle's. And the
+    range reader's count of switches to another aircraft (D15)."""
+    kind = goal if goal in ("target", "resupply", "priority") else None
+    point = resupply_marker if kind == "resupply" else priority_marker
+    tracker = ctrl._target_tracker
+    mode = getattr(getattr(tracker, "mode", None), "name", None)
+    ex = ey = None
+    if kind == "target":
+        last = getattr(tracker, "last_observation", None)
+        obs = (last() if callable(last) else None) or {}
+        ex, ey = obs.get("error_norm"), obs.get("error_norm_y")
+    elif kind is not None and point is not None:
+        half_w, half_h = ctrl.region[2] / 2.0, ctrl.region[3] / 2.0
+        ex, ey = (point.x - half_w) / half_w, (point.y - half_h) / half_h
+    aim = max(abs(ex), abs(ey)) if ex is not None and ey is not None else None
+    identity = getattr(ctrl._target_range, "identity", None)   # D15: a switch by range
+    ctrl._moving_to_emote.tick(kind, time.time(),
+                               forgot=mode in ("ACQUIRING", "SEARCHING"), aim=aim,
+                               switches=getattr(identity, "switches", None))
 
 # The steering axis each tracking key moves and its sign for wingman/hold_model.py:
 # +1 is the key that lowers a positive tracker error (target right of, or below,
@@ -580,7 +629,6 @@ class Controller:
         missile_evade_cfg = _c.missile_evade
         climb_cfg = _c.climb
         afterburner_cruise_cfg = _c.afterburner_cruise
-        stall_prevention_cfg = _c.stall_prevention
         fuel_cfg = _c.fuel
         padlock_center_cfg = _c.padlock_center_indicator
 
@@ -619,6 +667,8 @@ class Controller:
         self._last_mission_lock = threading.Lock()
         # CR-018-15: read and commanded only through the Perception port.
         self._analyzer: "Perception | None" = analyzer
+        # Code Review 023 R1: the key bookkeeping, intents and throttle arbitration.
+        self._build_input_layer()
         # CR-018-09 Phase 2: the Actuator's throttle leases ask this controller.
         _actuator.set_hold_policy(self._owner_may_hold)
         # ADR 224: and every press passes SAF-001's rule there, whoever presses.
@@ -640,11 +690,11 @@ class Controller:
         # round (take_claimed_round). Cleared by the handback key and when the
         # round is over or never began (note_round_state).
         self._manual_round_hold = threading.Event()
-        # SAF-001.5 (operator, 2026-11-30): Enter in GAME_LOBBY hands the
-        # operator the lobby — wingman clicks nothing there until Enter again.
-        # If a battle begins first, it becomes the round hold above.
-        self._lobby_manual_hold = threading.Event()
-        self._last_lobby_enter_ts = 0.0   # every Enter the toggle saw, for auto-repeat
+        # SAF-001.5 (operator, 2026-11-30): Enter outside a battle hands the
+        # operator the game — wingman clicks and presses nothing until Enter
+        # again. If a battle begins first, it becomes the round hold above.
+        self.lobby_manual = LobbyManual(text_typed_at, self._lobby_manual_started,
+                                        self._lobby_manual_ended)
         self._last_battle_enter_ts = 0.0  # every Enter in battle, for auto-repeat (SAF-001.4)
         self._game_battle_since = 0.0  # timestamp of last GAME_BATTLE entry; used by grace period guard
         self._ready_button_region = 0  # grid region number for the ready-button click; 0 = not configured
@@ -804,11 +854,9 @@ class Controller:
         # read it because a loaded rack is expected there, not a rearm.
         self._eject_defer_switch = False
 
-        # Weapon loop state (configurable via config or start_weapon_loop)
-        self._weapon_loop_active = False
-        self._weapon_loop_thread = None
-        self._weapon_loop_stop = threading.Event()
         self._weapon_loop_interval = float(weapon_loop_interval or 0.5)  # Firing interval from config or default
+        self.weapon_loop = WeaponLoop(self._weapon_loop_shot, self._weapon_loop_state,
+                                      self._weapon_loop_interval)
         self._starting_max_wait_s = float(starting_max_wait_s)
         # Suppress key injection when the last good frame is older than this:
         # with capture stalled (display loss, KVM switch) the game may no longer
@@ -857,11 +905,10 @@ class Controller:
         self._flare_roll_bursts: "queue.SimpleQueue[threading.Event]" = queue.SimpleQueue()
         # ADR 203: `q` held for a hold_to_empty ability until its fuel reads empty.
         self._special_hold = HoldTactic("special hold")
-        self._flare_roll_after_s = float(_me.get(
-            "flare_roll_after_s",
-            schema_default("behavior_tree.missile_evade.flare_roll_after_s")))
-        self._flare_roll_max_s = float(_me.get(
-            "flare_roll_max_s", schema_default("behavior_tree.missile_evade.flare_roll_max_s")))
+        # The roll's wait, and ADR 250's cap on a roll begun in a chase (flare_roll.py).
+        self._roll_timing = FlareRollTiming.from_config(_me, lambda: (
+            self._pursuing.is_set() and self._pursuit_objective_kind == "target",
+            self._pursuit_objective_ts))
         self._sdl_padlock_thread: threading.Thread | None = None
         self._sdl_weapon_thread: threading.Thread | None = None
         # ADR 144: boresight engagement — the weapon-fire loop without the
@@ -878,8 +925,6 @@ class Controller:
         self._disable_hotkeys = bool(disable_hotkeys)
         self._capture_with_overlay = bool(capture_with_overlay)
         self._manual_cue = _c.manual_cue
-        self._action_intents: list[dict] = []
-        self._action_intents_lock = threading.Lock()
 
         # Eject-and-dive cancellation: set by End key to abort the dive thread early
         self._eject_stop = threading.Event()
@@ -1114,21 +1159,10 @@ class Controller:
         self._turn_brake_since = 0.0
         self._turn_brake_count = 0
         self._turn_brake_held_s = 0.0
-        # Design 021 Phase 5 (shadow): where the tracked target is going, from
-        # the marker's motion with the chase's own keys taken out. Logged and
-        # drawn on the HUD; nothing flies on it.
-        _tp = _pm.get("target_projection") or {}
-
-        def _tp_get(key):
-            return _tp.get(key, schema_default("pursuit_mode.target_projection." + key))
-        self._target_projection: "TargetProjection | None" = None
-        if self._target_range is not None and bool(_tp_get("enabled")):
-            self._target_projection = TargetProjection(
-                _tp_get("lead_s_per_km"), _tp_get("offset_px"), _tp_get("smooth_s"))
-        # Its misses against the game's own ring, px at 1200 high, for the
-        # shutdown line; the newest 5,000.
-        self._projection_misses: "deque[float]" = deque(maxlen=5000)
-        self._projection_logged_ts: "float | None" = None
+        self._moving_to_emote = MovingToEmote.from_pursuit_mode(_pm, lambda: _tap_emote(self))
+        # Design 021 Phase 5: where the tracked target is going, logged and drawn
+        # on the HUD; ADR 247's `lead` rounds steer on it (lead_aim.py).
+        self._target_lead = TargetLead.from_pursuit_mode(_pm, self._target_range is not None)
         # Design 021 Phase 3: in a share of rounds the chase steers the crosshair
         # onto the ring and fires while it is within fire_px of it.
         self._ring_aim_trial = RingAimTrial(
@@ -1208,11 +1242,11 @@ class Controller:
         self._ability_view: "AimView | None" = None
         self._ability_view_was = False
         self._ability_presses = 0
-        # mission_acs defers SWITCH_WEAPON until the selected weapon runs out
-        # (ADR 144 D4, 2026-09-24). The key is a toggle, so this many
-        # consecutive ammo==0 reads are required before pressing it. At the
-        # pursuit engage cycle (engage_interval_s, ~0.3 s), 3 is about one second. Named guess.
+        # SWITCH_WEAPON is a toggle, so a rack is switched away from only after this many
+        # consecutive ammo==0 reads (ADR 144 D4); at engage_interval_s (~0.3 s), 3 is about
+        # one second. Named guess. ADR 246: also for a far target on a short-range weapon.
         self._pursuit_empty_confirm_reads = max(1, int(_pm.get("empty_confirm_reads", 3)))
+        self._weapon_range = WeaponRangeSwitch.from_weapon(_c.weapon)
         # CR-018-01: the pursuit loop steers every steer_interval_s and reads
         # ammo / fires / renders the HUD every engage_interval_s. Before, one
         # 0.2 s wait plus a blocking 0.1 s fire press set both, and steering
@@ -1290,12 +1324,12 @@ class Controller:
         # target sighted". Where the blind search would roll, it climbs with the
         # roll released until the altitude reaches search_climb_alt_m; then the
         # roll search resumes until a target is next seen. 0 = off.
-        self._search_climb_alt_m = float(_pm.get(
-            "search_climb_alt_m", schema_default("pursuit_mode.search_climb_alt_m")))
-        self._search_climb_max_deg = float(_pm.get(
-            "search_climb_max_deg", schema_default("pursuit_mode.search_climb_max_deg")))
-        self._search_climb_reached = False
-        self._search_climbing = False
+        # ADR 266: and it flies toward the centre of the map. The chase turns back from
+        # the arena's edge whatever it is flying at. main wires the position in.
+        self.arena = ArenaGuide.from_config(_pm.get("arena"))
+        self._edge_turn = EdgeTurn(self.arena)
+        self._blind_search = BlindSearch(_pm, CentreSteer(self.arena),
+                                         self._telemetry_snapshot, self._lock_wait_s)
         # HLDD 015 Icon-Directed Search (2026-09-26), shadow stage: score the
         # game's ring icon each steering tick and log the keys the law would
         # hold (ICONPTS). Presses nothing; the search above keeps flying.
@@ -1357,12 +1391,13 @@ class Controller:
         self._air_superiority_actuate = (
             self._air_superiority_enabled and bool(_airsup_cfg.get(
                 "actuate", schema_default("pursuit_mode.air_superiority.actuate"))))
+        # ADR 263: a per-round trial flies low through such a point and comes back
+        # until it is captured.
+        self._point_run = PointRun.from_config(_airsup_cfg)
         # Operator, 2026-10-09: how many objectives wingman flew through, printed
         # at the end of the round. The pursuit thread writes it; the main loop
         # reads it at the round's end.
-        _tally_cfg = _pm.get("objective_tally") or {}
-        self._objective_tally = ObjectiveTally(
-            near_px=_tally_cfg.get("near_px"), centre_px=_tally_cfg.get("centre_px"))
+        self._objective_tally = ObjectiveTally.from_config(_pm.get("objective_tally"))
         self._objective_tally_lock = threading.Lock()
         # Design 017 phase 5b: a resupply run is under way (seeking a marker, or the missiles
         # spent), set by the pursuit loop each cycle and read by the tick's GOLDENPATH: shadow.
@@ -1473,19 +1508,11 @@ class Controller:
         self._cruise_ab_confirm_reads = max(1, int(_cruise_cfg.get("confirm_reads", 2)))
         self._cruise_ab_active = False
         self._cruise_ab_low_streak = 0
-        # Phase 1 (operator directive): stall prevention — if speed drops
-        # below a floor, release the airbrake and hold the afterburner,
-        # regardless of what tactic currently owns the airframe. Same
-        # tree-independent, every-tick shape as note_afterburner_cruise
-        # above (ADR 134 D9's precedent), for the same reason: it would
-        # rarely tick if it had to compete with Engage/AttackSupport for
-        # selector priority.
-        _stall_cfg = stall_prevention_cfg or {}
-        self._stall_prevention_enabled = bool(_stall_cfg.get("enabled", False))
-        self._stall_min_speed_kph = float(_stall_cfg.get("min_speed_kph", 300.0))
-        self._stall_confirm_reads = max(1, int(_stall_cfg.get("confirm_reads", 2)))
-        self._stall_active = False
-        self._stall_low_streak = 0
+        # Phase 1 (operator directive): stall prevention, evaluated every tick
+        # whatever tactic owns the airframe, for the reason cruise is (above).
+        # It keeps each round's count of slow spells too (ADR 264).
+        self.stall_guard = StallGuard(_c.stall_prevention, inputs=self.input_layer,
+                                      read_speed=self._speed_reading)
         # ADR 137: True for the duration of an emergency climb's airbrake
         # hold. Cruise-afterburner (D9, below) yields to this specifically —
         # measured live 2026-09-09: cruise re-pressed AFTERBURNER_KEY inside
@@ -1738,36 +1765,6 @@ class Controller:
         self._sg_alive_deadline: "float | None" = None
 
         # Tracks how many programmatic presses are in flight, per key.
-        # keyboard.KeyboardEvent has no is_injected attribute, so the getattr guard
-        # in the maneuver hooks always falls back to False and cannot distinguish
-        # machine-generated from human-generated key events. Incrementing a key's
-        # count before keyboard.press() and decrementing after keyboard.release()
-        # lets the hooks skip cancel logic for keys the mission pressed itself --
-        # keyed per-key (not one global count) so wingman holding NOSE_DOWN during
-        # an eject correction doesn't also swallow a player pressing ROLL_RIGHT to
-        # manually take over (observed in production: the player's manual-takeover
-        # keys could be silently ignored for the whole multi-second nose-down hold,
-        # exactly the moments they'd most want to grab control).
-        self._programmatic_key_counts: dict = {}
-        self._programmatic_key_lock = threading.Lock()
-        # Per-key deadline until which a maneuver-key press is still treated as
-        # ours. Covers auto-repeat KeyPress events emitted while we held the key
-        # but delivered by the XRecord listener AFTER we released it
-        # (see _eject_key / _arm_release_grace).
-        #
-        # 1.0 s, not "a few ms": XRecord delivery lag scales with X-server load,
-        # not with our release timing. In the 2026-08-14 soak session a
-        # wingman roll_left release took 1.1 s to execute and a queued 'j'
-        # repeat was delivered 391 ms AFTER the release — past the old 0.15 s
-        # window — cancelling the mission into GAME_BATTLE_MANUAL mid-flight
-        # with auto-restart suppressed. The cost is bounded and per-key: only
-        # THE key wingman itself just released is deaf for 1 s; a genuine
-        # takeover still lands via any other maneuver key, repeated presses
-        # (the observed human pattern is 3+ taps over ~1.3 s), or the same key
-        # after 1 s. SAF-001's 2.0 s cessation bound is still met.
-        self._prog_release_grace_until: dict = {}
-        self._prog_release_grace_s = 1.0
-
         # Optional callback fired immediately when Good Luck OCR succeeds, with the
         # captured frame.  Used by live capture mode to record the fixture at the
         # moment of detection rather than 13s later when the FSM trigger fires.
@@ -1786,7 +1783,10 @@ class Controller:
         Controller has no global side effect. It reads this module's
         ``keyboard_module`` at call time, so a test that swaps the backend gets
         the handlers registered on its stub.
+
+        @relation(SAF-001.5, scope=function)
         """
+        set_lobby_manual(self._typing_at_the_game, (MANUAL_TAKEOVER_KEY, *ALT_FLIGHT_KEYS))
         _register_hotkeys(self, keyboard_module)
 
     def _release_manual_if_active(self) -> bool:
@@ -1884,64 +1884,41 @@ class Controller:
             self.end_manual_round_hold(f"the round is over or never began ({new_state.name})")
 
     def lobby_manual_active(self) -> bool:
-        """SAF-001.5: True while the operator holds the lobby (Enter on the
-        lobby screen). The lobby scan, the escape loop, the squadron visit and
-        the GAME_WAITING re-click ask this before acting.
+        """SAF-001.5: True while the operator holds the game outside a battle
+        (Enter). The lobby scan, the escape loop, the squadron visit, the
+        GAME_WAITING re-click and the end-of-round clicks ask this before acting.
 
         @relation(SAF-001.5, scope=function)
         """
-        return self._lobby_manual_hold.is_set()
+        return self.lobby_manual.active()
 
     def end_lobby_manual(self, reason: str) -> None:
         """SAF-001.5: wingman has the lobby again."""
-        if self._lobby_manual_hold.is_set():
-            self._lobby_manual_hold.clear()
-            logger.info("\033[93mController: lobby manual ends — %s; wingman "
-                        "resumes\033[0m", reason)
-            # Scan the lobby now, not at the quick-scan's next tick, so PLAY is
-            # clicked within one OCR batch of the operator's Enter.
-            if self._analyzer is not None:
-                self._analyzer.wake_lobby_scan()
+        self.lobby_manual.end(reason)
+
+    def _lobby_manual_started(self) -> None:
+        play_cue(self._manual_cue, "lobby manual")
+
+    def _lobby_manual_ended(self) -> None:
+        """Scan the lobby now, not at the quick-scan's next tick, so PLAY is
+        clicked within one OCR batch of the operator's Enter."""
+        if self._analyzer is not None:
+            self._analyzer.wake_lobby_scan()
+
+    def _typing_at_the_game(self) -> bool:
+        """SAF-001.5: under lobby manual a key pressed at the game's window is the
+        operator typing. Not once wingman has stopped: Backspace and 'z' then close
+        the game (ADR 169)."""
+        return self.lobby_manual_active() and not self._operator_stop_event.is_set()
 
     def _lobby_hold_takes_the_round(self) -> None:
         """SAF-001.5: a battle began while the operator held the lobby, so the
         round is theirs under SAF-001.4's hold."""
-        if self._lobby_manual_hold.is_set():
-            self._lobby_manual_hold.clear()
+        if self.lobby_manual.battle_began():
             self._manual_round_hold.set()
             logger.info("\033[93mController: the battle began during lobby manual — "
                         "the round is yours (SAF-001.4). '%s' hands the aircraft "
                         "back.\033[0m", MISSION_J20_KEY)
-
-    def _toggle_lobby_manual(self, game_state) -> bool:
-        """SAF-001.5: Enter on the lobby screen (LOBBY_MANUAL_STATES) starts lobby
-        manual; Enter again, in any state before a battle, ends it. True when the
-        press was the toggle's.
-
-        A press within LOBBY_ENTER_REPEAT_S of the previous one is the key's
-        auto-repeat (X repeats a held key at about 25 Hz) and changes nothing.
-        The clock restarts on every press, so a held key toggles once.
-
-        @relation(SAF-001.5, scope=function)
-        """
-        holding = self._lobby_manual_hold.is_set()
-        if not (game_state in LOBBY_MANUAL_STATES
-                or (holding and game_state is not None
-                    and game_state not in BATTLE_STATES)):
-            return False
-        now = time.time()
-        last, self._last_lobby_enter_ts = self._last_lobby_enter_ts, now
-        if now - last < LOBBY_ENTER_REPEAT_S:
-            return True
-        if holding:
-            self.end_lobby_manual(f"Enter again in {game_state.name}")
-        else:
-            self._lobby_manual_hold.set()
-            logger.info("\033[93mController: Enter — lobby manual (SAF-001.5): wingman "
-                        "clicks nothing in the lobby until Enter again. A battle you "
-                        "start is yours; '%s' hands it back.\033[0m", MISSION_J20_KEY)
-            play_cue(self._manual_cue, "lobby manual")
-        return True
 
     def _on_auto_mission_hotkey(self, _e=None):
         """AUTO_MISSION_KEY handler: read the screen now and click PLAY/READY.
@@ -2052,18 +2029,40 @@ class Controller:
                     "(pressed in %s); nothing clicked", AUTO_MISSION_KEY, LOBBY_KEY_SCAN_S,
                     " (greyed)" if greyed else "", pressed_in.name)
 
+    # Code Review 023 R1: the names the tests and hotkeys still use, now the input layer's.
+    _simulate_os_input = _forward_to_input_layer("simulate")
+    _action_intents = _forward_to_input_layer("action_intents")
+    _action_intents_lock = _forward_to_input_layer("action_intents_lock")
+    _programmatic_key_counts = _forward_to_input_layer("programmatic_key_counts")
+    _programmatic_key_lock = _forward_to_input_layer("programmatic_key_lock")
+    _prog_release_grace_until = _forward_to_input_layer("release_grace_until")
+    _prog_release_grace_s = _forward_to_input_layer("release_grace_s")
+
+    def _build_input_layer(self) -> InputLayer:
+        """The input layer, given its inputs (Code Review 023 R1). The lambdas read the
+        module globals and this controller's members on every call, so a test that
+        patches either still reaches every press."""
+        layer = InputLayer(
+            keyboard=lambda: keyboard_module,
+            actuator=lambda: _actuator,
+            press_key=lambda key, owner: _press_key(key, owner=owner),
+            takeover_active=lambda: self._manual_takeover_active(),
+            yield_condition=lambda name: self._yield_condition(name),
+            mission_cancel=lambda: self._mission_cancel)
+        self.__dict__["_input_layer"] = layer
+        return layer
+
+    @property
+    def input_layer(self) -> InputLayer:
+        """Key bookkeeping, simulate-mode intents and throttle arbitration. Built on
+        first use too, for a controller a test made with ``Controller.__new__``."""
+        return self.__dict__.get("_input_layer") or self._build_input_layer()
+
     def _record_action_intent(self, action_type: str, **payload):
-        intent = {
-            "timestamp": time.time(),
-            "action_type": action_type,
-            **payload,
-        }
-        with self._action_intents_lock:
-            self._action_intents.append(intent)
+        self.input_layer.record_action_intent(action_type, **payload)
 
     def get_action_intents(self) -> list[dict]:
-        with self._action_intents_lock:
-            return list(self._action_intents)
+        return self.input_layer.action_intents_snapshot()
 
     def set_on_good_luck_frame(self, callback) -> None:
         """Register callback fired when Good Luck OCR is detected with frame payload."""
@@ -2099,20 +2098,15 @@ class Controller:
         # echo guard has nothing to protect against — and running them through
         # it would let a stale count swallow a deliberate takeover.
         if key_name not in ALT_FLIGHT_KEYS and key_name != MANUAL_TAKEOVER_KEY:
-            with self._programmatic_key_lock:
-                if self._programmatic_key_counts.get(key_name, 0) > 0:
-                    return False
-                # Trailing window after our own release: the X server auto-repeats
-                # XTest-injected keys (measured ~25 Hz), and a repeat emitted while
-                # we still held the key can be delivered by the XRecord listener a
-                # few ms after the release drops the count to zero.
-                if time.time() < self._prog_release_grace_until.get(key_name, 0.0):
-                    logger.debug(
-                        "Controller: maneuver key '%s' ignored — within post-release "
-                        "grace of wingman's own key release (stale auto-repeat)",
-                        key_name,
-                    )
-                    return False
+            own = self.input_layer.own_press(key_name)
+            if own == "grace":
+                logger.debug(
+                    "Controller: maneuver key '%s' ignored — within post-release "
+                    "grace of wingman's own key release (stale auto-repeat)",
+                    key_name,
+                )
+            if own is not None:
+                return False
         # The grace protects against stale keystrokes, and Enter cannot be one
         # for the same reason it skips the echo guard above. Applied to Enter it
         # dropped 12 of 73 presses, nearly all as a round began, which is when
@@ -2126,10 +2120,8 @@ class Controller:
             return False
         # SAF-001.4: Enter in a battle state takes the aircraft for the rest of
         # the round whether or not wingman is flying this instant, so that
-        # wingman does not take it back later in the round. In GAME_UNKNOWN it
-        # claims the coming round. SAF-001.5: on the lobby screen
-        # (LOBBY_MANUAL_STATES) it toggles lobby manual, and while that holds,
-        # Enter before a battle ends it.
+        # wingman does not take it back later in the round. SAF-001.5: in every
+        # other state it toggles lobby manual, which a battle turns into that hold.
         game_state = self._analyzer.game_state if self._analyzer is not None else None
         # A climb, evade, or spawn-guard hold is commanded flight even with no
         # mission thread (the tree selects them with mission=False after a
@@ -2144,7 +2136,7 @@ class Controller:
                             or self._spawn_guarding.is_set())
         # Never while wingman is flying: stopping commanded flight comes first.
         if (key_name == MANUAL_TAKEOVER_KEY and not commanded_flight
-                and self._toggle_lobby_manual(game_state)):
+                and self.lobby_manual.enter(game_state)):
             return True
         if key_name == MANUAL_TAKEOVER_KEY and game_state in BATTLE_STATES:
             # Enter is a toggle in battle (SAF-001.4): the first takes the
@@ -2153,7 +2145,7 @@ class Controller:
             # about 25 Hz), and must not undo the press that took it.
             now = time.time()
             last, self._last_battle_enter_ts = self._last_battle_enter_ts, now
-            if now - last < LOBBY_ENTER_REPEAT_S:
+            if now - last < ENTER_REPEAT_S:
                 return True
             if (game_state == GameState.GAME_BATTLE_MANUAL
                     and self._manual_round_hold.is_set()):
@@ -2266,117 +2258,16 @@ class Controller:
         self._execute_key_press(AFTERBURNER_KEY, hold_seconds=hold_seconds, block=block, action_name='afterburner')
 
     def _inc_programmatic_key(self, key: str) -> None:
-        with self._programmatic_key_lock:
-            self._programmatic_key_counts[key] = self._programmatic_key_counts.get(key, 0) + 1
+        self.input_layer.inc_programmatic_key(key)
 
     def _dec_programmatic_key(self, key: str) -> None:
-        with self._programmatic_key_lock:
-            remaining = self._programmatic_key_counts.get(key, 0) - 1
-            if remaining <= 0:
-                self._programmatic_key_counts.pop(key, None)
-            else:
-                self._programmatic_key_counts[key] = remaining
+        self.input_layer.dec_programmatic_key(key)
 
-    def _execute_key_press(self, key: str, hold_seconds: float = 2.5, block: bool = True, action_name: str | None = None, ignore_cancel: bool = False):
-        """Generic key press executor used by maneuvers.
-
-        Args:
-            key: key name to press/release
-            hold_seconds: duration to hold the key
-            block: if True, run in current thread; otherwise spawn a daemon thread
-            action_name: optional label for logging
-        """
-        label = action_name or key
-
-        # SAF-001: in GAME_BATTLE_MANUAL the operator owns the aircraft. Flares
-        # are the sole exception — they are a defensive reflex the operator
-        # cannot reasonably win, and they command no flight axis.
-        #
-        # Enforced HERE rather than at each caller because the callers are many
-        # (mission threads, tactic holds, weapon and padlock loops, recovery
-        # paths) and a missed one leaves wingman holding a control surface.
-        # Observed 2026-08-30: after takeover the aircraft climbed 550 m to
-        # 7655 m on its own with 'e', 'p' and 'k' still held down, because the
-        # transition stopped the SELECTION but not the presses already in
-        # flight. The operator could not fly.
-        if key != DEPLOY_FLARES_KEY and self._manual_takeover_active():
-            logger.debug("Controller: %s suppressed — GAME_BATTLE_MANUAL", label)
-            return
-
-        # Add color coding for specific actions
-        color_start = ""
-        color_end = ""
-        if action_name == "deploy_flares":
-            color_start = "\033[93m"  # Yellow
-            color_end = "\033[0m"
-        elif action_name == "padlock_camera":
-            color_start = "\033[94m"  # Blue
-            color_end = "\033[0m"
-        elif action_name == "fire_active_weapon":
-            color_start = "\033[95m"  # Magenta
-            color_end = "\033[0m"
-
-        complete_color_start = color_start
-        complete_color_end = color_end
-        if action_name == "fire_active_weapon":
-            complete_color_start = ""
-            complete_color_end = ""
-
-        logger.debug("%sController: %s - pressing '%s' key for %s seconds%s", color_start, label, key, hold_seconds, color_end)
-
-        def _do_press():
-            try:
-                if self._simulate_os_input:
-                    self._record_action_intent("key_press", key=key, hold_seconds=float(hold_seconds), action=label)
-                    start = time.time()
-                    while (time.time() - start) < hold_seconds:
-                        if not ignore_cancel:
-                            if self._mission_cancel.wait(timeout=0.05):
-                                logger.debug("Controller: %s cancelled", label)
-                                break
-                        else:
-                            time.sleep(0.05)
-                    self._record_action_intent("key_release", key=key, action=label)
-                    logger.debug("%sController: %s complete%s", complete_color_start, label, complete_color_end)
-                    return
-                if not keyboard_module:
-                    logger.error("Controller: keyboard library not available for %s", label)
-                    return
-                logger.debug("Controller: using keyboard library for '%s' press", key)
-                self._inc_programmatic_key(key)
-                release_span = 0.0  # measured below; finally must not NameError
-                try:
-                    _press_key(key, owner=label)
-                    start = time.time()
-                    while (time.time() - start) < hold_seconds:
-                        if not ignore_cancel:
-                            if self._mission_cancel.wait(timeout=0.05):
-                                logger.debug("Controller: %s cancelled", label)
-                                break
-                        else:
-                            time.sleep(0.05)
-                    release_started = time.time()
-                    try:
-                        _actuator.release(key, label)
-                    except Exception:
-                        logger.exception("Controller: failed to release '%s' key", key)
-                    release_span = time.time() - release_started
-                    logger.debug("%sController: %s complete%s", complete_color_start, label, complete_color_end)
-                finally:
-                    # Same stale-auto-repeat window as _eject_key: the X server
-                    # repeats XTest-held keys, and queued repeats can land
-                    # SECONDS after the release under load. Arm before dropping
-                    # the count, scaled by the measured release latency.
-                    self._arm_release_grace(key, span_s=release_span)
-                    self._dec_programmatic_key(key)
-            except Exception:
-                logger.exception("Controller: %s failed", label)
-
-        if block:
-            _do_press()
-        else:
-            t = threading.Thread(target=_do_press, daemon=True)
-            t.start()
+    def _execute_key_press(self, key: str, hold_seconds: float = 2.5, block: bool = True,
+                           action_name: str | None = None, ignore_cancel: bool = False):
+        """The input layer's bounded tap (Code Review 023 R1)."""
+        self.input_layer.execute_key_press(key, hold_seconds=hold_seconds, block=block,
+                                           action_name=action_name, ignore_cancel=ignore_cancel)
 
     def airbrake(self, hold_seconds: float = 1.0, block: bool = True):
         """Apply airbrake by holding the configured airbrake key."""
@@ -2559,6 +2450,10 @@ class Controller:
             except Exception as exc:
                 log_suppressed(logger, "agreement_trial_note", exc)
 
+    def point_run_new_round(self) -> None:
+        """A round has started: draw ADR 263's arm for it, log it and tag the round."""
+        self._point_run.new_round(self._round_note)
+
     def closing_brake_new_round(self) -> None:
         """A round has started: draw ADR 179's arm for it, log it, and tag the
         round for the summary."""
@@ -2675,6 +2570,14 @@ class Controller:
                 self._round_note("gun_arm_" + arm, time.time())
             except Exception as exc:
                 log_suppressed(logger, "gun_aim_trial_note", exc)
+
+    def lead_aim_new_round(self) -> None:
+        """A round has started: draw ADR 247's arm, log it and tag the round."""
+        self._target_lead.new_round(self._round_note)
+
+    def flare_roll_new_round(self) -> None:
+        """A round has started: draw ADR 250's arm, log it and tag the round."""
+        self._roll_timing.new_round(self._round_note)
 
     def pursuit_hold_new_round(self) -> None:
         """A round has started: draw ADR 181's arm for it, log it, and tag the
@@ -3369,19 +3272,22 @@ class Controller:
     # second one inside this long.
     _REARM_CLIMB_ONCE_S = 8.0
 
-    def _start_rearm_climb_out(self, why: str, yielding: bool) -> float:
-        """Start the climb-out after a resupply: nose-up and afterburner at
-        once, the roll released. Returns the time it ends. While the dive
-        recovery has the airframe nothing is pressed; the steering loop takes
-        it up when the recovery hands back, if the time is not over."""
-        logger.info("RESUPPLY: rearm climb-out, nose up and afterburner for %.1fs (%s)",
-                    self._resupply_rearm_climb_s, why)
+    def _start_rearm_climb_out(self, why: str, yielding: bool,
+                               seconds: "float | None" = None) -> float:
+        """Start the climb-out after a resupply, or for its own `seconds` the
+        pull at a control point (ADR 263): nose-up and afterburner at once, the
+        roll released. Returns the time it ends. While the dive recovery has the
+        airframe nothing is pressed; the steering loop takes it up when the
+        recovery hands back, if the time is not over."""
+        who = "RESUPPLY: rearm climb-out" if seconds is None else "POINTRUN: pull"
+        seconds = self._resupply_rearm_climb_s if seconds is None else seconds
+        logger.info("%s, nose up and afterburner for %.1fs (%s)", who, seconds, why)
         self._approach_brake_off("rearm climb-out")
         if not yielding:
             self.release_roll_hold(why="rearm climb-out")
             self.hold_pitch_for_icon("up", "rearm climb-out")
             self._rearm_climb_throttle(True)
-        return time.time() + self._resupply_rearm_climb_s
+        return time.time() + seconds
 
     # The approach brake's switch for each objective it can brake for.
     _BRAKE_GOAL_KEYS = {"resupply": "resupply", "control point": "control_point",
@@ -3775,7 +3681,7 @@ class Controller:
                 self._gun_damage.burst_open(
                     km if self._target_range is not None else None, self._gun_ring_px,
                     arm=self._ring_aim_trial.arm,
-                    aim="ring" if ring_px is not None else "marker",
+                    aim="ring" if ring_px is not None else self._target_lead.source,
                     gun_step_max=profile.get("gun_step_max"))
             if shown_px is not None:
                 logger.debug("HOLD[gun]: None -> fire (lead ring showing ring_px=%.0f%s)",
@@ -3868,38 +3774,20 @@ class Controller:
         return travel
 
     def _target_projection_shadow(self, frame, obs: dict, picture_ts: float) -> None:
-        """Design 021 Phase 5 (shadow): project where the tracked target is
-        going, put the point on the observation for the HUD (`projection`), and
-        log it with its miss against the game's ring when the ring is in the
-        picture. Its failure must not cost the steering tick."""
-        tp = self._target_projection
-        if tp is None:
+        """Design 021 Phase 5 (shadow) on this picture, with the range, the ring
+        and the chase's own travel (TargetLead.shadow). Its failure must not cost
+        the steering tick."""
+        if self._target_lead.projection is None:
             return
         try:
-            if not obs.get("visible") or self._gun_cluster is None:
-                tp.reset()
-                return
-            reading = self._target_range.latest(self._gun_cluster, self._gun_range_max_age_s)
-            proj = tp.update((obs["centroid_x"], obs["centroid_y"]), picture_ts,
-                             reading.km if reading is not None else None,
-                             frame.shape[0], self._own_travel_px(frame.shape))
-            if proj is None:
-                return
-            obs["projection"] = proj
-            if picture_ts == self._projection_logged_ts:
-                return                              # the same picture again
-            self._projection_logged_ts = picture_ts
-            ring = (self._lead_ring.seen_at(picture_ts)
-                    if self._lead_ring is not None else None)
-            miss = None
-            if ring is not None:
-                miss = math.hypot(ring.x - proj.x, ring.y - proj.y) * 1200.0 / frame.shape[0]
-                self._projection_misses.append(miss)
-            logger.debug(
-                "TARGETPROJ: at=(%.0f,%.0f) marker=(%.0f,%.0f) v=(%+.0f,%+.0f)px/s "
-                "km=%.2f ring_miss=%s", proj.x, proj.y, obs["centroid_x"],
-                obs["centroid_y"], proj.vx, proj.vy, proj.km,
-                "-" if miss is None else "%.0f" % miss)
+            tracked = bool(obs.get("visible")) and self._gun_cluster is not None
+            reading = (self._target_range.latest(self._gun_cluster, self._gun_range_max_age_s)
+                       if tracked else None)
+            self._target_lead.shadow(
+                frame.shape[0], obs, picture_ts, tracked,
+                reading.km if reading is not None else None,
+                self._lead_ring.seen_at(picture_ts) if self._lead_ring is not None else None,
+                self._own_travel_px(frame.shape))
         except Exception as exc:
             log_suppressed(logger, "target_projection_shadow", exc)
 
@@ -3982,7 +3870,8 @@ class Controller:
 
         - ability: a special ability fired on its lead diamond (the nuke, ADR 186);
         - rocket: the selected weapon's lead diamond (the rocket pod, ADR 180);
-        - ring: the gun's lead ring in a `ring` round (Design 021 Phase 3, D4).
+        - ring: the gun's lead ring in a `ring` round (Design 021 Phase 3, D4);
+        - lead: the projected point in a `lead` round, any weapon (ADR 247).
 
         A new aimed weapon is one more source here and one fire rule beside
         `_pursuit_gun_tick`."""
@@ -3996,7 +3885,9 @@ class Controller:
             aim = source()
             if chosen[0] is None and aim is not None:
                 chosen = (aim, name)
-        return chosen
+        lead = self._target_lead.aim(frame, obs, picture_ts, self._rocket_crosshair_pct,
+                                     chosen[0] is not None or self._ring_shown_px is not None)
+        return chosen if lead is None else (lead, "lead")
 
     def _special_ability(self) -> "tuple[dict | None, bool | None]":
         """(the jet's resolved special-weapon profile, the icon's READY) for the
@@ -4527,25 +4418,7 @@ class Controller:
         return held
 
     def _arm_release_grace(self, key: str, span_s: float = 0.0) -> None:
-        """Suppress maneuver-key takeover for this key after our own release.
-
-        The X server stops auto-repeating the moment the release lands, but
-        DELIVERY of repeats already queued in the XRecord pipeline scales with
-        X-server load, not with our timing. The 2026-08-14 soak session
-        is the sizing case: a 0.15 s roll_left hold took 2.7 s to release, and
-        its queued 'j' repeats were still being delivered 3.2 s AFTER the
-        release — three of them fired manual takeover in a row.
-
-        `span_s` is the measured duration of the physical release call — the
-        cheapest live proxy for X-server load. The window is the fixed floor
-        (fast healthy releases) or 3x the release latency (loaded server, e.g.
-        3 x 2.56 s = 7.7 s covers the observed 3.2 s straggler with margin).
-        Per-key cost only: a human takeover still lands via any other maneuver
-        key or repeated presses.
-        """
-        window = max(self._prog_release_grace_s, 3.0 * span_s)
-        with self._programmatic_key_lock:
-            self._prog_release_grace_until[key] = time.time() + window
+        self.input_layer.arm_release_grace(key, span_s=span_s)
 
     @contextlib.contextmanager
     def _eject_guard_hold(self):
@@ -5864,39 +5737,12 @@ class Controller:
                 points.pitch_pts, intent, "+".join(keys) or "-", withheld,
                 points.blind_side(), act)
 
-    def _search_climb_active(self, last_seen_ts: "float | None",
-                             last_err: "float | None") -> bool:
-        """Whether the blind search climbs this tick instead of rolling.
-
-        Not within the search resume delay of a lock (the roll stays neutral
-        there, as before), not once search_climb_alt_m has been reached since a
-        target was last seen, and not without a fresh altitude: the roll search
-        flies then. Logs the start of a climb and reaching the altitude."""
-        if self._search_climb_alt_m <= 0 or self._search_climb_reached \
-                or self._analyzer is None:
-            return False
-        delay, _near = _resume_delay(
+    def _lock_wait_s(self, last_err: "float | None") -> float:
+        """How long after a lock at `last_err` the search leaves the roll neutral."""
+        return _resume_delay(
             self._pursuit_search_resume_delay_s, last_err,
             self._pursuit_search_resume_centre_err,
-            self._pursuit_search_resume_centre_delay_s)
-        if last_seen_ts is not None and time.time() - last_seen_ts < delay:
-            return False
-        try:
-            snap = self._analyzer.get_telemetry()
-        except Exception:
-            return False
-        if snap is None or not snap.altitude_fresh() or snap.altitude.stable_value is None:
-            return False
-        alt = snap.altitude.stable_value
-        if alt >= self._search_climb_alt_m:
-            self._search_climb_reached = True
-            logger.info("Controller: SEARCH CLIMB — %.0f m reached, the roll search resumes",
-                        alt)
-            return False
-        if not self._search_climbing:
-            logger.info("Controller: SEARCH CLIMB — no target, climbing from %.0f m to %.0f m",
-                        alt, self._search_climb_alt_m)
-        return True
+            self._pursuit_search_resume_centre_delay_s)[0]
 
     def _icon_down_withheld(self, guard: "str | None") -> str:
         """Why the icon's nose-down may not be pressed this tick: `guard` (the
@@ -6157,6 +6003,18 @@ class Controller:
         holds, so the recovery is the only writer of those axes."""
         return self._pursuit_recovery.is_set() and self._pursuing.is_set()
 
+    _YIELD_ADRS = {"dive recovery": "ADR 148", "missile evade": "ADR 163",
+                   "arena edge turn": "ADR 266"}
+
+    def _chase_yields_to(self) -> "str | None":
+        """What has pitch and roll in place of the chase this cycle, or None. The ground is
+        certain and a missile is close, so both outrank the edge, which is a countdown."""
+        if self.pursuit_recovery_active():
+            return "dive recovery"
+        if self._missile_evading.is_set():
+            return "missile evade"
+        return "arena edge turn" if self._edge_turn.verdict() else None
+
     def is_pursuing(self) -> bool:
         """True while a pursue_and_engage sequence is in progress (HLDD 015),
         including the window after it falls through into eject_and_dive —
@@ -6377,9 +6235,8 @@ class Controller:
                 # 10-15 to 10-20 85% of such misses lasted under 1.5 s.
                 priority_marker_memory = ResupplyMarkerMemory(
                     hold_s=self._objective_marker_hold_s)
-                priority_state = None     # "marker" or "pin" while one is being followed
+                objective_log = MarkedObjectiveLog(logger)
                 priority_kind = None      # whose: "priority_target" or "air_superiority"
-                priority_last_ts = 0.0
                 priority_error_logged = False
                 marked_kept_steering = False   # the marked objective's marker had the steering last cycle
                 resupply_wait_logged = False   # this wait for the marked objective is logged
@@ -6420,8 +6277,7 @@ class Controller:
                     lined_up_px=self._resupply_pass_lined_up_px,
                     min_size_px=self._resupply_pass_min_size_px)
                     if self._resupply_pass_enabled else None)
-                self._search_climb_reached = False
-                self._search_climbing = False
+                self._blind_search.target_seen()
                 switched_at = start if switched_here or weapon_already_switched else None
                 yielding = False   # ADR 148: a dive-recovery climb owns pitch and roll
                 goal_record = PursuitGoalRecord()   # ADR 228: PURSUITGOAL: lines
@@ -6460,17 +6316,16 @@ class Controller:
                         fall_through = True
                         end_reason = "cap"
                         break
-                    # ADR 200: no HUD altitude for no_hud_stop_s (counted from the
-                    # pursuit's own start too) is no battle: stop, and press nothing.
+                    # ADR 200: no HUD for no_hud_stop_s (counted from the pursuit's
+                    # own start too) is no battle: stop, and press nothing.
                     if self._pursuit_no_hud_stop_s > 0:
-                        hud_known, hud_age = self.hud_altitude_age_s()
-                        no_hud_s = time.time() - start
-                        if hud_age is not None:
-                            no_hud_s = min(no_hud_s, hud_age)
-                        if hud_known and no_hud_s >= self._pursuit_no_hud_stop_s:
+                        hud_age = self.hud_seen_age_s()
+                        no_hud_s = (None if hud_age is None
+                                    else min(time.time() - start, hud_age))
+                        if no_hud_s is not None and no_hud_s >= self._pursuit_no_hud_stop_s:
                             logger.warning(
-                                "Controller: pursue_and_engage — no HUD altitude for "
-                                "%.0fs, this is no battle: pursuit stopped, no more "
+                                "Controller: pursue_and_engage — no HUD speed or altitude "
+                                "for %.0fs, this is no battle: pursuit stopped, no more "
                                 "'f' (ADR 200)", no_hud_s)
                             end_reason = "no_hud"
                             no_hud_stop = True
@@ -6508,9 +6363,9 @@ class Controller:
                         # roll while still steering towards targets"). Yielding to it
                         # (ADR 164) flew a 22 s roll straight into a cliff at 03:17:42
                         # with the nuke READY, because the LOCK WARNING never cleared.
-                        owner = ("dive recovery" if self.pursuit_recovery_active()
-                                 else "missile evade" if self._missile_evading.is_set()
-                                 else None)
+                        # ADR 266: last, the turn back from the arena's edge, by the bank
+                        # key alone. This loop holds it itself, below.
+                        owner = self._chase_yields_to()
                         if owner != yield_owner:
                             if owner is not None:
                                 self.release_tracking_holds(why=f"yield to {owner}")
@@ -6519,15 +6374,15 @@ class Controller:
                                 self._closing_brake.stop(f"yield to {owner}")
                                 logger.info(
                                     "Controller: pursue_and_engage — yielding pitch and "
-                                    "roll to the %s (%s)", owner,
-                                    {"dive recovery": "ADR 148",
-                                     "missile evade": "ADR 163"}[owner])
+                                    "roll to the %s (%s)", owner, self._YIELD_ADRS[owner])
                             else:
                                 logger.info(
                                     "Controller: pursue_and_engage — %s over, "
                                     "steering resumes", yield_owner)
                             yield_owner = owner
                             yielding = owner is not None
+                        if owner == "arena edge turn":
+                            self.hold_roll_for_icon(self._edge_turn.banking, "arena edge (ADR 266)")
                         # ADR 171: above where ACS flies, the descent has the pitch.
                         # A target or a marker below the nose is what took this
                         # aircraft to 2,978 KPH (2026-11-01), so nothing may
@@ -6628,11 +6483,14 @@ class Controller:
                         priority_marker_stale = False
                         priority_pins = []
                         priority_detected = None    # this cycle's own sighting
+                        point_held = False   # ADR 263: a point run has the steering
                         if self._priority_target_enabled or self._air_superiority_enabled:
                             try:
-                                _kind, _marker, priority_pins = (
-                                    self._scan_marked_objective(
-                                        frame, crown_marker_only=resupply_search))
+                                _kind, _marker, priority_pins = self._point_run.scan(
+                                    frame, self._resupply_region_pct, resupply_search,
+                                    self._note_objective_behind_terrain
+                                ) or self._scan_marked_objective(
+                                    frame, crown_marker_only=resupply_search)
                                 priority_detected = _marker
                                 if _kind is not None:
                                     priority_kind = _kind
@@ -6645,6 +6503,11 @@ class Controller:
                                         # carried into the resupply search.
                                         seeking=(not resupply_search
                                                  or priority_kind == "priority_target")))
+                                (priority_marker, priority_marker_stale, priority_pins,
+                                 point_held) = self._point_run.steer(
+                                    priority_marker, priority_marker_stale, priority_pins,
+                                    self._telemetry_snapshot,
+                                    free=not (yielding or rearm_climb_until or steering_held))
                             except Exception:
                                 if not priority_error_logged:
                                     logger.exception(
@@ -6672,10 +6535,11 @@ class Controller:
                         # every later comparison: on 2026-11-19 at 04:54 an F-14
                         # 13 km out won by 7 px, and the crown was in view for
                         # 17 s, grew from 16 to 49 px and was flown past. A
-                        # control point keeps the nearer-to-centre rule.
+                        # control point keeps the nearer-to-centre rule, except
+                        # in a point run (ADR 263).
                         priority_in_reach = (
                             priority_marker is not None
-                            and not (not resupply_search
+                            and not (not resupply_search and not point_held
                                      and priority_kind != "priority_target"
                                      and bool(visible) and err is not None
                                      and not marker_nearer_than_target(
@@ -6707,17 +6571,18 @@ class Controller:
                         # waits for it to be flown through or lost. With every
                         # rack empty the rearm still comes first. The resupply
                         # already keeps the steering it has, by
-                        # `not resupply_control` below.
-                        resupply_waits = (resupply_proposed and marked_kept_steering
-                                          and priority_in_reach
-                                          and not missile_priority.empty)
+                        # `not resupply_control` below. A point run keeps it to
+                        # its end, the turn back included (ADR 263).
+                        resupply_waits = (resupply_proposed and not missile_priority.empty
+                                          and (point_held or (marked_kept_steering
+                                                              and priority_in_reach)))
                         if resupply_waits:
                             resupply_proposed = False
                             if not resupply_wait_logged:
                                 logger.info(
-                                    "%s: marker at (%.0f,%.0f) keeps the steering; "
-                                    "resupply marker at (%.0f,%.0f) waits",
-                                    priority_tag, priority_marker.x, priority_marker.y,
+                                    "%s: %s keeps the steering; resupply marker at "
+                                    "(%.0f,%.0f) waits", priority_tag,
+                                    objective_log.where(priority_marker, priority_pins),
                                     resupply_marker.x, resupply_marker.y)
                         resupply_wait_logged = resupply_waits
                         resupply_control = (self._resupply_priority_actuate
@@ -6745,6 +6610,10 @@ class Controller:
                                     rearm_climb_started = time.time()
                                 else:
                                     logger.info("RESUPPLY: pass seen, shadow (%s)", pass_text)
+                        point_pull = self._point_run.take_pull()
+                        if point_pull:
+                            rearm_climb_until = self._start_rearm_climb_out(
+                                point_pull[0], yielding, point_pull[1])
                         if resupply_proposed and not resupply_seeking:
                             logger.info(
                                 "RESUPPLY: urgency overtook pursuit at spent=%d; "
@@ -6758,40 +6627,27 @@ class Controller:
                         # Read on the next cycle: the objective being flown at
                         # keeps the steering while its marker is in view.
                         marked_kept_steering = priority_control
-                        # The pin steers only while the tracker has no target.
+                        # The pin steers only while the tracker has no target,
+                        # or while a point run comes round to its point.
                         priority_search = (
                             priority_actuate and priority_points is not None
                             and not resupply_control and not resupply_search
-                            and not priority_control and not bool(visible)
-                            and (bool(priority_pins)
-                                 or priority_points.intent()[0] != "none"
-                                 or priority_points.icon_seen_within(
-                                     self._icon_cfg.blind_search_after_s)))
+                            and not priority_control
+                            and (point_held or not bool(visible)
+                                 and (bool(priority_pins)
+                                      or priority_points.intent()[0] != "none"
+                                      or priority_points.icon_seen_within(
+                                          self._icon_cfg.blind_search_after_s))))
                         if (priority_points is not None and not priority_search
                                 and (bool(visible) or yielding or priority_control)):
                             # As the red icons' points do on a lock or a recovery.
                             priority_points.reset()
-                        priority_now = ("marker" if priority_proposed
-                                        else "pin" if priority_pins or priority_search
-                                        else None)
-                        if priority_now is not None:
-                            priority_last_ts = time.time()
-                            if priority_state is None:
-                                logger.info(
-                                    "%s: %s (%s)", priority_name,
-                                    "marker in view at (%.0f,%.0f)" % (
-                                        priority_marker.x, priority_marker.y)
-                                    if priority_now == "marker" else
-                                    "pin on the ring at %+.0f deg" % priority_pins[0].angle_deg
-                                    if priority_pins else "pin's direction held",
-                                    "steering to it" if priority_actuate else "shadow")
-                            priority_state = priority_now
-                        elif (priority_state is not None
-                              and time.time() - priority_last_ts >= 2.0):
-                            logger.info("%s: out of view for 2.0s", priority_name)
-                            priority_state = None
+                        objective_log.view(
+                            priority_name, priority_marker if priority_proposed else None,
+                            priority_pins, priority_search, priority_actuate)
                         control_visible = (bool(visible) and not resupply_control
-                                           and not resupply_search and not priority_control)
+                                           and not resupply_search and not priority_control
+                                           and not priority_search)
                         # ADR 210: with every rack empty and nothing on screen to steer at, the
                         # follow arm comes down to the lowest ring's height within reach, wings level,
                         # through ADR 171's descent pitch. A recovery, an evade or the climb-out
@@ -6804,6 +6660,8 @@ class Controller:
                             if ring_action is not None:
                                 descent_action = ring_action
                                 ring_descending = True
+                            elif point_held:     # ADR 263: the way round, a bank alone too
+                                descent_action = self._point_run.pitch
                         # What the crash recovery waits on: the thing this cycle
                         # steers at, when it can see it. A control point or the
                         # crown with the steering counts as the resupply marker
@@ -6938,7 +6796,8 @@ class Controller:
                         # follower was locked out on 66 such ticks in 8 stretches it never
                         # steered, and on 88 more inside stretches it did.
                         follow_unseen = (self._golden_follow_unseen and resupply_seeking
-                                         and not bool(visible) and not priority_control)
+                                         and not bool(visible) and not priority_control
+                                         and not point_held)
                         follow_cmd = (self._golden_follow_fresh()
                                       if (resupply_control or resupply_search or follow_unseen)
                                       and not yielding and not steering_held
@@ -6963,6 +6822,7 @@ class Controller:
                             yielding=bool(yielding), steering_held=bool(steering_held),
                             sustained=bool(self._sustained_hold_enabled))
                         roll_goal = _pursuit_goal("roll", roll_in)
+                        _emote_tick(self, roll_goal, resupply_marker, priority_marker)   # ADR 245
                         if roll_goal == "climb_out":
                             self.release_roll_hold(why="rearm climb-out")
                         elif roll_goal == "follow":
@@ -7008,7 +6868,7 @@ class Controller:
                         elif roll_goal == "target":
                             last_seen_ts = time.time()
                             last_visible_err = err
-                            self._search_climb_reached = False
+                            self._blind_search.target_seen()
                             if not yielding:
                                 self.orient_nose_to_target(
                                     err, ignore_cancel=True,
@@ -7038,22 +6898,24 @@ class Controller:
                                         icon_state["rung"],
                                         "bank %s (HLDD 015 step 3)" % icon_roll if icon_roll
                                         else "wings level (HLDD 015 step 2a)"))
-                            elif descent_action is not None:
-                                # ADR 171: with nothing to steer at, wings level: the
-                                # search roll under a pushed nose is a spiral.
-                                self.release_roll_hold(why="descent")
-                            elif (not resupply_search
-                                  and self._search_climb_active(search_seen_ts, search_seen_err)):
-                                search_climbing = True
-                                self.release_roll_hold(why="search climb")
                             else:
-                                self.roll_on_miss(
-                                    search_seen_ts, self._pursuit_search_resume_delay_s,
-                                    search_seen_err, self._pursuit_search_resume_centre_err,
-                                    self._pursuit_search_resume_centre_delay_s,
-                                    side=_last_known_side(
-                                        search_seen_ts, search_seen_err, steer_points))
-                        self._search_climbing = search_climbing
+                                # Nothing to steer at: toward the centre (ADR 266), else
+                                # wings level in a descent (ADR 171: the search roll under a
+                                # pushed nose is a spiral) or a search climb, else the roll.
+                                blind = self._blind_search.step(
+                                    search_seen_ts, search_seen_err,
+                                    descending=descent_action is not None,
+                                    may_climb=not resupply_search, may_turn=not point_held)
+                                search_climbing = blind.climb
+                                if blind.roll != "search":
+                                    self.hold_roll_for_icon(blind.roll, blind.why)
+                                else:
+                                    self.roll_on_miss(
+                                        search_seen_ts, self._pursuit_search_resume_delay_s,
+                                        search_seen_err, self._pursuit_search_resume_centre_err,
+                                        self._pursuit_search_resume_centre_delay_s,
+                                        side=_last_known_side(
+                                            search_seen_ts, search_seen_err, steer_points))
                         golden_pitch = (self._golden_follow_pitch(follow_cmd, guard)
                                         if follow_has_roll and not climbing_out else None)
                         pitch_in = roll_in._replace(
@@ -7085,8 +6947,8 @@ class Controller:
                                     sustained_hold=self._sustained_hold_enabled,
                                     seen_at=picture_ts, down_allowed=not guard)
                         elif pitch_goal == "priority":
-                            error_y = ((priority_marker.y - frame.shape[0] / 2)
-                                       / (frame.shape[0] / 2))
+                            error_y = ((self._point_run.aim_y(priority_marker.y)
+                                        - frame.shape[0] / 2) / (frame.shape[0] / 2))
                             if error_y > 0 and guard:
                                 self.release_pitch_hold(
                                     why="dive guard priority target err_y=%+.3f" % error_y)
@@ -7146,7 +7008,7 @@ class Controller:
                                 angle = self._telemetry_path_angle_deg()
                                 self.hold_pitch_for_icon(
                                     "up" if angle is not None
-                                    and angle < self._search_climb_max_deg else None,
+                                    and angle < self._blind_search.max_deg else None,
                                     "search climb angle %s" % (
                                         "n/a" if angle is None else "%+.0f" % angle))
                             else:
@@ -7250,34 +7112,36 @@ class Controller:
                         priority_ammo_reading = ammo
                         priority_rack_id = rack_id
                         # Every rack that goes from a count to zero presses
-                        # SWITCH_WEAPON (operator, 2026-10-05; before that only
-                        # mission_acs's deferred first switch, ADR 144 D4, and
-                        # one switch after a rearm the count had shown). Only a
-                        # run of consecutive 0 reads counts — SWITCH_WEAPON is
-                        # a toggle, so one misread 0 would swap away a rack
-                        # that still has missiles. None (unreadable) leaves the
-                        # run as it is, matching the fail-open fire rule below.
-                        # A rack that has shown no count since it was selected
+                        # SWITCH_WEAPON (operator, 2026-10-05). Only a run of
+                        # consecutive 0 reads counts — SWITCH_WEAPON is a
+                        # toggle, so one misread 0 would swap away a rack that
+                        # still has missiles. None (unreadable) leaves the run
+                        # as it is, matching the fail-open fire rule below. A
+                        # rack that has shown no count since it was selected
                         # presses nothing: the stale 0 the HUD holds after a
                         # switch, and two empty racks, are not "a number to
-                        # zero", so the toggle cannot ping-pong.
+                        # zero", so the toggle cannot ping-pong. ADR 246: a far
+                        # target on a short-range weapon presses it too.
                         if ammo is not None and ammo > 0:
                             rack_loaded = True
                             zero_reads = 0
                         elif ammo == 0 and rack_loaded:
                             zero_reads += 1
-                        if rack_loaded and zero_reads >= self._pursuit_empty_confirm_reads:
+                        emptied = rack_loaded and zero_reads >= self._pursuit_empty_confirm_reads
+                        far = self._weapon_range.tick(self, start, rack_id, ammo,
+                                                      missile_priority, emptied)
+                        if emptied or far:
                             logger.info(
-                                "Controller: pursue_and_engage — selected weapon "
-                                "empty (%d consecutive zero reads), switching to "
-                                "the %s", zero_reads,
-                                "primary" if rack_id == 1 else "secondary")
+                                "Controller: pursue_and_engage — %s, switching to the %s",
+                                far or "selected weapon empty (%d consecutive zero reads)"
+                                % zero_reads, "primary" if rack_id == 1 else "secondary")
                             self.switch_weapon(
                                 hold_seconds=0.1, block=True, ignore_cancel=True)
                             # The tally needs three OCR reads to confirm a
                             # count and this switch takes about a second, so
                             # the rack's last missiles are credited here.
-                            missile_priority = missile_urgency.rack_emptied(rack_id)
+                            if emptied:
+                                missile_priority = missile_urgency.rack_emptied(rack_id)
                             rack_id = 1 - rack_id
                             # The flag says which rack AMMO_MISSILE reads.
                             self._eject_weapon_switched = rack_id == 1
@@ -7285,10 +7149,8 @@ class Controller:
                             zero_reads = 0
                             switched_at = time.time()
                             switched_here = True
-                            # The count just read belongs to the rack that was
-                            # switched away from; the HUD needs a moment to
-                            # show the new one, so it is not acted on as if it
-                            # were the new rack's.
+                            # The count just read is the old rack's; the HUD needs a
+                            # moment to show the new one, so it is not acted on.
                             ammo = None
                         terminal_zero = False
                         if ammo == 0 and not rack_loaded:
@@ -7387,19 +7249,11 @@ class Controller:
                                 or icon_state.get("icon") is None
                                 else "%.0f" % icon_state["icon"].angle_deg,
                                 _fmt_marker_size(detected_resupply_marker))
-                        if priority_marker is not None or priority_pins or priority_search:
-                            # Also when a nearer target keeps the steering.
-                            logger.debug(
-                                "%s: marker=%s stale=%s pin=%s proposed=%s "
-                                "control=%s search=%s mode=%s size=%s", priority_tag,
-                                "-" if priority_marker is None else "(%.0f,%.0f)" % (
-                                    priority_marker.x, priority_marker.y),
-                                priority_marker_stale,
-                                "-" if not priority_pins
-                                else "%+.0f" % priority_pins[0].angle_deg,
-                                priority_proposed, priority_control, priority_search,
-                                "actuate" if priority_actuate else "shadow",
-                                _fmt_marker_size(priority_detected))
+                        objective_log.state(
+                            priority_tag, priority_marker, _fmt_marker_size(priority_detected),
+                            priority_pins, stale=priority_marker_stale,
+                            proposed=priority_proposed, control=priority_control,
+                            search=priority_search, steering=priority_actuate)
                         if terminal_zero and not self._resupply_priority_actuate:
                                 logger.info(
                                     "Controller: pursue_and_engage — ammo exhausted, "
@@ -8159,11 +8013,13 @@ class Controller:
         evade flies, in either trial arm: both hold roll-right, and the roll keys
         are leased (ADR 163 D3), so the first to let go does not lift the other's.
 
-        Returns True when the roll holds for this burst.
+        Returns True when the roll holds for this burst. In a `short` round of ADR 250
+        a roll begun in a chase lets go at its cap; its wait goes on, so the alerts
+        before that wait is over start no second roll and return False.
         """
         if self._flare_roll.is_running():
             self._flare_roll_bursts.put(flares_done)
-            return True
+            return not self._roll_timing.key_up
         refusal = self._flare_roll_refusal()
         if refusal is not None:
             logger.info("Controller: flare roll not started — %s", refusal)
@@ -8177,7 +8033,7 @@ class Controller:
                 break
         self._flare_roll_bursts.put(flares_done)
         logger.info("\033[95m🌀 FLARE ROLL — holding the barrel roll until %.1fs after the "
-                    "flares\033[0m", self._flare_roll_after_s)
+                    "flares\033[0m", self._roll_timing.after_s)
         self._flare_roll.start(self._run_flare_roll, thread_name="FlareRoll")
         return True
 
@@ -8203,48 +8059,37 @@ class Controller:
         return None
 
     def _run_flare_roll(self) -> None:
-        """Thread body for flare_roll: press, wait out the bursts, release.
+        """Thread body for flare_roll: press, wait out the bursts (RollWait), release. A
+        roll ADR 250 caps lets go of the key at the cap and waits out the rest with it up.
 
         @relation(SAF-001, scope=function)
         """
         started = time.time()
-        pending: "list[threading.Event]" = []
-        release_at = 0.0
         reason = "flares done"
         # ADR 185: the barrel roll is `;`. j/l only bank the jet into a turn and
         # it stops at knife-edge. A watched key would need the bracket and release
         # grace, or its auto-repeats read as the operator taking over (ADR 070 d4).
         key = BARREL_ROLL_KEY
         watched = key in _WATCHED_MANEUVER_KEYS
+        wait = self._roll_timing.begin(started)
         if watched:
             self._inc_programmatic_key(key)
         try:
             if self._simulate_os_input:
-                self._record_action_intent("key_press", key=key,
-                                           action="flare_roll")
+                self._record_action_intent("key_press", key=key, action="flare_roll")
             else:
                 _press_key(key, owner="flare_roll")
             while True:
                 now = time.time()
-                while True:
-                    try:
-                        pending.append(self._flare_roll_bursts.get_nowait())
-                    except queue.Empty:
-                        break
-                for burst in [b for b in pending if b.is_set()]:
-                    pending.remove(burst)
-                    release_at = max(release_at, now + self._flare_roll_after_s)
-                # Operator, 2026-11-16: and until the warning has been gone 2 s.
-                seen = self._incoming_last_seen()
-                if seen > 0.0:
-                    release_at = max(release_at, seen + self._flare_roll_after_s)
-                if not pending and now >= release_at:
-                    break
-                if pending and now - started >= self._flare_roll_max_s and now >= release_at:
-                    reason = "cap"
+                over = wait.over(now, self._flare_roll_bursts, self._incoming_last_seen())
+                if over == "cap":
                     logger.warning("Controller: flare roll hit its %.0fs cap with a burst "
-                                   "still unreported", self._flare_roll_max_s)
+                                   "still unreported", wait.max_s)
+                if over is not None:
+                    reason = over
                     break
+                if wait.key_up_due(now):        # ADR 250: the wait goes on with the key up
+                    self._flare_roll_key_up(key, watched, "chase cap", started)
                 refusal = self._flare_roll_refusal()
                 if refusal is not None:
                     reason = refusal
@@ -8258,21 +8103,25 @@ class Controller:
         except Exception:
             logger.exception("Controller: flare roll failed")
         finally:
-            _release_started = time.time()
-            if self._simulate_os_input:
-                self._record_action_intent("key_release", key=key,
-                                           action="flare_roll")
-            else:
-                try:
-                    _actuator.release(key, "flare_roll")
-                except Exception:
-                    logger.error("Controller: release of %r failed ending the flare roll — %s",
-                                 key, _LATCH_NOTE)
-            if watched:
-                self._arm_release_grace(key, span_s=time.time() - _release_started)
-                self._dec_programmatic_key(key)
-        logger.info("Controller: flare roll released (%s, %.1fs)", reason,
-                    time.time() - started)
+            if not wait.key_up:
+                self._flare_roll_key_up(key, watched, reason, started)
+            self._roll_timing.end(wait, reason, time.time())
+
+    def _flare_roll_key_up(self, key: str, watched: bool, reason: str, started: float) -> None:
+        """Release the flare roll's key and log it: at the roll's end, or at ADR 250's cap."""
+        _release_started = time.time()
+        if self._simulate_os_input:
+            self._record_action_intent("key_release", key=key, action="flare_roll")
+        else:
+            try:
+                _actuator.release(key, "flare_roll")
+            except Exception:
+                logger.error("Controller: release of %r failed ending the flare roll — %s",
+                             key, _LATCH_NOTE)
+        if watched:
+            self._arm_release_grace(key, span_s=time.time() - _release_started)
+            self._dec_programmatic_key(key)
+        logger.info("Controller: flare roll released (%s, %.1fs)", reason, time.time() - started)
 
     def _incoming_last_seen(self) -> float:
         """The analyzer's last sight of the incoming warning, or 0.0."""
@@ -8284,7 +8133,7 @@ class Controller:
 
     def is_flare_rolling(self) -> bool:
         """True while the flare roll holds roll-right (FR-011)."""
-        return self._flare_roll.is_running()
+        return self._flare_roll.is_running() and not self._roll_timing.key_up
 
     def is_boundary_turning(self) -> bool:
         """True while the ADR 107 turn owns the airframe."""
@@ -8299,8 +8148,12 @@ class Controller:
         self._boundary_turn_stop.set()
 
     def boundary_turn_mode(self, max_s: "float | None" = None,
-                           lateral: "float | None" = None):
+                           lateral: "float | None" = None, from_fix: bool = False):
         """Bank and pull away from the arena edge (ADR 107).
+
+        ADR 266: with `from_fix` the aircraft's position asked for the turn, not the
+        arc on the minimap. It is the bank alone, and the turn guard, which holds off
+        false readings of the arc at a spawn, does not hold it.
 
         Holds ROLL_RIGHT and NOSE_UP together. Roll alone was ADR 101, and it
         was measured inert: on 2026-09-03 a full 8 s of held roll left the
@@ -8333,7 +8186,7 @@ class Controller:
         # aircraft orbits instead of flying into the arena. Checked here rather
         # than only in roll_right() because this tactic presses the roll key
         # through _climb_key and would bypass that gate entirely.
-        if self._turn_blocked("boundary turn"):
+        if not from_fix and self._turn_blocked("boundary turn"):
             return
         if self._boundary_turning.is_set():
             logger.debug("Controller: boundary turn already in progress")
@@ -8347,8 +8200,8 @@ class Controller:
         cap_s = float(max_s) if max_s is not None else self._boundary_turn_max_s
         self._boundary_turning.set()
         self._boundary_turn_stop.clear()
-        logger.info("\033[93m🗺  BOUNDARY TURN — banking and pulling away from "
-                    "the edge (cap %.0fs)\033[0m", cap_s)
+        logger.info("\033[93m🗺  BOUNDARY TURN — banking%s away from the edge (cap %.0fs)\033[0m",
+                    "" if from_fix else " and pulling", cap_s)
 
         # Positive lateral means the nearest boundary point is to the RIGHT, so
         # roll LEFT to turn away from it.
@@ -8379,7 +8232,7 @@ class Controller:
             # The limit is an addition to a safety tactic: if it cannot be read,
             # the turn flies with its full pull rather than not at all.
             try:
-                pull_limit = self._boundary_pull_limit()
+                pull_limit = None if from_fix else self._boundary_pull_limit()
             except Exception as exc:
                 log_suppressed(logger, "boundary_pull_limit", exc)
                 pull_limit = None
@@ -8389,7 +8242,7 @@ class Controller:
                 # targets is the interaction ADR 107 D8 refuses to ship.
                 self._climb_stop.set()
                 self._climb_key(roll_key, press=True, action="boundary")
-                self._climb_key(NOSE_UP_KEY, press=True, action="boundary")
+                self._climb_key(NOSE_UP_KEY, press=not from_fix, action="boundary")
                 while not self._boundary_turn_stop.wait(timeout=0.25):
                     if self._exit_event is not None and self._exit_event.is_set():
                         break
@@ -8504,10 +8357,11 @@ class Controller:
         if self._ejecting.is_set():
             logger.info("Controller: climb suppressed — eject in progress")
             return
-        # ADR 191 D6: a watch-only spawn guard holds ordinary climbs off from the
-        # respawn to the hand-off as well: on 2026-11-18 13:21:47 the floor climb
-        # pressed nose-up for 0.9 s before the watch had opened.
-        _respawn_watch = self._sg_watch_only and self._spawn_guarding.is_set()
+        # ADR 191 D6, for every spawn guard since ADR 266: ordinary climbs wait from
+        # the respawn to the hand-off. The tree's floor climb started on the tick that
+        # ended the guard, just before the guard's thread opened the watch below, on
+        # 286 of 4,825 respawns; 23% of those lives began facing out of the arena.
+        _respawn_watch = self._spawn_guarding.is_set()
         if not emergency and (_respawn_watch or self.start_watch_remaining_s() > 0.0):
             # ADR 191: the life's opening seconds look for a target level; only a
             # hard terrain or time-to-ground emergency takes the nose up in them.
@@ -8515,8 +8369,8 @@ class Controller:
             if now - self._start_watch_refused_log_ts >= 5.0:
                 self._start_watch_refused_log_ts = now
                 logger.info("Controller: climb held off — looking for a target for "
-                            "%.1fs more before climbing (ADR 191)",
-                            self.start_watch_remaining_s())
+                            "%.1fs more before climbing%s (ADR 191)", self.start_watch_remaining_s(),
+                            ", the spawn guard has the nose" if _respawn_watch else "")
             return
         if not emergency and time.time() < self._nose_recover_until:
             # ADR 204: the start climb's overshoot is being taken back; the 3000 m
@@ -9108,123 +8962,13 @@ class Controller:
         """True while the cruise-afterburner hold owns the throttle."""
         return self._cruise_ab_active
 
-    def _read_speed_kph(self) -> "float | None":
-        """Fresh raw (unsmoothed) speed reading, or None when unreadable.
-
-        Raw, not `stable_value` — a near-stall needs to be caught on the
-        actual current reading, not a multi-sample average lagging behind a
-        fast-changing number.
-        """
-        if self._analyzer is None:
-            return None
-        try:
-            snap = self._analyzer.get_telemetry()
-        except Exception:
-            return None
-        if snap is None or not snap.speed_fresh():
-            return None
-        return None if snap.speed.value is None else float(snap.speed.value)
-
     def note_stall_prevention(self, game_state: "GameState") -> None:
-        """Release AIRBRAKE_KEY and hold AFTERBURNER_KEY while speed is
-        below the configured floor. Phase 1 (operator directive).
+        """The stall guard's tick (`StallGuard`, ADR 141 D4 and ADR 264)."""
+        self.stall_guard.tick(game_state)
 
-        Tree-independent, every-tick call (see the `__init__` note above) —
-        deliberately takes precedence over whatever tactic currently holds
-        the airframe, including Climb's own emergency airbrake hold: a
-        near-stall is a physical fact about the aircraft's energy state, not
-        a tactical decision, and matters regardless of what else is
-        happening. Routed through `_may_hold_key` (requester=
-        "stall_prevention", unconditionally True) for the same
-        single-arbitration-point discipline every other key hold uses, even
-        though this one has no gate of its own to express.
-        """
-        if not self._stall_prevention_enabled:
-            return
-        if self._manual_takeover_active():
-            return
-        if game_state not in (GameState.GAME_BATTLE, GameState.GAME_BATTLE_MANUAL,
-                              GameState.GAME_BATTLE_EJECT):
-            return
-        if not self._may_hold_key(AIRBRAKE_KEY, requester="stall_prevention"):
-            return
-
-        speed = self._read_speed_kph()
-        if speed is None:
-            # Stale/missing OCR — hold current state, don't flap on it, but
-            # still re-assert an existing hold in case another subsystem
-            # dropped the key this same tick.
-            if self._stall_active:
-                self._climb_key(AIRBRAKE_KEY, press=False, action="stall_prevention")
-                self._climb_key(AFTERBURNER_KEY, press=True, action="stall_prevention")
-            return
-
-        if not self._stall_active:
-            if speed < self._stall_min_speed_kph:
-                self._stall_low_streak += 1
-                if self._stall_low_streak >= self._stall_confirm_reads:
-                    self._stall_active = True
-                    self._stall_low_streak = 0
-                    self._climb_key(AIRBRAKE_KEY, press=False, action="stall_prevention")
-                    self._climb_key(AFTERBURNER_KEY, press=True, action="stall_prevention")
-                    logger.warning(
-                        "\033[91m⚠ STALL PREVENTION — speed %d KPH below %.0f "
-                        "KPH — airbrake released, afterburner held (operator "
-                        "directive)\033[0m", speed, self._stall_min_speed_kph)
-            else:
-                self._stall_low_streak = 0
-        else:
-            if speed >= self._stall_min_speed_kph:
-                self._stall_active = False
-                self._stall_low_streak = 0
-                self._climb_key(AFTERBURNER_KEY, press=False, action="stall_prevention")
-                logger.info(
-                    "Controller: stall prevention — speed recovered to %d "
-                    "KPH — afterburner released", speed)
-            else:
-                # Re-assert every tick, not only on the transition — the
-                # same reason note_afterburner_cruise does (D9): whatever
-                # else may have dropped these keys this same tick gets
-                # overridden within one tick instead of staying dropped.
-                self._climb_key(AIRBRAKE_KEY, press=False, action="stall_prevention")
-                self._climb_key(AFTERBURNER_KEY, press=True, action="stall_prevention")
-
-    def is_stall_prevention_active(self) -> bool:
-        """True while stall prevention owns the airbrake/afterburner keys."""
-        return self._stall_active
-
-    # CR-018-09 Phase 2: who may hold the throttle, as data. Each Actuator owner
-    # lists the conditions it yields to; docs/architecture.md "Flight-input
-    # precedence" is the prose of this table. The Actuator's leases read it through
-    # _owner_may_hold, and _may_hold_key maps its requester names onto it. An owner
-    # not listed yields to nothing.
-    _THROTTLE_YIELDS = {
-        # ADR 134 D9, ADR 137; and Code Review 019 cycle 9, the approach brake,
-        # which pauses cruise rather than ending it (note_afterburner_cruise).
-        # ADR 171: and a routine climb's burner cut at a jet's own pitch limit,
-        # another pause (operator, 2026-11-02).
-        "cruise": ("manual_takeover", "climb_emergency", "approach_brake",
-                   "climb_burner_cut"),
-        "evade": ("manual_takeover", "climb_emergency", "rearm_brake"),  # ADR 128 D7 to D9
-        "climb": (),                  # stops on its own stop event (registry)
-        "missile_evade": (),          # own fuel gate; yields to eject by entry guard
-        "eject_and_dive": (),         # its descent control cuts the burner itself
-        "stall_prevention": (),       # operator directive: a near-stall is physical
-        # The pursuit's climb-out after a rearm (operator, 2026-10-13). The
-        # emergency climb may want the airbrake; the pursuit yields to it anyway.
-        "rearm_climb": ("manual_takeover", "climb_emergency"),
-        # Operator, 2026-11-21: the chase's afterburner to turn tighter onto a
-        # far aim point at low speed. Any airbrake holder outranks it.
-        "turn_burner": ("manual_takeover", "climb_emergency", "approach_brake"),
-    }
-    # The requester names ADR 139 D4 introduced, onto Actuator owners.
-    _REQUESTER_OWNER = {
-        "cruise": "cruise", "afterburner_evade": "evade", "climb": "climb",
-        "missile_evade": "missile_evade", "eject": "eject_and_dive",
-        "stall_prevention": "stall_prevention", "rearm_climb": "rearm_climb",
-        "turn_burner": "turn_burner",
-    }
-
+    # CR-018-09 Phase 2: who may hold the throttle is InputLayer.THROTTLE_YIELDS
+    # (Code Review 023 R1). Its conditions read this controller's tactics, so the
+    # layer asks them here.
     def _yield_condition(self, name: str) -> bool:
         if name == "manual_takeover":
             return self._manual_takeover_active()
@@ -9239,47 +8983,14 @@ class Controller:
         raise ValueError(f"unknown yield condition {name!r}")
 
     def _owner_may_hold(self, key: str, owner: str) -> bool:
-        """May ``owner`` hold ``key`` right now (the Actuator's policy).
-
-        Only the throttle has yields. A pitch or roll lease always counts: its
-        owners give the axis up by releasing (ADR 148, ADR 163), not by a policy
-        turning."""
-        if key != AFTERBURNER_KEY:
-            return True
-        return not any(self._yield_condition(c)
-                       for c in self._THROTTLE_YIELDS.get(owner, ()))
+        return self.input_layer.owner_may_hold(key, owner)
 
     def _may_hold_key(self, key: str, requester: str) -> bool:
-        """ADR 139 D4's single arbitration point for the shared throttle and
-        airbrake keys, now a lookup into ``_THROTTLE_YIELDS`` (CR-018-09 Phase 2).
-
-        ADR 139 D4 replicated each site's gate rather than normalizing them; the
-        table keeps those gates exactly, with the two later decisions: CR-018-07
-        (the afterburner evade yields to a takeover) and CR-018-08 (and to an
-        emergency climb). Every condition is key-independent.
-        """
-        try:
-            owner = self._REQUESTER_OWNER[requester]
-        except KeyError:
-            raise ValueError(f"_may_hold_key: unknown requester {requester!r}") from None
-        return self._owner_may_hold(key, owner)
+        return self.input_layer.may_hold_key(key, requester)
 
     def _climb_key(self, key: str, press: bool, action: str = "climb"):
         """Press/release one climb-family key, honoring simulate mode."""
-        if self._simulate_os_input:
-            self._record_action_intent(
-                "key_press" if press else "key_release", key=key, action=action)
-            return
-        if not keyboard_module:
-            return
-        try:
-            if press:
-                _actuator.press(key, action, focus_gate=False)
-            else:
-                _actuator.release(key, action)
-        except Exception:
-            if press:
-                logger.exception("Controller: %s press failed for '%s'", action, key)
+        self.input_layer.climb_key(key, press, action=action)
 
     def start_spawn_guard(self):
         """ADR 076 d1: hold NOSE_UP from death detection until the spawn
@@ -9317,17 +9028,17 @@ class Controller:
         if self._sg_watch_only:
             logger.info("\033[95m🛫 SPAWN GUARD — watch only, no nose-up: the life "
                         "looks for a target first (ADR 191)\033[0m")
-            # ADR 191 D5: a climb the last life started still holds NOSE_UP
-            # through the respawn screen, so the new life spawns pitching up
-            # (2026-11-18 12:59:53: an 11.2 s climb stopped only at the hand-off,
-            # +90 deg 1.5 s later). Whatever it was for, that life is over.
-            if self._climbing.is_set():
-                logger.info("Controller: spawn guard — ending the last life's climb "
-                            "so the next one spawns level (ADR 191)")
-                self._climb_stop.set()
         else:
             logger.info("\033[95m🛫 SPAWN GUARD — holding nose up until the "
                         "respawn hands off (cap %.0fs)\033[0m", self._sg_max_hold_s)
+        # ADR 191 D5, on every life since ADR 266: a climb the last life started
+        # still holds NOSE_UP through the respawn screen (2026-11-18 12:59:53: an
+        # 11.2 s climb stopped only at the hand-off, +90 deg 1.5 s later). On top of
+        # the guard's own pulses it flew half a loop: 21% of those lives began
+        # facing out of the arena, against 7% with the guard's pulses alone.
+        if self._climbing.is_set():
+            logger.info("Controller: spawn guard — ending the last life's climb (ADR 266)")
+            self._climb_stop.set()
 
         def _run():
             try:
@@ -10296,59 +10007,14 @@ class Controller:
         except Exception:
             return None
 
-    def start_weapon_loop(self, interval: float | None = None):
-        """Start continuously firing the active weapon in a loop.
+    def _weapon_loop_shot(self):
+        """One tap of the weapon loop."""
+        self._execute_key_press(FIRE_ACTIVE_WEAPON, hold_seconds=0.1, block=True,
+                                action_name="fire_active_weapon", ignore_cancel=True)
 
-        Args:
-            interval: Time between shots in seconds (default 0.2)
-        """
-        if self._weapon_loop_active:
-            logger.debug("Controller: weapon loop already running")
-            return
-
-        if interval is not None:
-            self._weapon_loop_interval = float(interval)
-
-        self._weapon_loop_active = True
-        self._weapon_loop_stop.clear()
-
-        def _loop():
-            logger.info("Controller: weapon loop started (interval=%.2fs)", self._weapon_loop_interval)
-            try:
-                while True:
-                    try:
-                        self._execute_key_press(
-                            FIRE_ACTIVE_WEAPON,
-                            hold_seconds=0.1,
-                            block=True,
-                            action_name="fire_active_weapon",
-                            ignore_cancel=True,
-                        )
-                    except Exception as e:
-                        logger.warning("Controller: weapon loop fire failed: %s", e)
-                    if self._weapon_loop_stop.wait(timeout=self._weapon_loop_interval):
-                        break
-            except Exception:
-                logger.exception("Controller: weapon loop error")
-            finally:
-                self._weapon_loop_active = False
-                logger.info("Controller: weapon loop stopped")
-
-        self._weapon_loop_thread = threading.Thread(target=_loop, daemon=True)
-        self._weapon_loop_thread.start()
-
-    def stop_weapon_loop(self):
-        """Stop the continuous weapon firing loop."""
-        if not self._weapon_loop_active:
-            logger.debug("Controller: weapon loop not running")
-            return
-
-        logger.info("Controller: stopping weapon loop")
-        self._weapon_loop_stop.set()
-        self._weapon_loop_active = False
-        if self._weapon_loop_thread:
-            self._weapon_loop_thread.join(timeout=2.0)
-            self._weapon_loop_thread = None
+    def _weapon_loop_state(self):
+        """The FSM state the weapon loop checks, or None with no analyzer."""
+        return self._analyzer.game_state if self._analyzer is not None else None
 
     def toggle_weapon_loop(self, _event=None):
         """Toggle the weapon loop on/off. Bound to hotkey 'x'.
@@ -10359,13 +10025,7 @@ class Controller:
         on every press and the toggle never fired (2026-08-07 log). Kept
         optional so direct calls still work.
         """
-        logger.debug("Controller: toggle_weapon_loop called (current state: %s)", self._weapon_loop_active)
-        if self._weapon_loop_active:
-            logger.info("Controller: toggling weapon loop OFF")
-            self.stop_weapon_loop()
-        else:
-            logger.info("Controller: toggling weapon loop ON")
-            self.start_weapon_loop()
+        self.weapon_loop.toggle()
 
     def _interruptible_sleep(self, seconds: float, check_interval: float = 1.0) -> bool:
         """Sleep in intervals and exit early when mission cancellation is requested.
@@ -11275,7 +10935,17 @@ class Controller:
             region_name: Human-readable label used in log messages.
             detach_pointer: Linux only: hold the host pointer away for the click
                 even with the operator's mouse at rest over the window (ADR 213).
+
+        Under lobby manual no click goes out, whichever caller asks, as `_press_veto`
+        does for the keys. The callers look first, but a look is a second of OCR, and
+        Enter can come during it.
+
+        @relation(SAF-001.5, scope=function)
         """
+        if self.lobby_manual_active():
+            logger.info("Controller: %s not clicked — lobby manual (SAF-001.5)", region_name)
+            return
+
         def _do_click():
             if self._simulate_os_input:
                 label = region_name or f"({coords.x1:.2f},{coords.y1:.2f})"
@@ -11399,7 +11069,7 @@ class Controller:
         with self._mission_generation_lock:
             self._mission_generation += 1
             self._mission_cancel.set()
-        self.stop_weapon_loop()
+        self.weapon_loop.stop()
         # HLDD 005 Sustained-Hold Actuation (2026-09-23): a held roll/pitch
         # key does not self-expire the way a bounded tap did — a
         # cancellation mid-hold must let go of it explicitly, the same as
@@ -11423,7 +11093,7 @@ class Controller:
         wait" ~50ms after "adaptive mission running", so it never actually
         ran). `_operator_stop_event` is the same signal `__init__` already
         uses to tell a real exit apart from the Backspace/standby path — SIGTERM
-        and the startup-stall exit set `_exit_event` without it.
+        sets `_exit_event` without it.
         """
         return bool(self._exit_event is not None and self._exit_event.is_set()
                     and not self._operator_stop_event.is_set())
@@ -11444,6 +11114,7 @@ class Controller:
                 keyboard_module.unhook_all()
                 logger.info("Controller: all keyboard hooks deregistered")
             except ImportError as exc:
+                # keyboard requires root on Linux; not an error if privileges weren't granted.
                 logger.warning("Controller: keyboard unhook skipped — %s", exc)
             except Exception:
                 logger.exception("Controller: keyboard unhook failed")
@@ -11462,11 +11133,16 @@ class Controller:
         goes down, whichever writer asks. The writers' own checks stay; this is
         the one a new writer cannot forget. Flares are exempt by key, as in
         `_execute_key_press`: a defensive reflex that commands no flight axis.
+        Under lobby manual the keys are the operator's too: a press of wingman's
+        lands in the chat box they are typing in.
 
         @relation(SAF-001, scope=function)
+        @relation(SAF-001.5, scope=function)
         """
         if key != DEPLOY_FLARES_KEY and self._manual_takeover_active():
             return "manual takeover (SAF-001)"
+        if key != DEPLOY_FLARES_KEY and self.lobby_manual_active():
+            return "lobby manual (SAF-001.5)"
         return None
 
     def _flight_writers(self) -> "tuple[_Writer, ...]":
@@ -11516,7 +11192,7 @@ class Controller:
             # Missions, and the weapon loop they start, end on _mission_cancel.
             _Writer("missions and weapon loop", lambda _reason: self.cancel_mission(),
                     lambda: (),
-                    ("mission_j20", "mission_acs", "start_weapon_loop",
+                    ("mission_j20", "mission_acs",
                      "_start_default_mission",
                      "restart_last_mission",
                      "start_acs_mission")),
@@ -11581,8 +11257,8 @@ class Controller:
     def operator_stop_requested(self) -> bool:
         """True when the operator stopped the session with Backspace (ADR 099).
 
-        Distinct from `exit_requested`, which SIGTERM and the startup-stall exit
-        also set. Only a deliberate operator stop tears the session down.
+        Distinct from `exit_requested`, which SIGTERM also sets. Only a deliberate
+        operator stop tears the session down.
         """
         return self._operator_stop_event.is_set()
 
@@ -11611,6 +11287,24 @@ class Controller:
         if snap is None:
             return False, None
         return True, snap.altitude.age_s(snap.taken_at_s)
+
+    def hud_seen_age_s(self) -> "float | None":
+        """Seconds since the HUD showed a plausible speed or altitude (ADR 195),
+        for the pursuit's no-HUD stop (ADR 200). None when there is no analyzer
+        to ask: the caller then fails open.
+
+        The raw reading, before the plausibility filter: a filter that rejects or
+        clears its altitude still saw the HUD digits. `hud_altitude_age_s` returns
+        None after such a clear, which the stop took for "no altitude since the
+        pursuit began" and ended live chases (2026-12-21 04:36:20 and 04:47:13,
+        after misreads of 76291 and 71067 m).
+        """
+        if self._analyzer is None:
+            return None
+        try:
+            return float(self._analyzer.hud_telemetry_age_s())
+        except Exception:
+            return None
 
     def start_key_has_hud(self, key: str) -> bool:
         """True when a start key may start a mission: the HUD was read lately (ADR 200).
@@ -12007,9 +11701,15 @@ class Controller:
             return "operator stop (standby)"
         if self._exit_event is not None and self._exit_event.is_set():
             return "exit requested"
+        return self.operator_holds()
+
+    def operator_holds(self) -> "str | None":
+        """What the operator is holding now, or None: the aircraft or the round
+        (SAF-001, SAF-001.4), or the lobby (SAF-001.5). A session that ends on a
+        failure asks too, before it closes the game (ADR 260)."""
         if self._manual_takeover_active() or self._manual_round_hold.is_set():
             return "manual takeover"
-        if self._lobby_manual_hold.is_set():
+        if self.lobby_manual_active():
             return "lobby manual"
         return None
 
@@ -12054,6 +11754,74 @@ class Controller:
         self._start_default_mission()
         return True
 
+    def _stop_readers_and_summarise(self) -> None:
+        """What cleanup() does once the keys are up. Each step fails alone."""
+        def _guarded(name, step):
+            try:
+                step()
+            except Exception as exc:
+                log_suppressed(logger, name, exc)
+
+        # The pursuit's terrain worker (Code Review 019) presses nothing; the
+        # pursuit's own end stops it, and this stops it when that end did not run.
+        if self._path_perception is not None:
+            _guarded("clear_path_stop", lambda: self._path_perception.stop(timeout=0.5))
+        if self._closing_brake.enabled:
+            _guarded("closing_brake_summary", lambda: logger.info(
+                "CLOSEBRAKE: %s; %d holds, %.1f s", self._closing_brake.summary(),
+                self._closing_brake_count, self._closing_brake_held_s))
+        if self._turn_brake.enabled:
+            _guarded("turn_brake_summary", lambda: logger.info(
+                "TURNBRAKE: %s; %d holds, %.1f s; afterburner %d holds, %.1f s",
+                self._turn_brake.summary(), self._turn_brake_count, self._turn_brake_held_s,
+                self._turn_burner_count, self._turn_burner_held_s))
+
+        def _chase_lines():
+            for line in (self._target_lead.summary_lines() + self._roll_timing.summary_lines()
+                         + self._point_run.summary_lines() + self.arena.summary_lines()):
+                logger.info(line)
+
+        _guarded("chase_summary", _chase_lines)
+        if self._lead_ring is not None:
+            _guarded("gun_lead_summary", self._log_gun_lead_summary)
+        if self._target_range is not None:
+            _guarded("target_range_stop", lambda: self._target_range.stop(timeout=0.5))
+        if self._depth_perception is not None:
+            _guarded("depth_view_stop", lambda: self._depth_perception.stop(timeout=1.0))
+
+    def _log_gun_lead_summary(self) -> None:
+        """The session's LEADRING, GUNAIM and GUNHIT lines (Design 021)."""
+        logger.info("LEADRING: %s", self._lead_ring.summary())
+        if self._ring_on_tally:
+            logger.info("GUNAIM: ring within %.0f px under 1.2 km: %s", self._ring_fire_px,
+                        "; ".join("%s arm %d of %d pictures" % (a, t[1], t[0])
+                                  for a, t in sorted(self._ring_on_tally.items())))
+        if self._gun_damage is not None:
+            self._gun_damage.flush()
+            logger.info("GUNHIT: %s", self._gun_damage.summary())
+
+    def release_every_key(self, context: str) -> None:
+        """The release that ends a session (SAF-007): refuse every press from here
+        on, then let go of every key wingman injects anywhere (ADR 261).
+
+        cleanup() calls it once the writers have stopped, the shutdown once more at
+        its end, and a forced exit while they may still be running. Without the
+        refusal, a thread that outlives its stop could put a key back down behind
+        the release. Repeating it is harmless: releasing a key that is up does nothing.
+
+        SAF-007: every key wingman injects must be in INJECTABLE_KEYS. 'escape'
+        (press_escape recovery) and MISSION_J20_KEY (the game_starting loop's
+        press_and_release) were missing until the 2026-08-14 audit — a key is
+        stuck if the process dies inside even a press_and_release call. A
+        failed release is logged, never silent.
+
+        @relation(SAF-007, scope=function)
+        """
+        _actuator.set_press_veto(lambda _key, _owner: f"wingman is stopping ({context})")
+        if keyboard_module and not self._simulate_os_input:
+            _actuator.release_all(INJECTABLE_KEYS, f"Controller: {context}", _LATCH_NOTE)
+            logger.info("Controller: all injectable keys released (%s)", context)
+
     def cleanup(self, keep_hotkeys: bool = False):
         """Stop injection activity, release held keys, deregister hooks.
 
@@ -12088,70 +11856,17 @@ class Controller:
         """
         # 1. Stop the writers so nothing re-presses after our releases, then wait
         #    for their finally blocks: those release each writer's own keys with
-        #    the echo grace, and the boundary turn's does the SAF-010 push.
-        self._stop_flight_writers("shutdown")
-        self._join_flight_writers(_WRITER_JOIN_BUDGET_S)
-        # The pursuit's terrain worker (Code Review 019) presses nothing; the
-        # pursuit's own end stops it, and this stops it when that end did not run.
-        if self._path_perception is not None:
-            try:
-                self._path_perception.stop(timeout=0.5)
-            except Exception as exc:
-                log_suppressed(logger, "clear_path_stop", exc)
-        if self._closing_brake.enabled:
-            try:
-                logger.info("CLOSEBRAKE: %s; %d holds, %.1f s", self._closing_brake.summary(),
-                            self._closing_brake_count, self._closing_brake_held_s)
-            except Exception as exc:
-                log_suppressed(logger, "closing_brake_summary", exc)
-        if self._turn_brake.enabled:
-            try:
-                logger.info("TURNBRAKE: %s; %d holds, %.1f s; afterburner %d holds, %.1f s",
-                            self._turn_brake.summary(), self._turn_brake_count,
-                            self._turn_brake_held_s, self._turn_burner_count,
-                            self._turn_burner_held_s)
-            except Exception as exc:
-                log_suppressed(logger, "turn_brake_summary", exc)
-        if self._lead_ring is not None:
-            try:
-                logger.info("LEADRING: %s", self._lead_ring.summary())
-                if self._ring_on_tally:
-                    logger.info("GUNAIM: ring within %.0f px under 1.2 km: %s", self._ring_fire_px,
-                                "; ".join("%s arm %d of %d pictures" % (a, t[1], t[0])
-                                          for a, t in sorted(self._ring_on_tally.items())))
-                if self._projection_misses:
-                    _m = sorted(self._projection_misses)
-                    logger.info(
-                        "TARGETPROJ: %d pictures with the ring: miss median %.0f px, "
-                        "%d within 40 px, %d within 80 px", len(_m), _m[len(_m) // 2],
-                        sum(1 for v in _m if v <= 40), sum(1 for v in _m if v <= 80))
-                if self._gun_damage is not None:
-                    self._gun_damage.flush()
-                    logger.info("GUNHIT: %s", self._gun_damage.summary())
-            except Exception as exc:
-                log_suppressed(logger, "gun_lead_summary", exc)
-        if self._target_range is not None:
-            try:
-                self._target_range.stop(timeout=0.5)
-            except Exception as exc:
-                log_suppressed(logger, "target_range_stop", exc)
-        if self._depth_perception is not None:
-            try:
-                self._depth_perception.stop(timeout=1.0)
-            except Exception as exc:
-                log_suppressed(logger, "depth_view_stop", exc)
+        #    the echo grace, and the boundary turn's does the SAF-010 push. Then
+        #    release every injectable key, whatever happened above (ADR 261): a
+        #    second Ctrl-C landing in the wait must not skip it.
+        try:
+            self._stop_flight_writers("shutdown")
+            self._join_flight_writers(_WRITER_JOIN_BUDGET_S)
+        finally:
+            self.release_every_key("cleanup")
 
-        # 2. Belt-and-braces: release every injectable key.
-        if keyboard_module and not self._simulate_os_input:
-            # SAF-007: every key wingman injects anywhere must be in this
-            # list. 'escape' (press_escape recovery) and MISSION_J20_KEY (the
-            # game_starting loop's press_and_release) were missing until the
-            # 2026-08-14 audit — a key is stuck if the process dies inside
-            # even a press_and_release call.
-            # Last-chance safety net on shutdown: this is the release that stops
-            # a key surviving the process. A failure is never silent.
-            _actuator.release_all(INJECTABLE_KEYS, "Controller: cleanup", _LATCH_NOTE)
-            logger.info("Controller: all injectable keys released")
+        # 2. The workers that press nothing, and the session's summary lines.
+        self._stop_readers_and_summarise()
 
         # 3. Deregister hooks last so the guards above stay active meanwhile.
         if keep_hotkeys:
@@ -12176,12 +11891,5 @@ class Controller:
             else:
                 logger.info("Controller: keyboard hooks kept for standby — press "
                             "Backspace again to close MetalStorm")
-        elif keyboard_module:
-            try:
-                keyboard_module.unhook_all()
-                logger.info("Controller: all keyboard hooks deregistered")
-            except ImportError as exc:
-                # keyboard requires root on Linux; not an error if privileges weren't granted.
-                logger.warning("Controller: keyboard unhook skipped — %s", exc)
-            except Exception:
-                logger.exception("Controller: failed to unhook keyboard hooks")
+        else:
+            self.release_hotkeys()

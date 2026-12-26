@@ -678,7 +678,7 @@ class TestInviteRestartsTheSquadClock:
         src = Path("wingman/main.py").read_text(encoding="utf-8")
         branch = src[src.index('elif popup == "INVITED":'):]
         branch = branch[:branch.index("def _click_ready_after_invite")]
-        reject = branch.index("if not accept_invite:")
+        reject = branch.index("if not accept:")       # ADR 256 D11: asked per invite
         reset = branch.index("analyzer.note_invite_accepted()")
         # After the REJECT return, before the replay-mode return.
         assert reject < reset < branch.index("if replay_mode:")

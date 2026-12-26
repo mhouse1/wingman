@@ -31,6 +31,7 @@ import time
 import numpy as np
 
 from .keybindings import FLIGHT_CONTROL_KEYS
+from .suppressed import log_suppressed
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +44,9 @@ _OUTSIDE_BAND = (1.22, 1.45)
 
 TRIGGERS = ("incoming", "low_flares", "low_fuel", "gun_heat", "ready", "lead_aligned",
             "charged", "hold_to_empty", "hold_for", "hold_while_incoming",
-            "hold_while_steering")
+            "hold_while_steering", "pursuit_in_range")
+# pursuit_in_range (ADR 243): a tap, only while a pursuit's tracked target reads under
+# the row's `max_range_km` on its nameplate.
 # Triggers that hold `q` down rather than tap it: hold_to_empty until the fuel reads
 # empty (ADR 203), hold_for for the row's `hold_s` seconds (ADR 207),
 # hold_while_incoming until the incoming warning has gone (ADR 234),
@@ -697,3 +700,33 @@ class SpecialWeaponPresser:
         self._last_press = now
         self._presses += 1
         return True
+
+
+def pursuit_target_km(ctrl) -> "float | None":
+    """ADR 243: the range of the target a pursuit is tracking now, off its nameplate
+    (target_range.py, the gun's 2 km gate's reading), at most `gun_range_max_age_s`
+    old. None with no pursuit, no target in view, or no fresh reading of its
+    nameplate. Reads the controller's pursuit state; outside the class for the size
+    ratchet (ADR 229)."""
+    if not ctrl._pursuing.is_set() or ctrl._target_range is None:
+        return None
+    cluster = ctrl._gun_cluster
+    if cluster is None:
+        return None
+    reading = ctrl._target_range.latest(cluster, ctrl._gun_range_max_age_s)
+    return reading.km if reading is not None else None
+
+
+def pursuit_in_range(sw: dict, ctrl) -> "tuple[bool, str]":
+    """ADR 243's trigger: (fire, log detail). Only in a pursuit, with its target read
+    under the row's `max_range_km`; no reading is out of range, as for the gun
+    (operator, 2026-11-13)."""
+    limit = sw.get("max_range_km")
+    try:
+        km = pursuit_target_km(ctrl)
+    except Exception as exc:
+        log_suppressed(logger, "pursuit_target_km", exc)
+        return False, ""
+    if limit is None or km is None or km >= float(limit):
+        return False, ""
+    return True, " at %.1f km" % km

@@ -28,6 +28,8 @@ wingman_live.log
 # ADR 012: session recording videos and BT trace files — large/per-run debug
 # artifacts, never meant to be published (see logs/session_*.mp4, logs/bt_trace_*.jsonl)
 logs/session_*.mp4
+# Design 023: each peer's finished files, pulled from its outbox (make fleet-pull).
+fleet/
 logs/bt_trace_*.jsonl
 tests/fixtures/
 # ADR 100 D7: the whole corpus (including telemetry/, integration_test/, and

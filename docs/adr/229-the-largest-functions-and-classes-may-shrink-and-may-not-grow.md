@@ -4,6 +4,11 @@
 |--------|------------|-----------------|
 | Draft  | 2026-12-10 | 1.10.0          |
 
+> **Extended by [ADR 251](251-the-ratchet-counts-code-and-branches-and-only-the-controller-touches-its-private-state.md)**
+> (2026-12-22): sizes count code lines (80 and 320), complexity and the largest files are held,
+> and code outside `Controller` may not touch its private state. D1's line count and D2's advice
+> are replaced there.
+
 [Future 020](../FUTURE/020-architecture-assessment-third-pass.md) item 2. Future 003 set out to
 shrink the largest units and could not hold the line: each feature landed in the unit that was
 already largest, because that is where its neighbours were. On 2026-12-10, after ADRs 224 to 228:

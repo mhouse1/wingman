@@ -15,6 +15,7 @@ from wingman.controller import Controller
 from wingman.controller_config import ControllerConfig
 from wingman.hud import HudRenderer
 from wingman.lead_ring import LeadRing, LeadRingWatch
+from wingman.lead_aim import TargetLead
 from wingman.target_projection import TargetProjection
 from wingman.target_range import RangeReading, TargetRangeReader
 
@@ -102,7 +103,7 @@ def _ctrl(monkeypatch):
                       config=ControllerConfig(simulate_os_input=True, disable_hotkeys=True))
     ctrl._gun_range_max_age_s = 1.5
     ctrl._target_range = TargetRangeReader()
-    ctrl._target_projection = _proj()
+    ctrl._target_lead = TargetLead(_proj(), 0.0, 120.0, 0.3)
     ctrl._lead_ring = None
     return ctrl
 
@@ -126,13 +127,13 @@ def test_the_chase_puts_the_point_on_the_observation_and_scores_it_against_the_r
     # The ring the game drew on the second picture, 30 px from the projected point.
     ctrl._lead_ring._last_ring, ctrl._lead_ring._last_ts = LeadRing(1010, 604, 0.7, "green"), 1.2
     second = _obs(920, 600)
-    with caplog.at_level(logging.DEBUG, logger="wingman.controller"):
+    with caplog.at_level(logging.DEBUG, logger="wingman.lead_aim"):
         ctrl._target_projection_shadow(frame, second, 1.2)
         ctrl._target_projection_shadow(frame, _obs(920, 600), 1.2)      # the same picture
     assert second["projection"].x == pytest.approx(980.0)
     lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("TARGETPROJ:")]
     assert len(lines) == 1 and "ring_miss=30" in lines[0]
-    assert list(ctrl._projection_misses) == [pytest.approx(30.0)]
+    assert list(ctrl._target_lead.misses) == [pytest.approx(30.0)]
     ctrl._target_range.stop()
 
 
@@ -166,7 +167,23 @@ def test_a_lost_target_starts_the_projection_again(monkeypatch):
 
 # -- the HUD -----------------------------------------------------------------------
 
-def test_the_hud_draws_the_projection_and_nothing_without_one(tmp_path):
+class _HeldClock:
+    """`time` for wingman.hud alone, with time() held at one instant."""
+
+    def __init__(self, at):
+        self._at = at
+
+    def time(self):
+        return self._at
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+def test_the_hud_draws_the_projection_and_nothing_without_one(tmp_path, monkeypatch):
+    # The status strip stamps each render's second: two renders either side of a
+    # second's turn differ there, by the projection or not.
+    monkeypatch.setattr("wingman.hud.time", _HeldClock(time.time()))
     frame = np.full((1200, 1920, 3), 60, dtype=np.uint8)
     obs = {"mode": "redmass", "visible": True, "centroid_x": 700.0, "centroid_y": 500.0,
            "error_norm": -0.27, "error_norm_y": -0.17}
@@ -193,6 +210,7 @@ def test_the_shared_config_turns_the_projection_on_with_the_fitted_values():
     from wingman.config_schema import schema_default
     cfg = yaml.safe_load((Path(__file__).parents[1] / "wingman" / "config.yaml").read_text())
     tp = cfg["pursuit_mode"]["target_projection"]
-    for key in ("enabled", "lead_s_per_km", "offset_px", "smooth_s"):
+    for key in ("enabled", "lead_s_per_km", "offset_px", "smooth_s", "aim_max_px",
+                "aim_smooth_s"):
         assert tp[key] == schema_default("pursuit_mode.target_projection." + key)
     assert tp["enabled"] is True and tp["lead_s_per_km"] == [0.51, 0.37]

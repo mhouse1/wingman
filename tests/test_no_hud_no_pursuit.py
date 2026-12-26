@@ -49,7 +49,14 @@ class _HudHotkeyAnalyzer(_Telemetry, _HotkeyAnalyzer):
 
 
 class _HudPursuitAnalyzer(_Telemetry, _PursuitAnalyzer):
-    pass
+    """The pursuit's stop reads `hud_telemetry_age_s` (ADR 195's raw speed-or-altitude
+    stamp); `hud_age_s` None makes that read raise, as a broken analyzer would."""
+    hud_age_s = 0.0
+
+    def hud_telemetry_age_s(self):
+        if self.hud_age_s is None:
+            raise RuntimeError("no telemetry to ask")
+        return self.hud_age_s
 
 
 def test_defaults_are_declared():
@@ -155,7 +162,7 @@ def _pursuit_ctrl(monkeypatch, analyzer, no_hud_stop_s):
 class TestPursuitStopsWithNoHud:
     def test_pursuit_with_no_hud_stops_and_hands_nothing_on(self, monkeypatch):
         analyzer = _HudPursuitAnalyzer(ammo=2)
-        analyzer.altitude_age_s = 64.0
+        analyzer.hud_age_s = 64.0
         ctrl = _pursuit_ctrl(monkeypatch, analyzer, no_hud_stop_s=0.3)
         resumed = []
         monkeypatch.setattr(ctrl, "_resume_after_rearm", lambda: resumed.append(1))
@@ -170,7 +177,7 @@ class TestPursuitStopsWithNoHud:
         """A stale read from the previous round does not stop it at once: the
         window is the pursuit's own time too (here 0.3 s, so it is still up at 0.1 s)."""
         analyzer = _HudPursuitAnalyzer(ammo=2)
-        analyzer.altitude_age_s = None
+        analyzer.hud_age_s = 3600.0
         ctrl = _pursuit_ctrl(monkeypatch, analyzer, no_hud_stop_s=0.3)
         ctrl.pursue_and_engage()
         time.sleep(0.1)
@@ -179,7 +186,22 @@ class TestPursuitStopsWithNoHud:
 
     def test_pursuit_with_the_hud_keeps_going(self, monkeypatch):
         analyzer = _HudPursuitAnalyzer(ammo=2)
-        analyzer.altitude_age_s = 0.0   # every read is fresh
+        analyzer.hud_age_s = 0.0   # every read is fresh
+        ctrl = _pursuit_ctrl(monkeypatch, analyzer, no_hud_stop_s=0.3)
+        ctrl.pursue_and_engage()
+        time.sleep(0.8)
+        assert ctrl.is_pursuing()
+        ctrl._eject_stop.set()
+        _wait_for_pursuit_to_settle(ctrl, timeout=3.0)
+
+    def test_a_cleared_altitude_with_the_hud_up_keeps_going(self, monkeypatch):
+        """2026-12-21 04:47:13: an altitude misread of 71067 m, the third rejection in
+        a row, cleared the filtered altitude (age None) while the HUD's digits were
+        still read (1269 m plausible 1.6 s before). The stop took the clear for "no
+        altitude since the pursuit began" and ended a live chase after 30 s."""
+        analyzer = _HudPursuitAnalyzer(ammo=2)
+        analyzer.altitude_age_s = None   # the filter cleared its altitude
+        analyzer.hud_age_s = 0.05        # the raw read saw the HUD inside the 0.3 s window
         ctrl = _pursuit_ctrl(monkeypatch, analyzer, no_hud_stop_s=0.3)
         ctrl.pursue_and_engage()
         time.sleep(0.8)
@@ -189,7 +211,7 @@ class TestPursuitStopsWithNoHud:
 
     def test_no_telemetry_to_ask_keeps_going(self, monkeypatch):
         analyzer = _HudPursuitAnalyzer(ammo=2)
-        analyzer.no_snapshot = True
+        analyzer.hud_age_s = None   # the read raises
         ctrl = _pursuit_ctrl(monkeypatch, analyzer, no_hud_stop_s=0.3)
         ctrl.pursue_and_engage()
         time.sleep(0.8)

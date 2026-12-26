@@ -15,6 +15,7 @@ Marked @pytest.mark.slow so they are excluded from the default `make test` run.
 
 import json
 import sys
+import types
 from pathlib import Path
 
 import cv2
@@ -347,6 +348,8 @@ class FakeController:
     def note_incoming(self, detected, now=None) -> None:
         pass
 
+    stall_guard = types.SimpleNamespace(spells=None)   # ADR 264: main hands it to the run file
+
     def note_stall_prevention(self, game_state) -> None:
         pass
 
@@ -505,6 +508,12 @@ class FakeController:
     def record_popup_click(self, _popup) -> None:
         pass
 
+    def operator_holds(self) -> None:
+        return None
+
+    def release_every_key(self, context: str) -> None:
+        pass
+
     def cleanup(self, keep_hotkeys: bool = False) -> None:
         pass
 
@@ -576,7 +585,7 @@ def _run_replay(
     # it, because a real process exits first. In-process it outlives main() and
     # calls os._exit(2) inside whatever test is running 90 s later: on
     # 2026-10-25 `make ocr` died in test_telemetry_corpus with no summary.
-    monkeypatch.setattr(wingman_main, "_arm_shutdown_watchdog", lambda *a, **k: None)
+    monkeypatch.setattr(wingman_main.shutdown, "arm_shutdown_watchdog", lambda *a, **k: None)
 
     old_argv = sys.argv
     sys.argv = [

@@ -255,6 +255,7 @@ def _linux_click(x: int, y: int, count: int = 1, detach: bool = False) -> None:
                         pos[0], pos[1],
                         "" if _on_target(pos) else " — STILL OFF TARGET")
                 seen.append(pos)
+                _note_own_click(display_name)
                 _xtest.fake_input(d, _X.ButtonPress, detail=1)
                 d.sync()
                 time.sleep(0.05)
@@ -420,6 +421,29 @@ def _operator_stopped() -> bool:
         return False
 
 
+# SAF-001.5: how to ask whether lobby manual is on, and the keys that still answer bare
+# at the game's window while it is. Any other key pressed there is then typing.
+_lobby_manual_fn = None
+_lobby_manual_keys = frozenset()
+
+
+def set_lobby_manual(active_fn, keys=()) -> None:
+    """Install SAF-001.5's predicate and the keys lobby manual lets through."""
+    global _lobby_manual_fn, _lobby_manual_keys
+    _lobby_manual_fn = active_fn
+    _lobby_manual_keys = frozenset(str(k).lower() for k in keys)
+
+
+def _typed_in_lobby_manual(key: str, state: int) -> bool:
+    """SAF-001.5: whether a key pressed at the game's window is the operator typing."""
+    if key in _lobby_manual_keys or (state & _OPERATOR_MOD_MASK) == _OPERATOR_MOD_MASK:
+        return False
+    try:
+        return bool(_lobby_manual_fn and _lobby_manual_fn())
+    except Exception:
+        return False
+
+
 # ADR 099: X modifier mask required for hotkeys observed on the OPERATOR's
 # display while the nested lane is active. ControlMask (1<<2) | Mod1Mask (1<<3).
 #
@@ -486,7 +510,7 @@ def set_injected_keys(keys) -> None:
 def should_deliver_hotkey(display_name: str, key_name: str, state: int) -> bool:
     """Should an observed keypress fire its operator hotkey? ADR 099.
 
-    Two filters, and they apply to different displays:
+    Three filters, by display:
 
     - On the INJECTION display, a key wingman injects is wingman's own. Filtering
       by display is race-free, unlike counting presses and debiting them on
@@ -495,10 +519,19 @@ def should_deliver_hotkey(display_name: str, key_name: str, state: int) -> bool:
       is ordinary typing and must not drive the aircraft — except a declared
       release key once wingman has already stopped (ADR 099 D4c), since by
       then there is nothing left for a stray keypress to hijack.
+    - At the GAME'S WINDOW, while lobby manual holds (SAF-001.5), it is typing
+      there too: the party chat, or a menu. On 2026-12-25 between 10:50 and
+      10:54 an `n` in a chat message ended the hold three times. Enter and the
+      arrow keys still answer, and ctrl+alt still reaches every hotkey.
 
     With no nested lane there is one display, the game holds focus on it, and
-    both filters are inert — the on-screen lane behaves exactly as before.
+    only the last filter applies.
+
+    @relation(SAF-001.5, scope=function)
     """
+    if (_injection_display in (None, display_name)
+            and _typed_in_lobby_manual(key_name.lower(), state)):
+        return False
     if _injection_display is None:
         return True
     if display_name == _injection_display:
@@ -890,6 +923,110 @@ def _linux_key_event(key: str, event_type) -> None:
     logger.error("Linux key event for %r failed after retry: %s", key, last_err)
 
 
+# When the operator last used a display (ADR 260). A session that ends on a failure
+# closes the game and relaunches it, which must not happen under the operator's
+# hands. On the game's display wingman's own input is recorded beside theirs, and the
+# counts cannot separate the two: X repeats a held key, so the listener there hears
+# far more presses than wingman sends. So two things count as theirs:
+#
+# - a key wingman never presses, SAF-001's rule for takeover on that display;
+# - a mouse click that does not follow one of wingman's own.
+_BUTTONPRESS = 4                # Xlib's X.ButtonPress
+# How long after a click of wingman's a recorded click is taken to be that one. A
+# recorded press has been measured arriving up to 9.74 s late (2026-08-30).
+_CLICK_ECHO_S = 15.0
+_own_click_ts: "dict[str, float]" = {}
+_operator_input_ts: "dict[str, float]" = {}
+
+
+def _note_own_click(display_name: str) -> None:
+    _own_click_ts[display_name] = time.time()
+
+
+def operator_input_age_s(display_name: str) -> "float | None":
+    """Seconds since the operator last pressed a key or clicked on `display_name`,
+    or None when they have not, as far as its listener heard."""
+    ts = _operator_input_ts.get(display_name)
+    return None if ts is None else max(0.0, time.time() - ts)
+
+
+def _operator_keycodes(d) -> "frozenset[int]":
+    """The keycodes on `d` that only a person presses: every key with a symbol, less
+    those wingman injects and the Alt of its window toggle (ADR 220). Its probe key
+    has no symbol (_probe_keycode).
+
+    Empty when they cannot be read: this runs while the listener starts, and the
+    takeover path (SAF-001) must not fail for a bookkeeping question."""
+    try:
+        from Xlib import XK as _XK
+        first, last = d.display.info.min_keycode, d.display.info.max_keycode
+        symbols = d.get_keyboard_mapping(first, last - first + 1)
+        bound = {first + i for i, syms in enumerate(symbols) if any(syms)}
+        own = {d.keysym_to_keycode(_XK.string_to_keysym(_XKEY_ALIASES.get(k, k)))
+               for k in (*_injected_keys, "alt")}
+        return frozenset(bound - own)
+    except Exception as e:
+        logger.warning("XKey: the operator's keys cannot be told from wingman's on this "
+                       "display (%s) - only their clicks count as theirs (ADR 260)", e)
+        return frozenset()
+
+
+def _note_if_operator(display_name: str, event, operator_keycodes) -> None:
+    """Remember a recorded key or click that cannot be wingman's own."""
+    now = time.time()
+    if event.type == _KEYPRESS:
+        # Wingman's window toggle is Alt and Enter; the modifier travels in the event.
+        theirs = (event.detail in operator_keycodes
+                  and not getattr(event, "state", 0) & _ALT_MASK)
+    else:
+        theirs = (event.type == _BUTTONPRESS
+                  and now - _own_click_ts.get(display_name, 0.0) > _CLICK_ECHO_S)
+    if theirs:
+        _operator_input_ts[display_name] = now
+
+
+# --- text typed at the game (SAF-001.5) -------------------------------------
+# Enter is the game's send key and wingman's lobby-manual toggle. Wingman cannot see the
+# chat box, but it hears every key, so an Enter that follows typed text is taken for the
+# one that sends it. Wingman presses nothing under lobby manual, so what is typed is the
+# operator's.
+_text_typed_ts: "dict[str, float]" = {}
+_BACKSPACE_KEYSYM = 0xff08
+
+
+def text_typed_at() -> float:
+    """When text was last typed at the game's window, by time.time(); 0.0 for never."""
+    return _text_typed_ts.get(_inject_display_name(), 0.0)
+
+
+def _types_text(keysym: int) -> bool:
+    """Whether a key puts a character in a text box or takes one out. X keeps 0x20 to
+    0xfcff for the characters of its keyboards, and 0x01000100 up for those it names by
+    their Unicode number; the cursor, function and modifier keys lie between."""
+    return (0x20 <= keysym < 0xfd00 or 0x01000100 <= keysym <= 0x0110ffff
+            or keysym == _BACKSPACE_KEYSYM)
+
+
+def _text_keycodes(d) -> "frozenset[int]":
+    """The keycodes on `d` that type text. Empty when they cannot be read, for the
+    reason _operator_keycodes gives: every Enter then counts as pressed on its own."""
+    try:
+        first, last = d.display.info.min_keycode, d.display.info.max_keycode
+        symbols = d.get_keyboard_mapping(first, last - first + 1)
+        return frozenset(first + i for i, syms in enumerate(symbols)
+                         if syms and _types_text(syms[0]))
+    except Exception as e:
+        logger.warning("XKey: the keys that type text cannot be told on this display (%s) - "
+                       "an Enter that sends a chat message ends lobby manual (SAF-001.5)", e)
+        return frozenset()
+
+
+def _note_text(display_name: str, keycode: int, state: int, text_keycodes) -> None:
+    """Remember a recorded key that types text. With ctrl or alt down it is a command."""
+    if keycode in text_keycodes and not state & _OPERATOR_MOD_MASK:
+        _text_typed_ts[display_name] = time.time()
+
+
 class _XKeyEvent:
     """Minimal keyboard event passed to hotkey callbacks, mirroring keyboard.KeyboardEvent.
 
@@ -940,6 +1077,87 @@ def _wake_record_connection(d_rec, display_name: str) -> None:
         except OSError as e:
             logger.debug("XKey[%s]: watchdog could not shut the record connection down: %s",
                          display_name, e)
+
+
+def _restart_recording(display_name: str, iter_done, d_ctrl, d_rec, ctx, deaf_restart) -> None:
+    """Stop a deaf recording so the listener loop sets it up again (SAF-001).
+
+    If the blocked recording does not return, shut its connection down: its
+    read fails and the loop reconnects on the error (_wake_record_connection).
+    """
+    deaf_restart.set()
+    try:
+        d_ctrl.record_disable_context(ctx)
+        d_ctrl.flush()
+    except Exception as e:
+        logger.debug("XKey: watchdog could not disable the record context: %s", e)
+    if not iter_done.wait(timeout=_DEAF_RESTART_WAIT_S):
+        _wake_record_connection(d_rec, display_name)
+        if not iter_done.wait(timeout=_DEAF_RESTART_WAIT_S):
+            logger.error(
+                "XKey[%s]: the deaf listener did not restart - keys "
+                "on %s are not heard (SAF-001 takeover path)",
+                display_name, display_name)
+
+
+# Start-up probe (Anomaly 024). Six sessions from 2026-12-10 to 2026-12-13 had
+# the game window's listener deaf from the moment it started, and the watchdog
+# above could only tell once wingman pressed keys in battle, 1 to 4 minutes in.
+# So a new recording on the injection display is tested with one key press of
+# its own. How long the recording may take to report that it started, and then
+# to hear the probe: named guesses.
+_PROBE_START_WAIT_S = 3.0
+_PROBE_HEAR_WAIT_S = 2.0
+# Unheard probes in a row before the probe stops restarting the listener for
+# the session and leaves it to the battle watchdog: a probe that can never be
+# heard must not restart the listener every few seconds forever.
+_PROBE_MAX_MISSES = 3
+# XRecord's StartOfData reply category (the protocol's value): the server sends
+# it once when a context is enabled.
+_RECORD_START_OF_DATA = 4
+
+
+def _probe_keycode(d) -> "int | None":
+    """The highest keycode on `d` with no keysym bound, or None.
+
+    Pressing it types nothing and maps to no key the game can bind, yet XRecord
+    still records the press. On the nested display that was keycode 248 on
+    2026-12-13, one of 18 unbound keycodes.
+    """
+    first = d.display.info.min_keycode
+    last = d.display.info.max_keycode
+    mapping = d.get_keyboard_mapping(first, last - first + 1)
+    for offset in range(len(mapping) - 1, -1, -1):
+        if not any(mapping[offset]):
+            return first + offset
+    return None
+
+
+def _send_probe_key(display_name: str) -> "int | None":
+    """Press and release an unbound keycode on `display_name` by XTest.
+
+    Returns the keycode, or None when there is none or the injection failed.
+    Not counted as a wingman press: the deaf watchdog's count stays wingman's
+    own keys.
+    """
+    _ensure_xauthority()
+    from Xlib import X as _X
+    from Xlib.ext import xtest as _xtest
+    with _display_lock:
+        try:
+            d = _shared_xtest_display(display_name)
+            keycode = _probe_keycode(d)
+            if keycode is None:
+                logger.warning("XKey[%s]: no unbound keycode for the probe key", display_name)
+                return None
+            _xtest.fake_input(d, _X.KeyPress, keycode)
+            _xtest.fake_input(d, _X.KeyRelease, keycode)
+            d.sync()
+            return keycode
+        except Exception as e:
+            _drop_shared_display()
+            logger.warning("XKey[%s]: could not send the probe key: %s", display_name, e)
+            return None
 
 
 class _KeyTally:
@@ -1021,6 +1239,7 @@ class _LinuxXTestKeyboard:
         # display name. Used by unhook_all to disable every record context.
         self._contexts: dict = {}   # display name -> (d_ctrl, ctx)
         self._threads: dict = {}    # display name -> Thread
+        self._probe_misses: dict = {}  # display name -> unheard probes in a row
 
     # --- Key injection (transient Display, no shared state) ---
 
@@ -1088,6 +1307,111 @@ class _LinuxXTestKeyboard:
             t.start()
             logger.info("XKey: observing hotkeys on display %r", name)
 
+    def _ended(self, iter_done) -> bool:
+        return iter_done.is_set() or self._stop.is_set()
+
+    def _wait_for(self, event, iter_done, timeout: float) -> bool:
+        """Wait for `event`, giving up early when the iteration ends or _stop is set."""
+        deadline = time.monotonic() + timeout
+        while not event.is_set() and not self._ended(iter_done):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            event.wait(timeout=min(0.05, left))
+        return event.is_set()
+
+    def _probe_recording(self, display_name: str, iter_done, started, heard) -> "bool | None":
+        """Anomaly 024: test a new recording on the injection display with one press.
+
+        Once the recording reports that it started, press a keycode with no
+        keysym bound (_send_probe_key) unless a key was already heard, and wait
+        for the recording to hear it. True: it heard a key. False: it heard
+        nothing, so it is deaf. None: not judged (the operator's display, the
+        probe gave up for the session, the key could not be sent, or the
+        iteration ended).
+
+        @relation(SAF-001.3, scope=function)
+        """
+        operator_display = os.environ.get("DISPLAY", ":0").strip()
+        if display_name != _injection_display or display_name == operator_display:
+            return None
+        if self._probe_misses.get(display_name, 0) >= _PROBE_MAX_MISSES:
+            return None
+        t0 = time.monotonic()
+        recording = self._wait_for(started, iter_done, _PROBE_START_WAIT_S)
+        keycode = None
+        if not heard.is_set() and not self._ended(iter_done):
+            keycode = _send_probe_key(display_name)
+            if keycode is None:
+                return None
+            self._wait_for(heard, iter_done, _PROBE_HEAR_WAIT_S)
+        if self._ended(iter_done):
+            return None
+        if heard.is_set():
+            self._probe_misses[display_name] = 0
+            logger.info("XKey[%s]: heard %s %.1fs after the recording was set up - the "
+                        "listener hears keys (SAF-001.3, Anomaly 024)", display_name,
+                        "a key before the probe" if keycode is None
+                        else f"its probe key (keycode {keycode})",
+                        time.monotonic() - t0)
+            return True
+        misses = self._probe_misses.get(display_name, 0) + 1
+        self._probe_misses[display_name] = misses
+        logger.warning("XKey[%s]: did not hear its probe key (keycode %d) within %.0fs; the "
+                       "recording %s - the listener is deaf; restarting it (SAF-001 takeover "
+                       "path, Anomaly 024, probe miss %d of %d)", display_name, keycode,
+                       _PROBE_HEAR_WAIT_S,
+                       "had started" if recording else "never reported starting",
+                       misses, _PROBE_MAX_MISSES)
+        if misses >= _PROBE_MAX_MISSES:
+            logger.error("XKey[%s]: %d probe keys in a row went unheard - no more probe "
+                         "restarts this session; the battle watchdog still runs "
+                         "(SAF-001 takeover path)", display_name, misses)
+        return False
+
+    def _watch_recording(self, display_name: str, *, iter_done, d_ctrl, d_rec, ctx,
+                         tally, deaf_restart, started, heard) -> None:
+        """One recording's watcher, on its own thread.
+
+        Probes the recording when it starts (_probe_recording), reports its
+        tally each interval, restarts it when it is deaf, and disables it when
+        _stop is set (e.g. on abnormal exit where cleanup() never runs). It
+        exits without acting once its iteration has ended (e.g. a reconnect
+        after a transient error), so it never touches the next iteration's
+        recording.
+
+        @relation(SAF-001.3, scope=function)
+        """
+        next_report = time.time() + _TALLY_INTERVAL_S
+        if self._probe_recording(display_name, iter_done, started, heard) is False:
+            _restart_recording(display_name, iter_done, d_ctrl, d_rec, ctx, deaf_restart)
+            return
+        while not self._stop.is_set() and not iter_done.is_set():
+            if self._stop.wait(timeout=0.5):
+                break
+            if time.time() >= next_report:
+                logger.debug("%s", tally.report())
+                next_report += _TALLY_INTERVAL_S
+                if tally.deaf:
+                    # Deaf-listener watchdog (SAF-001): restart the recording
+                    # rather than trust a listener that heard none of wingman's
+                    # own presses.
+                    logger.warning(
+                        "XKey[%s]: heard no key presses in the last %.0fs "
+                        "while wingman pressed keys there - the listener is "
+                        "deaf; restarting it (SAF-001 takeover path)",
+                        display_name, _TALLY_INTERVAL_S)
+                    _restart_recording(display_name, iter_done, d_ctrl, d_rec, ctx,
+                                       deaf_restart)
+                    return
+        if iter_done.is_set() and not self._stop.is_set():
+            return
+        try:
+            d_ctrl.record_disable_context(ctx)
+            d_ctrl.flush()
+        except Exception as e:
+            logger.debug("XKey: stop-watcher could not disable the record context: %s", e)
+
     def _listener_loop(self, display_name: str) -> None:
         """Observe keyboard events via XRecord without consuming them.
 
@@ -1142,6 +1466,8 @@ class _LinuxXTestKeyboard:
                         continue
                     self._grabbed[keycode] = (key_name, callback)
                     logger.debug("XKey: registered %r (keycode=%d)", key_name, keycode)
+                operator_keycodes = _operator_keycodes(d_setup)      # ADR 260
+                text_keycodes = _text_keycodes(d_setup)              # SAF-001.5
                 d_setup.close()
 
                 # d_rec: owns the recording context (create + enable, blocks)
@@ -1158,11 +1484,12 @@ class _LinuxXTestKeyboard:
                         "ext_requests": (0, 0, 0, 0),
                         "ext_replies": (0, 0, 0, 0),
                         "delivered_events": (0, 0),
-                        "device_events": (_X.KeyPress, _X.KeyPress),
+                        # One range each: KeyRelease lies between the two (ADR 260).
+                        "device_events": (kind, kind),
                         "errors": (0, 0),
                         "client_started": False,
                         "client_died": False,
-                    }],
+                    } for kind in (_KEYPRESS, _BUTTONPRESS)],
                 )
 
                 self._contexts[display_name] = (d_ctrl, ctx)
@@ -1180,50 +1507,16 @@ class _LinuxXTestKeyboard:
                 # silently killing hotkeys — and with them the SAF-001 manual
                 # takeover path. Found by ruff B023 (Research 006).
                 tally = _KeyTally(display_name)
+                started = threading.Event()  # the server's StartOfData: recording is on
+                heard = threading.Event()    # any KeyPress recorded (Anomaly 024 probe)
 
                 def _stop_watcher(iter_done=iter_done, d_ctrl=d_ctrl, d_rec=d_rec, ctx=ctx,
-                                  tally=tally, deaf_restart=deaf_restart):
-                    next_report = time.time() + _TALLY_INTERVAL_S
-                    while not self._stop.is_set() and not iter_done.is_set():
-                        if self._stop.wait(timeout=0.5):
-                            break
-                        if time.time() >= next_report:
-                            logger.debug("%s", tally.report())
-                            next_report += _TALLY_INTERVAL_S
-                            if tally.deaf:
-                                # Deaf-listener watchdog (SAF-001): restart the
-                                # recording rather than trust a listener that heard
-                                # none of wingman's own presses.
-                                logger.warning(
-                                    "XKey[%s]: heard no key presses in the last %.0fs "
-                                    "while wingman pressed keys there - the listener is "
-                                    "deaf; restarting it (SAF-001 takeover path)",
-                                    display_name, _TALLY_INTERVAL_S)
-                                deaf_restart.set()
-                                try:
-                                    d_ctrl.record_disable_context(ctx)
-                                    d_ctrl.flush()
-                                except Exception as e:
-                                    logger.debug("XKey: watchdog could not disable the "
-                                                 "record context: %s", e)
-                                # If the blocked recording does not return, shut its
-                                # connection down: its read fails and the loop
-                                # reconnects on the error (_wake_record_connection).
-                                if not iter_done.wait(timeout=_DEAF_RESTART_WAIT_S):
-                                    _wake_record_connection(d_rec, display_name)
-                                    if not iter_done.wait(timeout=_DEAF_RESTART_WAIT_S):
-                                        logger.error(
-                                            "XKey[%s]: the deaf listener did not restart - keys "
-                                            "on %s are not heard (SAF-001 takeover path)",
-                                            display_name, display_name)
-                                return
-                    if iter_done.is_set() and not self._stop.is_set():
-                        return
-                    try:
-                        d_ctrl.record_disable_context(ctx)
-                        d_ctrl.flush()
-                    except Exception as e:
-                        logger.debug("XKey: stop-watcher could not disable the record context: %s", e)
+                                  tally=tally, deaf_restart=deaf_restart,
+                                  started=started, heard=heard):
+                    self._watch_recording(
+                        display_name, iter_done=iter_done, d_ctrl=d_ctrl, d_rec=d_rec,
+                        ctx=ctx, tally=tally, deaf_restart=deaf_restart,
+                        started=started, heard=heard)
 
                 threading.Thread(target=_stop_watcher, daemon=True, name="XKeyListener-stop").start()
 
@@ -1235,16 +1528,24 @@ class _LinuxXTestKeyboard:
                 # rule holds for every closure in this loop rather than relying on
                 # a call-ordering argument that a later edit could invalidate.
                 def _record_handler(reply, _ef=_ef, d_rec=d_rec, display_name=display_name,
-                                    tally=tally):
+                                    tally=tally, started=started, heard=heard,
+                                    operator_keycodes=operator_keycodes,
+                                    text_keycodes=text_keycodes):
                     if reply.category != _record.FromServer:
+                        if reply.category == _RECORD_START_OF_DATA:
+                            started.set()
                         return
                     data = reply.data
                     while len(data) >= 32:
                         event, data = _ef.parse_binary_value(
                             data, d_rec.display, None, None
                         )
+                        _note_if_operator(display_name, event, operator_keycodes)
                         if event.type != _X.KeyPress:
                             continue
+                        heard.set()
+                        state = getattr(event, "state", 0)
+                        _note_text(display_name, event.detail, state, text_keycodes)
                         # Pick up any keys registered after the loop started
                         with self._lock:
                             new = dict(self._pending)
@@ -1265,23 +1566,19 @@ class _LinuxXTestKeyboard:
                             tally.note(False, False)
                             continue
                         key_name, cb = entry
-                        if not should_deliver_hotkey(
-                                display_name, key_name,
-                                getattr(event, "state", 0)):
+                        if not should_deliver_hotkey(display_name, key_name, state):
                             tally.note(True, False)
                             # Wingman's own injected keys are filtered on every
                             # press by design; a registered key that is NOT one of
                             # them and was still dropped is the case worth a line.
                             if key_name.lower() not in _injected_keys:
-                                logger.debug(
-                                    "XKey: %r on %s not delivered (state=%#x)",
-                                    key_name, display_name, getattr(event, "state", 0))
+                                logger.debug("XKey: %r on %s not delivered (state=%#x)",
+                                             key_name, display_name, state)
                             continue
                         tally.note(True, True)
                         ev_obj = _XKeyEvent(name=key_name,
                                             is_injected=bool(event.send_event),
-                                            display=display_name,
-                                            state=getattr(event, "state", 0))
+                                            display=display_name, state=state)
                         try:
                             cb(ev_obj)
                         except Exception as exc:
@@ -1318,16 +1615,13 @@ class _LinuxXTestKeyboard:
                 else:
                     logger.error("XKey listener thread died: %s", e)
                 iter_done.set()  # let this iteration's _stop_watcher exit instead of leaking
-                if d_rec is not None:
-                    try:
-                        d_rec.close()
-                    except Exception as close_err:
-                        logger.debug("XKey: d_rec.close() failed during reconnect: %s", close_err)
-                if d_ctrl is not None:
-                    try:
-                        d_ctrl.close()
-                    except Exception as close_err:
-                        logger.debug("XKey: d_ctrl.close() failed during reconnect: %s", close_err)
+                for d_name, d in (("d_rec", d_rec), ("d_ctrl", d_ctrl)):
+                    if d is not None:
+                        try:
+                            d.close()
+                        except Exception as close_err:
+                            logger.debug("XKey: %s.close() failed during reconnect: %s",
+                                         d_name, close_err)
                 self._contexts.pop(display_name, None)
                 if _expected:
                     break       # the display is gone because we closed it

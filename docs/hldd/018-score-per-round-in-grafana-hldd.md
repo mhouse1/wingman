@@ -1,4 +1,4 @@
-the # Design 018 — Score per Round and Squadron Ranking Over Time in Grafana
+# Design 018 — Score per Round and Squadron Ranking Over Time in Grafana
 
 | Status | Date       | Wingman Version |
 |--------|------------|-----------------|
@@ -137,7 +137,9 @@ Two properties of this data shape the design:
 - **Live updates within a session.** The stats file is written at session end, so a session's
   rounds appear after it ends.
 - **Other hosts.** The dashboard runs only on VEDA, and rounds flown anywhere else are not
-  collected.
+  collected. Lifted by [Design 023](023-fleet-link-veda-and-impulse-hldd.md) (2026-12-22): VEDA
+  pulls each fleet peer's finished files, and every table and key gains `host`. The dashboard
+  still runs only on VEDA.
 - **Other measures.** Engagement survival, deaths per mission and the runtime timings stay where
   they are. The store could take them later, as new tables.
 - **Alerts.** Grafana alerting is not configured.
@@ -223,6 +225,8 @@ CREATE INDEX IF NOT EXISTS rounds_ended_at ON rounds (ended_at);
 CREATE INDEX IF NOT EXISTS rounds_tags ON rounds USING gin (tags);
 -- 2026-10-29: the round's manual takeovers; above 0, charted apart from wingman's own
 ALTER TABLE rounds ADD COLUMN IF NOT EXISTS manual_takeovers integer NOT NULL DEFAULT 0;
+-- 2026-12-23, ADR 258: the round a team's two seats flew together, the same on both rows
+ALTER TABLE rounds ADD COLUMN IF NOT EXISTS pair text;
 
 CREATE TABLE IF NOT EXISTS changes (         -- loaded from grafana/changes.yaml
     at    timestamptz NOT NULL,               -- the start of the first session that flew it
@@ -311,6 +315,11 @@ one `jsonb` column, so a new key needs no change to the table, the ingest or the
     match, so a jet changed there counts
     ([ADR 168](../adr/168-read-the-jet-again-through-the-wait-for-a-match.md)). A round rebuilt from
     a log takes it from the log's last `JET NAME:` line.
+  - `team`, `seat` and `party` say which team's round it was, in which seat, and whether it started
+    from a party's lobby
+    ([ADR 258](../adr/258-each-round-records-its-team-seat-and-party-and-a-report-pairs-the-seats.md)).
+    Rounds from before they were recorded take them from `make team-backfill`'s side file. The
+    `pair` column, not a tag, names the round both seats flew.
 - **Past rounds.** The ingest re-reads every stats file and updates rows that already exist, so a
   new tag also reaches past rounds whose files are still on VEDA.
 - **In a query.** `WHERE tags->>'jet' = 'j20'` filters on one tag, and
@@ -524,7 +533,8 @@ operator's, which wingman's logs also use. Its default range is the last 30 days
 | `granularity` | hour, day, week (ISO, from Monday), month, quarter, year | day |
 | `aggregate` | sum, mean, median, count, min, max | sum |
 | `metric` | score, kills, deaths, assists | score |
-| `window` | 10, 20, 50 read rounds, for the moving average | 20 |
+| `window` | 10, 20, 50 read rounds, for the moving average; the teams' line too, in rounds flown together | 20 |
+| `fleet_window` | 50, 100, 200 rounds a host, for Fleet: jet-adjusted score ([ADR 255](../adr/255-each-hosts-moving-average-score-is-adjusted-for-the-jet-it-flew.md)) | 100 |
 | `tags` | A JSON object of tags to match, in a text box (see Tags) | `{}`, which matches every round |
 | `account` | The accounts on record, several or All; read only by Account and jet score per round | All |
 | `jet` | The jets the picked accounts have flown, most-flown first, several or All; read only by Account and jet score per round | All |
@@ -657,6 +667,32 @@ picture:
 Measured on 2026-11-03 in headless Chromium over the last 30 days: hovering along the foot of the
 chart reached all 24 jets, and each tooltip matched the jet's row in Postgres.
 
+**Fleet: jet-adjusted score
+([ADR 255](../adr/255-each-hosts-moving-average-score-is-adjusted-for-the-jet-it-flew.md)).** The
+panel under the totals compares the hosts whatever jets they drew. Each round is scored against
+its airframe, the account and the jet, as VEDA's rounds set it. Each host's line is the mean of its
+last `fleet_window` rounds. The `jet_adjusted_rounds` view computes the score, and ADR 255 gives
+the method and its weights.
+
+**Fleet: team panels
+([ADR 258](../adr/258-each-round-records-its-team-seat-and-party-and-a-report-pairs-the-seats.md)).**
+Two panels under the parity table show only the rounds a team's two seats flew together: each
+seat's score as a dot, and a table with both seats' figures and the team's score. They join on
+`pair`. `make team-report` gives the same rounds with intervals and the ones that did not pair.
+
+**Fleet: which team performs better
+([ADR 259](../adr/259-the-dashboard-ranks-the-teams-by-the-score-of-the-rounds-they-flew-together.md)).**
+Two panels under the hosts' moving average rank the teams. The table gives each team's score a
+round, both seats added up, with its interval and a verdict against the top team. The ingest works
+it out over every round on record and stores it in `team_standings`, so the time range and the tags
+box do not change it. The chart draws each team's moving average by the rounds it has flown, and
+follows both. Both read the `team_rounds` view, one row per round flown together.
+
+**Fleet: regression watch ([ADR 265](../adr/265-the-dashboard-shows-what-got-worse.md)).** A table
+compares each host's last 3 days with its 14 before, jet for jet, and says which of score, kills,
+deaths, crashes, stalls and arena exits got worse. The ingest stores it in `regressions`. Four charts
+under it draw the last four over time. They leave out rounds that never recorded the figure.
+
 **Reading the dashboard.**
 
 - Compare periods by the mean per read round, with the count beside it, and only where nearly
@@ -700,12 +736,24 @@ dashboard, under the score panels.
   line, its account from the start line or the run-file line, the summary's verdict, and what STANDBY's `malloc_trim` released. A session is
   complete once its log is rotated or names its run file, and its log is not read again. The first
   load read 87 logs in about 4 seconds.
-- **Panels.** Memory per sample (wingman RSS, game RSS, malloc live and retained), Threads and open
+- **Panels.** Memory per sample (system used, wingman RSS, game RSS, VS Code, malloc live and
+  retained), Threads and open
   files per sample, OCR time per sample (median and p95), and Resources per session. The session
   table's MB/h is measured as the summary measures it, from the first sample past the 10-minute
   warm-up to the last. On 2026-11-15 the 22:41 session's row read +148 and +319 MB/h, peak
   3,737 MB, the same as its logged summary. The figures belong to the machine, not an account, so
   the tags box does not apply to these panels.
+- **System and VS Code memory** (added 2026-12-19 at the operator's request, with
+  [ADR 244](../adr/244-gnome-launchers-start-wingman-without-a-terminal.md)). The RESOURCE line
+  carries `sys_used_mb`, MemTotal less MemAvailable, and `vscode_anon_mb`, the anonymous memory of
+  every process running a binary from VS Code's install or extensions folder: what closing VS Code
+  gives back, and 0 for a session run without it. Anonymous memory, not PSS, because reading
+  `smaps_rollup` for VS Code's 32 processes took 113-154 ms on the tick loop, against 2-4 ms for
+  `/proc/<pid>/status`. Both lines share the panel's one MB axis. Samples from before 2026-12-19
+  have neither figure: the only system-wide figure in older samples is `sys_swap_mb`, which the
+  panel does not plot. At the first measurement, on 2026-12-19 with three VS Code windows open,
+  VS Code held 2,511 MB anonymous (3,260 MB PSS) of 13.9 GB in use on a 30 GB machine, about as
+  much as wingman's own 3,250 MB.
 
 ### Make targets
 
@@ -848,7 +896,7 @@ Everything in this table is tracked, except `grafana/.env`. The switch is turned
   it began with.
   Revised 2026-12-12 (1.10.0): when the ADR 202 session cycle ends a session, wingman runs the
   ingest itself, after the game closes and before the 120 s wait (`wingman/score_ingest.py`,
-  called from `_cycle_wait` in `wingman/main.py`), and `r` skips its own run on exit 75.
+  called from `wait_for_relaunch` in `wingman/session_end.py`), and `r` skips its own run on exit 75.
   Before, the ingest ran only after the wait, so a crash, kill or closed terminal during the
   wait left the session out until the next ingest. Wingman runs the script in its own session,
   so a Ctrl-C does not cut it short, and kills it after 120 s. Any other exit (z, Ctrl-C, a

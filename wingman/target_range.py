@@ -206,6 +206,55 @@ def _consistent(a: RangeReading, b: RangeReading) -> bool:
     return abs(a.km - b.km) <= _JUMP_SLACK_KM + _JUMP_RATE_KMPS * abs(a.ts - b.ts)
 
 
+# ADR 245 D15: readings this far apart in time start a new identity rather
+# than compare; at or past this range a reading is a junk digit, not a range.
+_IDENTITY_GAP_S = 5.0
+_IDENTITY_MAX_KM = 20.0
+
+
+class RangeIdentity:
+    """Whether the tracked nameplate is still the aircraft read before, by its
+    range (ADR 245 D15). The tracker keeps no identity: when its target goes
+    (destroyed at 23:30:40 on 2026-12-20) it keeps the nameplate nearest the
+    last one, and the chase is on another aircraft with no lock dropped. The
+    range read on it jumped 5.7 -> 10.1 km, then 9.8 km, which no jet closes.
+
+    A switch is two readings from different pictures, within
+    `_JUMP_WINDOW_S` of each other, that agree with each other
+    (`_consistent`) and both disagree with the range followed: one misread
+    is not enough. Over 22 min of chasing on 2026-12-20 (737 readings) that
+    found 19 switches, most with the nameplate jumping across the screen.
+    `note` is called with every reading; `switches` counts them."""
+
+    def __init__(self) -> None:
+        self.switches = 0
+        self._ident: "tuple[float, float] | None" = None   # (ts, km) followed
+        self._cand: "tuple[float, float] | None" = None    # a disagreeing reading
+
+    @staticmethod
+    def _agree(a: "tuple[float, float]", b: "tuple[float, float]") -> bool:
+        return abs(a[1] - b[1]) <= _JUMP_SLACK_KM + _JUMP_RATE_KMPS * abs(a[0] - b[0])
+
+    def note(self, ts: float, km: "float | None") -> "float | None":
+        """One reading. Returns the range followed until now when this reading
+        confirms a switch to another aircraft, else None."""
+        if km is None or km >= _IDENTITY_MAX_KM:
+            return None
+        r = (float(ts), float(km))
+        if self._ident is None or r[0] - self._ident[0] > _IDENTITY_GAP_S or self._agree(self._ident, r):
+            self._ident, self._cand = r, None
+            return None
+        cand = self._cand
+        if (cand is not None and cand[0] != r[0]
+                and 0.0 < r[0] - cand[0] <= _JUMP_WINDOW_S and self._agree(cand, r)):
+            old = self._ident[1]
+            self._ident, self._cand = r, None
+            self.switches += 1
+            return old
+        self._cand = r
+        return None
+
+
 class TargetRangeReader:
     """Reads the tracked nameplate's range, on its own worker thread.
 
@@ -235,6 +284,7 @@ class TargetRangeReader:
         self.jumps = 0
         self.repeats = 0
         self.strips = 0
+        self.identity = RangeIdentity()   # ADR 245 D15: read by the emote
         # Instrumentation (2026-11-13): the colour crop behind each junk read,
         # to find what puts a digit in front of the range. Capped per session.
         self._crops_saved = 0
@@ -390,6 +440,13 @@ class TargetRangeReader:
                          " jump: kept %.2f" % self._latest.km if verdict == "jump"
                          else " strip: read as %.2f" % self._latest.km if verdict == "strip"
                          else "")
+            old_km = self.identity.note(
+                r.ts, self._latest.km if verdict == "strip" else r.km)
+            if old_km is not None:
+                logger.info("GUNRANGE: range %.1f -> %.1f km at (%.0f,%.0f): another "
+                            "aircraft (ADR 245 D15, switch %d)", old_km,
+                            self._latest.km if verdict == "strip" else r.km,
+                            r.cluster[0], r.cluster[1], self.identity.switches)
             if (verdict in ("jump", "strip") or (r.km is not None and r.km >= _JUMP_MIN_KM)):
                 self._save_crop(r)
             elif verdict == "miss":

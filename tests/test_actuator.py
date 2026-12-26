@@ -58,19 +58,31 @@ def test_no_module_but_the_actuator_calls_the_keyboard_backend():
 def test_every_press_names_its_owner():
     """The owner is what Phase 2's leases and the takeover log are keyed on. A
     press without one would be the anonymous writer this review is about."""
-    tree = ast.parse((_WINGMAN / "controller.py").read_text())
-    missing = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        f = node.func
-        if isinstance(f, ast.Name) and f.id == "_press_key":
-            if not any(k.arg == "owner" for k in node.keywords):
-                missing.append(f"_press_key at line {node.lineno}")
-        elif (isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name)
-              and f.value.id == "_actuator" and f.attr in ("press", "release", "tap")):
-            if len(node.args) < 2 and not any(k.arg == "owner" for k in node.keywords):
-                missing.append(f"_actuator.{f.attr} at line {node.lineno}")
+    missing, seen = [], 0
+    # Code Review 023 R1: the input layer presses too, through the callables the
+    # controller gives it (`self._press_key(...)`, `self._actuator().press(...)`).
+    for name in ("controller.py", "input_layer.py"):
+        tree = ast.parse((_WINGMAN / name).read_text())
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            f = node.func
+            if ((isinstance(f, ast.Name) and f.id == "_press_key")
+                    or (isinstance(f, ast.Attribute) and f.attr == "_press_key")):
+                seen += 1
+                if not any(k.arg == "owner" for k in node.keywords):
+                    missing.append(f"{name}: _press_key at line {node.lineno}")
+            elif isinstance(f, ast.Attribute) and f.attr in ("press", "release", "tap"):
+                target = f.value
+                if isinstance(target, ast.Call):        # self._actuator()
+                    target = target.func
+                named = (isinstance(target, ast.Name) and target.id == "_actuator") or (
+                    isinstance(target, ast.Attribute) and target.attr == "_actuator")
+                if named:
+                    seen += 1
+                    if len(node.args) < 2 and not any(k.arg == "owner" for k in node.keywords):
+                        missing.append(f"{name}: _actuator.{f.attr} at line {node.lineno}")
+    assert seen, "found no press at all: the scan is looking in the wrong place"
     assert missing == [], missing
 
 
@@ -501,9 +513,11 @@ def test_a_concurrent_press_survives_another_owners_release():
 
 def _veto_ctrl(state):
     import types
+    from wingman.lobby_manual import LobbyManual
     c = Controller.__new__(Controller)
     c._simulate_os_input = False
     c._analyzer = types.SimpleNamespace(game_state=state)
+    c.lobby_manual = LobbyManual(lambda: 0.0, lambda: None, lambda: None)
     return c
 
 
@@ -517,6 +531,19 @@ def test_the_controllers_veto_refuses_every_key_but_flares_in_a_takeover():
     assert c._press_veto(DEPLOY_FLARES_KEY, "deploy_flares") is None
     for state in (GameState.GAME_BATTLE, GameState.GAME_BATTLE_EJECT, GameState.GAME_LOBBY):
         assert _veto_ctrl(state)._press_veto(NOSE_UP_KEY, "climb") is None, state
+
+
+def test_the_controllers_veto_refuses_every_key_in_lobby_manual():
+    """SAF-001.5. 2026-12-25 05:17: the weapon loop tapped `f` into the party chat for 57 s."""
+    from wingman.analyzer import GameState
+    for state in (GameState.GAME_LOBBY, GameState.GAME_STARTING, GameState.GAME_END_B):
+        c = _veto_ctrl(state)
+        assert c._press_veto("f", "weapon loop") is None
+        c.lobby_manual.enter(state)
+        for key in ("f", "escape", NOSE_UP_KEY, AFTERBURNER_KEY):
+            assert c._press_veto(key, "anyone") == "lobby manual (SAF-001.5)", (key, state)
+        c.lobby_manual.end("the test")
+        assert c._press_veto("f", "weapon loop") is None
 
 
 def test_a_climb_key_writer_without_its_own_check_is_refused_in_a_takeover(fresh_actuator):

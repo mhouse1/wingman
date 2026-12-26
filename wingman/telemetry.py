@@ -13,6 +13,8 @@ rather than a rolling ceiling:
 
 - speed is filtered first against an acceleration envelope, so one bogus
   speed read cannot inflate the altitude gate on the same tick
+- a fall in speed faster than the airbrake brakes is a lost digit until a second
+  reading agrees with it (ADR 264)
 - the altitude gate bounds climb/descent by the last accepted speed (vertical
   speed can never exceed total speed), falling back to max_speed_mph when the
   speed signal is stale
@@ -299,6 +301,9 @@ class TelemetryProcessor:
         # below zero in canyons and over Crimson Canyon's water (-232 m).
         self.min_altitude_m = float(cfg.get("min_altitude_m", schema_default("telemetry.min_altitude_m")))
         self.max_speed_change_mph_s = float(cfg.get("max_speed_change_mph_s", 300.0))
+        # ADR 264: the fastest fall one speed reading may claim on its own. 0 = off.
+        self.max_speed_fall_kph_s = float(cfg.get(
+            "max_speed_fall_kph_s", schema_default("telemetry.max_speed_fall_kph_s")))
         self.plausibility_margin = float(cfg.get("plausibility_margin", 1.5))
         # Upper bound on the dt multiplier in the delta gates — the design tick
         # the envelopes were tuned against, not the (possibly throttled) real
@@ -362,6 +367,7 @@ class TelemetryProcessor:
                 # design tick (ADR 038); clamping dt keeps a throttled sampler
                 # from widening it (the 1114 -> 8 mph collapse this caught).
                 gate_dt_cap_s=self.max_gate_dt_s,
+                max_fall_per_s=self.max_speed_fall_kph_s,
             )
         if altitude_raw is not None:
             self._altitude = self._update_signal(
@@ -453,6 +459,7 @@ class TelemetryProcessor:
         digit_drop_ratio: float = 0.0,
         digit_drop_window_s: float = 0.0,
         absolute_min: float = 0.0,
+        max_fall_per_s: float = 0.0,
     ) -> TelemetrySignal:
         if raw < absolute_min or raw > absolute_max:
             # Out-of-envelope readings are never seedable — a consistent
@@ -499,12 +506,19 @@ class TelemetryProcessor:
         # for two reads. 22:18:36.9: 14210 rejected, 1162 then accepted with no rate and
         # no time to ground until 455 m. A gap with no rejections still reseeds.
         if seed_usable or drop_anchor_usable:
-            dt = max(seed_age, 0.1)  # guard duplicate timestamps
+            gap = max(seed_age, 0.1)  # guard duplicate timestamps
             # Cap the dt multiplier per-gate (see the two call sites above):
             # acceleration-envelope gates must not widen when the sampler is
             # throttled; physics gates must not shrink below the real cadence.
-            dt = min(dt, gate_dt_cap_s)
-            if abs(raw - float(signal.value)) > max_delta_per_s * dt:
+            dt = min(gap, gate_dt_cap_s)
+            change = raw - float(signal.value)
+            # ADR 264: a fall no airbrake makes is a lost digit (763 -> 163,
+            # 2026-12-25 05:58:55), and letting it in rejects the true readings
+            # after it. It is turned away like any other jump, so a second
+            # reading that agrees with it is taken (ADR 097 D3). By the real gap,
+            # not the capped one: a host that reads every 3 s sees longer falls.
+            too_fast_a_fall = 0 < max_fall_per_s * gap < -change
+            if too_fast_a_fall or abs(change) > max_delta_per_s * dt:
                 return self._reject(signal, hist, raw, now_s, seedable=True)
         elif signal.value is not None:
             # Stale-seed bypass: the reading is accepted unconditionally, but

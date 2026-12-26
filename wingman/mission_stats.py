@@ -60,6 +60,17 @@ _OBJECTIVE_ROWS = (
 # a new trial adds a row to TRIAL_SPECS and every consumer sees it.
 _ROUND_ARMS = round_arm_events()
 
+# ADR 143's causes of a death with missiles aboard, by the event that books each. Counted over
+# the session and, since ADR 258, on the round.
+_DIED_ARMED = {"died_armed_enemy_fire": "enemy_fire", "died_armed_terrain": "terrain",
+               "died_armed_contested": "contested", "died_armed_unclassified": "unclassified"}
+
+
+# What a round counts by event alone, by the event: a death the kill card named nobody for,
+# mostly a crash (ADR 172), and a flight out of the arena (ADR 265).
+_ROUND_COUNTS = {"death_card_no_card": "no_card_deaths", "boundary_crossing": "arena_exits"}
+
+
 def objectives_flown_lines(objectives: dict) -> "list[str]":
     """The objectives block: the total, then a row for each kind, at zero too.
     The session summary prints it, and the pursuit's tally prints it in green
@@ -113,6 +124,23 @@ def _fmt_duration(seconds: float) -> str:
     return f"{sec}s"
 
 
+def _write_stats_file(data: dict, out_dir: Path) -> None:
+    """Write the session dict as ``run_<run_id>_stats.json``, and its path into the dict."""
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+    except Exception as e:
+        logger.warning("MissionStatsTracker: could not create %s: %s", out_dir, e)
+        return
+
+    out_path = out_dir / f"run_{data['run_id']}_stats.json"
+    try:
+        data["stats_path"] = str(out_path)
+        out_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        logger.info("MissionStatsTracker: session stats written to %s", out_path)
+    except Exception as e:
+        logger.warning("MissionStatsTracker: failed to write %s: %s", out_path, e)
+
+
 class MissionStatsTracker:
     """Counts per-mission and session-level gameplay events.
 
@@ -132,7 +160,9 @@ class MissionStatsTracker:
       print_summary()     — call after finalize(); logs formatted console summary
     """
 
-    def __init__(self, version: str = "?", output_dir: str = "docs/performance"):
+    def __init__(self, version: str = "?", output_dir: str = "docs/performance",
+                 slow_spells=None):
+        self._slow_spells = slow_spells    # ADR 264: stall_guard.SlowSpells, in a live run
         self._version = version
         self._output_dir = Path(output_dir)
         self._session_start = time.time()
@@ -174,12 +204,9 @@ class MissionStatsTracker:
         # hard climb emergency) rather than the unreliable single-tick
         # pre-crash altitude/rate sample. "unclassified" is an expected
         # bucket, not a bug — see ADR 143 Non-Goal 5.
-        self._total_died_armed_enemy_fire = 0
-        self._total_died_armed_terrain = 0
-        # Both signals recent: a missile alert and a hard emergency. Neither
+        # "contested" is both signals recent: a missile alert and a hard emergency. Neither
         # decides the cause, so it is counted apart from both (2026-10-03).
-        self._total_died_armed_contested = 0
-        self._total_died_armed_unclassified = 0
+        self._died_armed = dict.fromkeys(_DIED_ARMED.values(), 0)
 
         # Operator directive: confirmed map-boundary crossings (the RETURN
         # TO BATTLE banner, BoundaryPerceptionHandler._on_rtb_confirmed)
@@ -195,6 +222,7 @@ class MissionStatsTracker:
         # ADR 166: each reading of the squadron leaderboard, in order.
         self._squadron_rankings: list = []
         self._jet: "str | None" = None      # ADR 167: read in the lobby, for the next round
+        self.round_seat = None              # ADR 258: team_rounds.RoundSeat, in a live run
         # ADR 171 mission trial and ADR 172 terrain trial: an arm drawn before its
         # round opened, and when, by the tag it goes under.
         self._tags_pending: "dict[str, tuple[str, float]]" = {}
@@ -282,17 +310,10 @@ class MissionStatsTracker:
         elif event_name == "crash_with_missiles":
             self._total_crashes_with_missiles += 1
 
-        elif event_name == "died_armed_enemy_fire":
-            self._total_died_armed_enemy_fire += 1
-
-        elif event_name == "died_armed_terrain":
-            self._total_died_armed_terrain += 1
-
-        elif event_name == "died_armed_contested":
-            self._total_died_armed_contested += 1
-
-        elif event_name == "died_armed_unclassified":
-            self._total_died_armed_unclassified += 1
+        elif event_name in _DIED_ARMED:
+            self._died_armed[_DIED_ARMED[event_name]] += 1
+            if self._in_mission:
+                self._current["died_armed"][_DIED_ARMED[event_name]] += 1
 
         elif event_name == "return_to_battle_with_missiles":
             self._total_rtb_with_missiles += 1
@@ -317,11 +338,9 @@ class MissionStatsTracker:
             # opens waits for it): the round's tag and arm, from the table above.
             self._tag_round(*_ROUND_ARMS[event_name], ts)
 
-        elif event_name == "death_card_no_card":
-            # ADR 172: the kill card's verdict per round, the trial's crash count.
-            # "No card" is a crash or self-inflicted, and sometimes a missed card.
+        elif event_name in _ROUND_COUNTS:
             if self._in_mission:
-                self._current["no_card_deaths"] += 1
+                self._current[_ROUND_COUNTS[event_name]] += 1
 
         elif event_name == "special_weapon_used":
             self._total_special_weapon_used += 1
@@ -494,6 +513,7 @@ class MissionStatsTracker:
         self._summary = {
             "wingman_version": self._version,
             "run_id": run_id or time.strftime("%Y%m%d_%H%M%S", time.localtime(self._session_start)),
+            "tags": dict(self.round_seat.session_tags) if self.round_seat else {},    # ADR 258
             "session_start_ts": round(self._session_start, 3),
             "session_duration_s": round(session_duration, 1),
             "missions_started": missions_started,
@@ -509,10 +529,7 @@ class MissionStatsTracker:
             "total_manual_takeovers": self._total_manual_takeovers,
             "total_missile_evades": self._total_missile_evades,
             "total_crashes_with_missiles": self._total_crashes_with_missiles,
-            "total_died_armed_enemy_fire": self._total_died_armed_enemy_fire,
-            "total_died_armed_terrain": self._total_died_armed_terrain,
-            "total_died_armed_contested": self._total_died_armed_contested,
-            "total_died_armed_unclassified": self._total_died_armed_unclassified,
+            **{f"total_died_armed_{cause}": n for cause, n in self._died_armed.items()},
             "total_rtb_with_missiles": self._total_rtb_with_missiles,
             "round_performance": {
                 "rounds_read": self._rounds_read,
@@ -540,7 +557,7 @@ class MissionStatsTracker:
                 if key not in self._summary:
                     self._summary[key] = value
 
-        self._write_json(self._summary)
+        _write_stats_file(self._summary, self._output_dir / "current")
         return self._summary
 
     def print_summary(self, objectives: "dict | None" = None) -> None:
@@ -748,10 +765,14 @@ class MissionStatsTracker:
             "missile_evade_count": 0,
             "no_missiles_abort": False,
             "manual_takeover_count": 0,
-            "no_card_deaths": 0,        # ADR 172: deaths the kill card read no card for
+            **dict.fromkeys(_ROUND_COUNTS.values(), 0),
             "outcome": "unknown",
             "performance": None,
-            "tags": {"jet": self._jet} if self._jet else {},    # ADR 167
+            "died_armed": dict.fromkeys(self._died_armed, 0),   # ADR 258
+            # ADR 264: spells under 300 KPH and the seconds in them, filled as they are flown.
+            "slow_spells": self._slow_spells.new_round() if self._slow_spells else None,
+            "tags": {**({"jet": self._jet} if self._jet else {}),    # ADR 167
+                     **(self.round_seat.start_tags() if self.round_seat else {})},    # ADR 258
         }
         pending, self._tags_pending = self._tags_pending, {}
         for tag, (arm, drawn_ts) in pending.items():
@@ -765,20 +786,3 @@ class MissionStatsTracker:
         self._current = {}
         self._in_mission = False
         self._pending_outcome = None
-
-    def _write_json(self, data: dict) -> None:
-        run_id = data["run_id"]
-        out_dir = self._output_dir / "current"
-        try:
-            out_dir.mkdir(parents=True, exist_ok=True)
-        except Exception as e:
-            logger.warning("MissionStatsTracker: could not create %s: %s", out_dir, e)
-            return
-
-        out_path = out_dir / f"run_{run_id}_stats.json"
-        try:
-            data["stats_path"] = str(out_path)
-            out_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
-            logger.info("MissionStatsTracker: session stats written to %s", out_path)
-        except Exception as e:
-            logger.warning("MissionStatsTracker: failed to write %s: %s", out_path, e)

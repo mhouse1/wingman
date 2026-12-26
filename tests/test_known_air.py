@@ -332,3 +332,128 @@ def test_the_controller_hold_runs_until_its_time():
     assert ns._terrain_escape_until > time.time() + 4.0
     ns._terrain_escape_until = time.time() - 0.1
     assert Controller.terrain_escape_active(ns) is False
+
+
+# --- ADR 242: the low-air shadow ----------------------------------------------------------
+
+def test_path_check_scores_a_held_path_against_known_air(tmp_path):
+    maps = _arena(tmp_path, {}, {_cell(100.0, 100.0): 0.0})
+    check = KnownAir(maps, golden_halfwidth_m=0.0).path_check(
+        "M", _pts((900.0, 900.0, 500.0), (100.0, 100.0, 500.0), (100.0, 100.0, 300.0)))
+    assert check.known_s == pytest.approx(0.2) and check.total_s == pytest.approx(0.3)
+    assert check.leaves_s == pytest.approx(0.1)           # the first point is outside
+    assert check.low_agl_m == pytest.approx(300.0)        # the mesh's top is 0 m
+    assert check.log_text(None) == "hold=clear known=0.2/0.3s leaves=0.1s low_agl=300"
+    assert check.log_text(2.4).startswith("hold=2.4s ")
+
+
+def test_a_path_all_in_known_air_never_leaves_it(tmp_path):
+    maps = _arena(tmp_path, {}, {_cell(100.0, 100.0): 0.0})
+    check = KnownAir(maps, golden_halfwidth_m=0.0).path_check("M", _pts((100.0, 100.0, 400.0)))
+    assert check.leaves_s is None and "leaves=-" in check.log_text(None)
+
+
+def test_a_map_with_no_record_has_no_path_check(tmp_path):
+    maps = {"M": {"minimap": str(tmp_path / "x-minimap.png"), "height": str(tmp_path / "x-height-16m.npz")}}
+    assert KnownAir(maps, golden_halfwidth_m=0.0).path_check("M", _pts((0.0, 0.0, 100.0))) is None
+
+
+def test_hold_path_is_the_escape_paths_holding_course():
+    from wingman.terrain_service import TerrainService, hold_path
+    svc = TerrainService({})
+    svc._data = lambda name: _Flat(0.0, 400.0, 900.0)
+    now = time.time()
+    svc._steer_state = ("M", now - 0.5, 0.0, 0.0, 250.0, 0.0)
+    impact, pts = hold_path(svc, 300.0, -20.0, now)
+    want_impact, want_pts = svc.escape_paths(300.0, -20.0, now)[HOLD]
+    assert impact == want_impact and np.array_equal(pts, want_pts)
+    assert hold_path(svc, None, 0.0, now) is None                  # no altitude
+    assert hold_path(svc, 300.0, 0.0, now + 5.0) is None           # the fix is too old
+
+
+def _hold(monkeypatch, hold=None, error=None):
+    """The service's held path, as `log_low_air` reads it."""
+    def fake(terrain, altitude, rate, now):
+        if error:
+            raise error
+        return hold
+    monkeypatch.setattr("wingman.known_air.hold_path", fake)
+
+
+def test_the_shadow_logs_the_held_path_and_steers_nothing(tmp_path, caplog, monkeypatch):
+    from wingman.known_air import log_low_air
+    maps = _arena(tmp_path, {}, {_cell(100.0, 100.0): 0.0})
+    esc = TerrainEscape({}, maps)                          # the trial off, the shadow on by default
+    pts = _pts((900.0, 900.0, 500.0), (100.0, 100.0, 500.0), (100.0, 100.0, 300.0))
+    with caplog.at_level(logging.DEBUG, logger="wingman.known_air"):
+        _hold(monkeypatch, (None, pts))
+        assert log_low_air(object(), esc, "M", 500.0, -30.0) is None
+        _hold(monkeypatch, None)
+        log_low_air(object(), esc, "M", 500.0, -30.0)                    # no fresh fix: no line
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("LOWAIR:")]
+    assert lines == ["LOWAIR: hold=clear known=0.2/0.3s leaves=0.1s low_agl=300"]
+
+
+def test_the_shadow_off_or_failing_logs_nothing_and_raises_nothing(tmp_path, caplog, monkeypatch):
+    from wingman.known_air import log_low_air
+    maps = _arena(tmp_path, {}, {_cell(100.0, 100.0): 0.0})
+    pts = _pts((100.0, 100.0, 500.0))
+    with caplog.at_level(logging.DEBUG, logger="wingman.known_air"):
+        _hold(monkeypatch, (None, pts))
+        log_low_air(object(), TerrainEscape({"shadow_hold": False}, maps), "M", 500.0, 0.0)
+        log_low_air(object(), None, "M", 500.0, 0.0)
+        _hold(monkeypatch, error=RuntimeError("bad record"))
+        log_low_air(object(), TerrainEscape({}, maps), "M", 500.0, 0.0)
+    assert not any(r.getMessage().startswith("LOWAIR:") for r in caplog.records)
+
+
+def test_the_shipped_shadow_is_on_and_the_escape_stays_off():
+    with open(CONFIG_PATH, encoding="utf-8") as f:
+        known = yaml.safe_load(f)["terrain_service"]["known_air"]
+    assert known["shadow_hold"] is True and known["share"] == 0.0
+
+
+def test_the_terrain_tick_logs_lowair_with_the_escape_trial_off(tmp_path, caplog, monkeypatch):
+    """The first live session (2026-12-14 01:59) logged no LOWAIR line in 537 fixes: the setter keeps
+    the escape only while its trial is on (share 0 since ADR 214's verdict), and the tick handed the
+    shadow None. So the escape here goes through the real setter at the shipped share."""
+    from wingman.state import GameState
+    from wingman.terrain_service import Fix, TerrainReading
+    analyzer = MagicMock()
+    analyzer.match_map = "M"
+    analyzer.game_battle_alive = True
+    analyzer.crops = {"MINIMAP": (0.0, 0.0, 1.0, 1.0)}
+    analyzer.read_compass_heading.return_value = 0.0
+    terrain = MagicMock()
+    terrain.enabled, terrain.arm = True, "control"
+    terrain.map_for.return_value = "M"
+    terrain.observe.return_value = TerrainReading(Fix(time.time(), 100.0, 100.0, 0.9, 0.4), ground=0.0)
+    terrain.warns.return_value = False
+    terrain.action.return_value = "climb"
+    terrain.rock_under.return_value = None
+    held = []
+    monkeypatch.setattr("wingman.known_air.hold_path",
+                        lambda svc, alt, rate, now: held.append((svc, alt, rate)) or (None, _pts((100.0, 100.0, 400.0))))
+    with open(CONFIG_PATH, encoding="utf-8") as f:
+        shipped = yaml.safe_load(f)["terrain_service"]["known_air"]
+    handler = BehaviorTreeHandler(analyzer, MagicMock(), {})
+    handler.set_terrain_service(terrain)
+    handler.set_terrain_escape(TerrainEscape(shipped, _arena(tmp_path, {}, {_cell(100.0, 100.0): 0.0})))
+    assert handler._escape is None                              # the trial stays off
+    with caplog.at_level(logging.DEBUG):
+        act = handler._observe_terrain(np.zeros((1200, 1920, 3), np.uint8), GameState.GAME_BATTLE, 400.0, -12.0)
+    assert act == "climb"                                        # the map arm's act, unchanged
+    msgs = [r.getMessage() for r in caplog.records]
+    terrain_i = next(i for i, m in enumerate(msgs) if m.startswith("TERRAIN:"))
+    # after the TERRAIN: line; the record's first load logs its KNOWN AIR line in between
+    assert [m for m in msgs[terrain_i + 1:] if m.startswith("LOWAIR:")] == [
+        "LOWAIR: hold=clear known=0.1/0.1s leaves=- low_agl=400"]
+    assert held == [(terrain, 400.0, -12.0)]
+
+
+def test_no_escape_or_the_shadow_off_leaves_the_tick_quiet():
+    handler = BehaviorTreeHandler(MagicMock(), MagicMock(), {})
+    handler.set_terrain_escape(TerrainEscape({"shadow_hold": False}, {}))
+    assert handler._low_air is None
+    handler.set_terrain_escape(None)
+    assert handler._low_air is None

@@ -46,6 +46,7 @@ import numpy as np
 from .airspace import FREE, AirspaceQuery, AirspaceRecord, HeightMap, arena_keys
 from .config_schema import schema_default
 from .golden_path import GoldenArena, golden_files
+from .terrain_service import hold_path
 from .round_trial import RoundTrial
 from .suppressed import log_suppressed
 
@@ -179,6 +180,23 @@ class KnownAir:
             good |= lane
         return good
 
+    def path_check(self, map_name: str, pts: np.ndarray) -> "PathCheck | None":
+        """ADR 242: how much of a projected path is known-good air, where it first leaves it, and
+        its lowest height above the height map's top surface. None with no record for the map or
+        no points."""
+        pts = np.asarray(pts, dtype=np.float64).reshape(-1, 4)
+        arena = self._load(map_name)
+        if arena is None or arena.query is None or not len(pts):
+            return None
+        good = self.known(map_name, pts)
+        step = float(pts[0, 0]) if pts[0, 0] > 0 else 0.1
+        out = np.flatnonzero(~good)
+        low = None
+        if arena.height is not None:
+            low = float(np.min(pts[:, 3] - arena.height.ground(pts[:, 1], pts[:, 2])))
+        return PathCheck(float(good.sum()) * step, float(len(pts)) * step,
+                         float(pts[int(out[0]), 0]) if len(out) else None, low)
+
     def seconds(self, map_name: str, pts: np.ndarray) -> "tuple[float, float | None]":
         """(seconds of the path in known-good air, seconds until its first known-good point)."""
         pts = np.asarray(pts, dtype=np.float64).reshape(-1, 4)
@@ -187,6 +205,21 @@ class KnownAir:
             return 0.0, None
         step = float(pts[0, 0]) if len(pts) and pts[0, 0] > 0 else 0.1
         return float(good.sum()) * step, float(pts[int(np.argmax(good)), 0])
+
+
+@dataclass(frozen=True)
+class PathCheck:
+    """ADR 242: one projected path against known-good air."""
+    known_s: float
+    total_s: float
+    leaves_s: "float | None"       # the first point outside known-good air; None = all known
+    low_agl_m: "float | None"      # lowest height over the height map's top; None = no map
+
+    def log_text(self, impact: "float | None") -> str:
+        return "hold=%s known=%.1f/%.1fs leaves=%s low_agl=%s" % (
+            "clear" if impact is None else f"{impact:.1f}s", self.known_s, self.total_s,
+            "-" if self.leaves_s is None else f"{self.leaves_s:.1f}s",
+            "-" if self.low_agl_m is None else f"{self.low_agl_m:.0f}")
 
 
 @dataclass(frozen=True)
@@ -246,6 +279,7 @@ class TerrainEscape:
         self.min_known_s = float(get("min_known_s"))
         self.hold_s = float(get("hold_s"))
         self.known = KnownAir(maps, float(get("golden_halfwidth_m")))
+        self.shadow_hold = bool(get("shadow_hold"))
         self.decisions = 0
 
     @property
@@ -280,6 +314,24 @@ class TerrainEscape:
             cands.append(Candidate(name, impact, known_s, first_s))
         self.decisions += 1
         return choose(cands, fallback, self.min_known_s)
+
+
+def log_low_air(terrain, escape, map_name, altitude, altitude_rate) -> None:
+    """ADR 242 (shadow): holding course for the way-out horizon from this fix, scored against
+    known-good air, as a `LOWAIR:` line after the tick's TERRAIN: line. Steers nothing. Joined
+    offline to the chase's emergency climbs and to crashes. Never costs the tick its act."""
+    if escape is None or not getattr(escape, "shadow_hold", False):
+        return
+    try:
+        hold = hold_path(terrain, altitude, altitude_rate, time.time())
+        if hold is None:
+            return
+        impact, pts = hold
+        check = escape.known.path_check(map_name, pts)
+        if check is not None:
+            logger.debug("LOWAIR: %s", check.log_text(impact))
+    except Exception as exc:
+        log_suppressed(logger, "low_air_shadow", exc)
 
 
 def escape_act(ctrl, terrain, escape, map_name, reading, altitude, altitude_rate) -> "str | None":

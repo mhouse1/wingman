@@ -12,7 +12,10 @@ EasyOCR's misreads of these labels (2026-11-15): "LAU- 3 Hydro Rocket Pod",
 "LAU 3 Hydra RRocket Pod", "AIM-9M Sidewindel". So a word matches anywhere in
 the name with its punctuation and spaces taken out ("AIM9" in "AIM9MSIDEWINDEL"),
 or, five letters or longer, against a single word of the name at a similarity
-of 0.8 or more.
+of 0.8 or more. A word found exactly, in any class, wins over a similar one.
+
+ADR 246: a class may give its `range`, short or long, which the long-range
+weapon switch (weapon_range.py) reads off `SelectedWeapon.reach`.
 """
 
 from __future__ import annotations
@@ -22,7 +25,7 @@ import logging
 import re
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +41,10 @@ class SelectedWeapon:
     name: str                 # as read
     cls: "str | None"         # the class it matched; None for a name in no class
     fire: str                 # one of FIRE_MODES; "tap" when cls is None
+    # ADR 246: the class's `range` ("short" or "long"); None without one.
+    reach: "str | None" = None
+    # When this read was noted, on the reader's clock (monotonic). Not compared.
+    ts: float = field(default=0.0, compare=False)
 
 
 def _compact(text: str) -> str:
@@ -53,20 +60,22 @@ def same_weapon(a: str, b: str) -> bool:
 
 def classify(name: str, classes: dict) -> "tuple[str | None, str]":
     """(class, fire mode) of a weapon name, by the first class with a matching
-    word; (None, "tap") when none matches."""
+    word; (None, "tap") when none matches.
+
+    A word found in the name wins over a similar one in any class (ADR 246):
+    "AIM-132 ASRAAM" misread as "AlM-132 ASRAAM" is 0.83 like radar's "AMRAAM",
+    and before this went to radar ahead of heat-seeking's own "ASRAAM"."""
     compact = _compact(name)
     tokens = [_compact(t) for t in re.split(r"[\s\-/]+", name) if _compact(t)]
-    for cls, spec in (classes or {}).items():
-        for word in spec.get("names") or ():
-            w = _compact(str(word))
-            if not w:
-                continue
-            if w in compact:
-                return cls, spec.get("fire", "tap")
-            if len(w) >= _FUZZY_MIN_LEN and any(
-                    difflib.SequenceMatcher(None, w, t).ratio() >= _FUZZY_RATIO
-                    for t in tokens):
-                return cls, spec.get("fire", "tap")
+    words = [(cls, spec, _compact(str(word))) for cls, spec in (classes or {}).items()
+             for word in spec.get("names") or ()]
+    for cls, spec, w in words:
+        if w and w in compact:
+            return cls, spec.get("fire", "tap")
+    for cls, spec, w in words:
+        if len(w) >= _FUZZY_MIN_LEN and any(
+                difflib.SequenceMatcher(None, w, t).ratio() >= _FUZZY_RATIO for t in tokens):
+            return cls, spec.get("fire", "tap")
     return None, "tap"
 
 
@@ -96,7 +105,8 @@ class WeaponNameReader:
         if len(_compact(text)) < 2:
             return None
         cls, fire = classify(text, self._classes)
-        weapon = SelectedWeapon(text, cls, fire)
+        reach = (self._classes.get(cls) or {}).get("range") if cls is not None else None
+        weapon = SelectedWeapon(text, cls, fire, reach, self._clock())
         with self._lock:
             was = self._weapon
             self._unclassed_run = self._unclassed_run + 1 if cls is None else 0
@@ -114,7 +124,8 @@ class WeaponNameReader:
                 logger.info("Weapon selected: %r is in no weapon class, so `f` is "
                             "tapped (add a word for it to weapon.classes)", text)
         elif was is None or (was.cls, was.fire) != (cls, fire):
-            logger.info("Weapon selected: %r -> %s (%s)", text, cls, fire)
+            logger.info("Weapon selected: %r -> %s (%s%s)", text, cls, fire,
+                        ", %s range" % reach if reach else "")
         return weapon
 
     def selected(self) -> "SelectedWeapon | None":

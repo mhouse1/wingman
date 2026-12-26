@@ -255,7 +255,7 @@ owning process id.
 | Focus lost mid-session | Not currently detected | **Open.** Focus is asserted at launch only; a target that restarts itself drops it |
 | Guard evaluating the wrong display | All injection suppressed | Guard is handed the injection display at construction |
 | Clicks reach no window while the operator's mouse is off the nested window (Xwayland 24.1.10) | The click reads the pointer back and the server reports it over no window | The click detaches the nested server's host-pointer devices while it is sent, then reattaches them. Never disable them: that crashes the server when the mouse returns. ADR 156, Anomaly 009 |
-| A modifier key left held on the nested display after the operator Alt+Tabs away (Xwayland 24.1.10); the game reads the next Enter as Alt+Enter and frames its window, shifting every crop | A guard polls the nested server's key state | Any modifier held more than 1.5 s gets a real KeyRelease. ADR 157, Anomaly 010 |
+| A modifier key left held on the nested display after the operator Alt+Tabs away (Xwayland 24.1.10); the game reads the next Enter as Alt+Enter and frames its window, shifting every crop | One guard polls the nested server's key state, another the game window's size | Any modifier held more than 1.5 s gets a real KeyRelease (ADR 157). A window that still grows a frame is sent Alt+Enter, which puts it back in about a second (ADR 220). Anomaly 010 |
 | Configuration missing or malformed | Parse failure | Fail closed — lane disabled. A half-applied lane is worse than no lane, because capture and injection would target different displays |
 
 The fail-closed rule deserves emphasis. **A partially applied lane is more
@@ -293,6 +293,16 @@ the check is the WARNING followed by non-zero `XKey[:3]` counts. Live on the wat
 interval read `XKey[:3]: 137 KeyPress events ... wingman pressed 111` (a listener that hears), and an ENTER
 typed into the game window at 17:21:39 took over: `maneuver key 'enter' pressed - entering
 GAME_BATTLE_MANUAL (manual takeover) [source=':3' (nested, game focused) mods=none]`.
+
+**Start-up probe (2026-12-14, [Anomaly 024](../anomaly/024-the-game-windows-key-listener-was-deaf-from-session-start.md)):**
+the watchdog judges only an interval in which wingman pressed keys, so a listener deaf from its start
+stayed deaf through the lobby and matchmaking. Six sessions from 2026-12-10 to 2026-12-13 were deaf
+for 1 to 4 minutes each. Each new recording on the injection display is now tested once it starts.
+Wingman presses and releases the highest keycode with no keysym bound (248 on `:3`), which types
+nothing and maps to no game key. A recording that hears no key within 2 s is restarted the same way as
+the watchdog's restart. After three misses in a row, the probe gives the listener up to the watchdog for
+the session. The operator's display is never probed. Check: `XKey[:3]: heard its probe key` at each
+session start.
 
 ## Reapplying this design
 

@@ -25,12 +25,13 @@ _CROPS = load_crops(_CFG["crops"])
 _CLASSES = _CFG["weapon"]["classes"]
 
 # fixture -> (count, flares, class or None, a word the name must contain)
+# Meteor and AIM-4 were unclassed when these were cut; ADR 246 made them radar.
 _PANELS = {
     "rocket_pod_114.png": (114, 5, "rocket", "ROCKET"),
     "rocket_pod_72.png": (72, 5, "rocket", "ROCKET"),
-    "meteor_0_flares_4.png": (0, 4, None, "MET"),
-    "meteor_0_flares_2.png": (0, 2, None, "MET"),
-    "aim4_sar_0_flares_0.png": (0, 0, None, "AIM4"),
+    "meteor_0_flares_4.png": (0, 4, "radar", "MET"),
+    "meteor_0_flares_2.png": (0, 2, "radar", "MET"),
+    "aim4_sar_0_flares_0.png": (0, 0, "radar", "AIM4"),
 }
 
 pytestmark = [

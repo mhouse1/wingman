@@ -255,6 +255,17 @@ def test_the_ability_aim_comes_before_the_rocket_and_the_ring(monkeypatch):
     assert ctrl._pursuit_aim(None, {}, True, 1.0) == ((0.5, 0.6), "ring")
     monkeypatch.setattr(ctrl, "_ring_aim", lambda f, v, ts: None)
     assert ctrl._pursuit_aim(None, {}, True, 1.0) == (None, None)
+    # ADR 247: the projected point comes last, and is told when it is outranked.
+    told = []
+
+    def lead(frame, obs, ts, pct, outranked):
+        told.append(outranked)
+        return None if outranked else (0.7, 0.8)
+    monkeypatch.setattr(ctrl._target_lead, "aim", lead)
+    assert ctrl._pursuit_aim(None, {}, True, 1.0) == ((0.7, 0.8), "lead")
+    monkeypatch.setattr(ctrl, "_ring_aim", lambda f, v, ts: (0.5, 0.6))
+    assert ctrl._pursuit_aim(None, {}, True, 1.0) == ((0.5, 0.6), "ring")
+    assert told == [False, True]
 
 
 def test_every_aim_source_sees_every_picture(monkeypatch):

@@ -19,6 +19,7 @@ from wingman.controller import (
     ROLL_LEFT_KEY, ROLL_RIGHT_KEY, SWITCH_WEAPON,
 )
 from tests.perception_fake import PerceptionFake
+from tests.pin_ring import on_new_ring
 from wingman.resupply import ResupplyMarker
 
 
@@ -1786,7 +1787,7 @@ def _step_2b(monkeypatch, caplog, capture, *, angle=-5.0, guard=None, actuate_pi
     monkeypatch.setattr(ctrl, "_telemetry_path_angle_deg", lambda: angle)
     monkeypatch.setattr(ctrl, "_pursuit_dive_guard", lambda target_visible=False: guard)
     monkeypatch.setattr(ctrl, "_dive_guard_pullout", lambda: None)
-    with caplog.at_level("DEBUG", logger="wingman.controller"):
+    with caplog.at_level("DEBUG", logger="wingman"):
         ctrl.pursue_and_engage(defer_switch_until_empty=True)
         time.sleep(0.9)
         ctrl.stop_eject_sequence("respawn_detected")
@@ -2085,7 +2086,8 @@ class _ResupplyPinCapture(_CaptureStub):
         from pathlib import Path
         crop = cv2.imread(str(Path(__file__).parent / "fixtures" / "resupply_pin_left.png"))
         self.frame = np.zeros((1200, 1920, 3), dtype=np.uint8)
-        self.frame[557:557 + crop.shape[0], 716:716 + crop.shape[1]] = crop
+        left, top = on_new_ring("resupply_pin_left.png", (716, 557))
+        self.frame[top:top + crop.shape[0], left:left + crop.shape[1]] = crop
 
     def grab_from_thread(self):
         self.grabs += 1
@@ -2259,12 +2261,12 @@ def test_enter_during_a_pursuit_takes_over(monkeypatch, caplog):
 def test_a_takeover_key_with_nothing_flying_is_ignored_and_says_so(monkeypatch, caplog):
     from wingman.state import GameState
     analyzer = _AnalyzerStub(ammo=2)
-    # Elsewhere Enter claims the round, or toggles lobby manual (SAF-001.5).
+    # An arrow key: Enter toggles lobby manual here (SAF-001.5).
     analyzer.game_state = GameState.GAME_END_B
     ctrl = _make_ctrl(monkeypatch, analyzer=analyzer)
     with caplog.at_level("DEBUG", logger="wingman.controller"):
-        assert ctrl._handle_maneuver_key_press("enter", display=":3") is False
-    assert any("maneuver key 'enter' ignored — no commanded flight" in r.getMessage()
+        assert ctrl._handle_maneuver_key_press("up", display=":3") is False
+    assert any("maneuver key 'up' ignored — no commanded flight" in r.getMessage()
                for r in caplog.records)
 
 
@@ -2727,7 +2729,8 @@ def test_the_crown_pin_of_2026_10_09_steers_the_search_end_to_end(monkeypatch, c
     """prioritytarget_direction.png: the pin at +110 deg, below the centre and
     a little left of it. The icon law reads it and flies it."""
     ctrl, messages = _real_priority_pursuit(
-        monkeypatch, caplog, _CropCapture("priority_pin_cloud.png", (852, 748)))
+        monkeypatch, caplog, _CropCapture(
+            "priority_pin_cloud.png", on_new_ring("priority_pin_cloud.png", (852, 748))))
 
     assert "PRIORITY TARGET: pin on the ring at +110 deg (steering to it)" in messages
     flown = [m for m in messages if m.startswith("ICONPTS:") and "rung=icon" in m]
@@ -2982,7 +2985,8 @@ def test_the_operators_frame_flies_at_a_and_not_toward_bs_pin(monkeypatch, caplo
     in the screenshot lies under C's blue pin. A is nearly dead ahead, so the
     aircraft holds its course at it and does not bank toward the pin."""
     ctrl, messages = _real_airsup_pursuit(monkeypatch, caplog, _CropsCapture(
-        ("airsup_marker_reticle.png", (836, 502)), ("airsup_pin_right.png", (1126, 625))))
+        ("airsup_marker_reticle.png", (836, 502)), ("airsup_pin_right.png",
+                                                   on_new_ring("airsup_pin_right.png", (1126, 625)))))
 
     assert any(m.startswith("AIR SUPERIORITY: marker in view at (936,60") for m in messages)
     assert any(m.startswith("AIRSUP: marker=(936,60") and "control=True" in m for m in messages)
@@ -3005,7 +3009,8 @@ def test_a_control_point_of_2026_10_09_is_flown_at_end_to_end(monkeypatch, caplo
 def test_a_red_pin_of_2026_10_09_steers_the_search_end_to_end(monkeypatch, caplog):
     """screenshot_20261009_044324: A's pin at -170 deg, left of the centre."""
     ctrl, messages = _real_airsup_pursuit(
-        monkeypatch, caplog, _CropCapture("airsup_pin_left.png", (728, 536)))
+        monkeypatch, caplog, _CropCapture(
+            "airsup_pin_left.png", on_new_ring("airsup_pin_left.png", (728, 536))))
 
     assert "AIR SUPERIORITY: pin on the ring at -170 deg (steering to it)" in messages
     assert any(m.startswith("ICONPTS:") and "act=bankleft" in m for m in messages)

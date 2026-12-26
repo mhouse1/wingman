@@ -18,6 +18,9 @@ starts wingman again. Any other exit code ends the loop.
 - A round counts once the FSM has reached a battle state and then entered
   `GAME_END_B` or `GAME_LOBBY`. A `GAME_UNKNOWN` mid-round
   ([ADR 195](195-a-battle-with-no-hud-finds-its-way-back.md)) does not end it.
+- `make rounds N` sets the count for one machine, in its untracked
+  `config.local.yaml`, and `make rounds` prints it. A session reads the count at
+  startup, so a running one keeps its own and the loop's next relaunch takes the new one.
 - Live runs only. Replay and capture runs read the shipped config and never cycle.
 - The operator keeps control. Pressing `z` while the cycle's stop is pending
   (that is, on the end screen) cancels it, as it cancels any finish-round stop, and turns the

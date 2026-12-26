@@ -12,8 +12,9 @@ account for added back, smoothed, and multiplied by the range, the miss is 71 px
 and the side the target is going is right 89% of the time. That is good enough
 to show and to turn on, not to fire on.
 
-This module only says where the point is. Nothing flies on it: the chase logs it
-and the HUD draws it. No I/O and no clock: every time is passed in.
+This module only says where the point is: the chase logs it and the HUD draws
+it, and in ADR 247's `lead` rounds the chase steers on it (lead_aim.py). No I/O
+and no clock: every time is passed in.
 """
 
 from __future__ import annotations
@@ -41,6 +42,8 @@ class Projection:
     vx: float           # the target's own motion across the screen, px a second,
     vy: float           # with wingman's turning taken out
     km: float
+    lx: float = 0.0     # the lead in (x, y), px: the point less the marker and
+    ly: float = 0.0     # the offset (ADR 247 cuts and smooths it)
 
     @property
     def speed(self) -> float:
@@ -110,5 +113,5 @@ class TargetProjection:
         self._latest = Projection(
             x=marker[0] + self.offset_px[0] * scale + lx,
             y=marker[1] + self.offset_px[1] * scale + ly,
-            vx=self._v[0], vy=self._v[1], km=float(km))
+            vx=self._v[0], vy=self._v[1], km=float(km), lx=lx, ly=ly)
         return self._latest
