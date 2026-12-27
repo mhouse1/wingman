@@ -401,6 +401,13 @@ class SquadronRanking:
         """The leaderboard is up: the lobby's 45 s ESC waits (ADR 256's errands)."""
         return self.active()
 
+    def holds_ready(self) -> bool:
+        """A party's lobby holds no READY for a reading, and starts none (ADR 267's
+        errands): its rounds are the whole party's."""
+        return False
+
+    due_in_party = holds_unready = holds_ready
+
     def start(self, navigation: Navigation, on_done) -> threading.Thread:
         """Run the navigation on a thread of its own; `on_done(reading, why,
         navigation)` gets its answer. Active first: `holds_play` must not drop for

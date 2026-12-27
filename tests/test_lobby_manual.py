@@ -457,11 +457,12 @@ def test_an_operator_menu_is_no_stall(monkeypatch):
 
 def test_main_wires_lobby_manual_to_every_lobby_action():
     assert "analyzer.set_lobby_manual(ctrl.lobby_manual_active)" in MAIN_SRC
-    assert "lobby_manual=ctrl.lobby_manual_active," in MAIN_SRC     # GAME_WAITING re-click
+    # GAME_WAITING's re-click: `stop` in lobby_errands.build, which asks lobby manual (ADR 270).
+    assert "lobby_manual=errands.leaves_play," in MAIN_SRC
     loop = MAIN_SRC.index("def _lobby_escape_loop(")
     assert MAIN_SRC.index("if ctrl.lobby_manual_active():", loop) < MAIN_SRC.index(
         "ctrl.press_escape(", loop), "the 45 s ESC must check the hold first"
-    errand = MAIN_SRC.index("errands.due()\n")
+    errand = MAIN_SRC.index("errands.due(solo)\n")
     assert MAIN_SRC.index("and not ctrl.lobby_manual_active()):", errand) < MAIN_SRC.index(
         "errands.start_due(", errand)
     safe = MAIN_SRC.index("_safe = (analyzer.game_state == GameState.GAME_LOBBY")

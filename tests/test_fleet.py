@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 
 import pytest
+import yaml
 
 from wingman import fleet
 
@@ -282,6 +283,21 @@ def test_the_snapshot_holds_the_working_tree_and_no_ignored_file(veda):
     assert _git(veda, "show", f"{tree}:wingman/main.py") == "VERSION = 2"
 
 
+def test_the_snapshot_sees_a_second_edit_in_the_same_second(veda):
+    """2026-12-27: a file saved again within the second of the index's last write, at the same size,
+    went to the peers as it was before. git reads such a file again only while the index is no newer
+    than the file, and the copy of the index was."""
+    main, index = veda / "wingman" / "main.py", veda / ".git" / "index"
+    second = int(time.time()) - 60                          # past, so the clock here plays no part
+    _git(veda, "config", "core.trustctime", "false")        # only the times set below count
+    os.utime(main, (second, second))
+    _git(veda, "add", "-A")
+    main.write_text("VERSION = 2\n")
+    for path in (main, index):
+        os.utime(path, (second, second))
+    assert _git(veda, "show", f"{fleet.snapshot_tree(veda)}:wingman/main.py") == "VERSION = 2"
+
+
 def test_the_snapshot_leaves_the_index_and_branch_alone_and_repeats(veda):
     _dirty(veda)
     head, index_before = _git(veda, "rev-parse", "HEAD"), _git(veda, "ls-files", "-s")
@@ -410,7 +426,7 @@ def test_the_pushed_data_goes_to_incoming_and_skips_a_transfer_under_way(tmp_pat
     (apply_cmd,) = fleet.data_apply_commands(peer)
     assert f"--exclude={fleet.RSYNC_PARTIAL_DIR}/" in apply_cmd
     assert f"--exclude={fleet.RSYNC_HOLDING_DIR}/" in apply_cmd
-    assert apply_cmd[-1] == str(peer / "test_screenshots" / "trials")
+    assert apply_cmd[-1] == f"{peer / 'test_screenshots' / 'trials'}/"
 
 
 def test_pushed_data_lands_at_the_same_path_on_the_peer_with_the_real_rsync(tmp_path):
@@ -422,6 +438,13 @@ def test_pushed_data_lands_at_the_same_path_on_the_peer_with_the_real_rsync(tmp_
     (repo / "test_screenshots" / "terrain" / "map" / "height.npz").write_text("h")
     (repo / "test_screenshots" / "trials").mkdir()
     (repo / "test_screenshots" / "trials" / "shares.json").write_text("{}")
+    special = repo / "test_screenshots" / "special_weapon"
+    (special / "glyphs").mkdir(parents=True)
+    (special / "glyphs" / "refuel.png").write_text("g")
+    (special / "live").mkdir()
+    (special / "live" / "capture.png").write_text("this host's own")
+    (repo / "test_screenshots" / "INCOMING.png").write_text("i")
+    (repo / "test_screenshots" / "INVITED.png").write_text("not data a session reads")
     peer = tmp_path / "peer"
     host = fleet.PullHost(name="impulse", address="peer-alias", checkout=str(peer))
     for cmd in fleet.data_push_commands(host, repo, 2000):
@@ -429,10 +452,37 @@ def test_pushed_data_lands_at_the_same_path_on_the_peer_with_the_real_rsync(tmp_
         local = cmd[:e] + cmd[e + 2:-1] + [cmd[-1].split(":", 1)[1]]
         assert subprocess.run(local, capture_output=True).returncode == 0
     copied, ok = fleet.apply_data(peer)
-    assert ok and copied == 2
+    assert ok and copied == 4
+    shots = peer / "test_screenshots"
+    assert (shots / "special_weapon" / "glyphs" / "refuel.png").read_text() == "g"
+    assert (shots / "INCOMING.png").read_text() == "i"
+    assert not (shots / "special_weapon" / "live").exists()
+    assert not (shots / "INVITED.png").exists()
+    assert fleet.apply_data(peer) == (0, True)          # nothing changed, nothing copied
     assert (peer / "test_screenshots" / "terrain" / "map" / "height.npz").read_text() == "h"
     assert (peer / "test_screenshots" / "trials" / "shares.json").read_text() == "{}"
     assert not (peer / "test_screenshots" / "terrain" / "terrain").exists()
+
+
+def _files_named_in(value):
+    """Every test_screenshots/ file in a config, however deep. A folder has no suffix."""
+    if isinstance(value, dict):
+        value = list(value.values())
+    if isinstance(value, list):
+        return {name for item in value for name in _files_named_in(item)}
+    named = isinstance(value, str) and value.startswith("test_screenshots/") and Path(value).suffix
+    return {value} if named else set()
+
+
+def test_every_file_the_config_names_is_sent_to_the_peers():
+    """2026-12-26: both peers had flown without the special weapon's symbols, so they never used
+    one that is known by its symbol, and without the INCOMING picture."""
+    named = _files_named_in(yaml.safe_load((REPO / "wingman" / "config.yaml").read_text()))
+    assert "test_screenshots/INCOMING.png" in named
+    assert "test_screenshots/special_weapon/glyphs/refuel.png" in named
+    sent = [n for n in named if any(n == d or (d.endswith("/") and n.startswith(d))
+                                    for d in fleet.DEPLOY_DATA)]
+    assert sorted(named - set(sent)) == []
 
 
 def test_the_data_copy_into_place_works_with_the_real_rsync(tmp_path):

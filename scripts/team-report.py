@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""How a team's session went, from both seats' run files (ADR 258, Action Item 008).
+"""How a team's session went, from every seat's run files (ADR 258, Action Item 008).
 
     team-report.py report [RUN] [--team T]   the latest team session, or the one RUN is in
     team-report.py backfill [--dry-run]      tag the rounds flown before ADR 258 off their logs
 
-A team session is a chain of the two seats' wingman sessions, each starting within
+A team session is a chain of the seats' wingman sessions, each starting within
 `teams.session_gap_s` of the ones before it ending: ADR 202 ends each seat's session after
 its own rounds, so the seats' sessions rarely line up. The report answers three questions:
 
-1. How did the team do: each round flown together, both seats and the team's total.
+1. How did the team do: each round flown together, every seat and the team's total.
 2. What held each seat back: its tick, OCR and warning-to-flares times, and its deaths.
 3. Is it changing: against earlier team sessions, and each seat against the same account,
    jet and host flown outside a party.
@@ -87,6 +87,7 @@ class Session:
     end: float
     team: "str | None"
     seat: "str | None"
+    seats: int                      # the team's size
     stats: dict
     run: dict
     rounds: "list[Round]" = field(default_factory=list)
@@ -100,7 +101,8 @@ def session_from(data: dict, run: "dict | None", host: str, backfill: dict) -> "
     seat = tr.session_tags(data, backfill, host)
     session = Session(run_id, host, rs.account_of(run_id), start,
                       start + float(data.get("session_duration_s") or 0.0),
-                      seat.get(tr.TEAM), seat.get(tr.SEAT), data, run or {})
+                      seat.get(tr.TEAM), seat.get(tr.SEAT), int(seat.get(tr.SEATS, 2)), data,
+                      run or {})
     for position, m in enumerate(data.get("missions") or []):
         if not isinstance(m.get("start_ts"), (int, float)):
             continue
@@ -149,12 +151,36 @@ def team_sessions(sessions, gap_s: float) -> "list[list[Session]]":
     return chains
 
 
+def seat_name(s: Session) -> str:
+    """The seat in the report's words: a member of a team of three or more has its account
+    beside it (ADR 267)."""
+    return s.seat if s.seat == tr.LEADER or s.seats <= 2 else f"{s.seat} {s.account}"
+
+
+def title(name: str) -> str:
+    return name[0].upper() + name[1:]
+
+
+def listed(items, last: str = "and") -> str:
+    items = list(items)
+    return ", ".join(items[:-1]) + (f" {last} " if len(items) > 1 else "") + items[-1]
+
+
 @dataclass
 class Pairing:
-    """A team session's rounds: those both seats finished together, and the rest with why."""
+    """A team session's rounds: those every seat finished together, the leader's first, and
+    the rest with why."""
 
-    pairs: "list[tuple[Round, Round]]"
+    pairs: "list[tuple[Round, ...]]"
     left_out: "list[tuple[Round, str]]"
+
+    def sides(self) -> "dict[str, list[Round]]":
+        """Each seat's rounds in the pairs, the leader's first."""
+        found: "dict[str, list[Round]]" = {} if self.pairs else {tr.LEADER: [], tr.MEMBER: []}
+        for pair in self.pairs:
+            for r in pair:
+                found.setdefault(seat_name(r.session), []).append(r)
+        return found
 
 
 def clock(ts: float, with_date: bool = False) -> str:
@@ -163,29 +189,42 @@ def clock(ts: float, with_date: bool = False) -> str:
 
 def pair_session(chain: "list[Session]", within_s: float) -> Pairing:
     rounds = [r for s in chain for r in s.rounds]
-    seats = [tr.SeatRound(r, s.team, s.seat, r.party, r.start) for s in chain for r in s.rounds]
-    pairs, left_out, partner_of = [], [], {}
-    for leader, member in tr.pair_rounds(seats, within_s):
-        a, b = leader.key, member.key
-        partner_of[id(a)], partner_of[id(b)] = b, a
-        if a.outcome == b.outcome == FINISHED:
-            pairs.append((a, b))
+    seats = [tr.SeatRound(r, s.team, s.seat, r.party, r.start, s.account, s.seats)
+             for s in chain for r in s.rounds]
+    pairs, left_out, with_it = [], [], {}
+    for together in tr.pair_rounds(seats, within_s):
+        flown = tuple(seat.key for seat in together)
+        with_it.update((id(r), [x for x in flown if x is not r]) for r in flown)
+        if tr.whole(together) and all(r.outcome == FINISHED for r in flown):
+            pairs.append(flown)
     paired = {id(r) for p in pairs for r in p}
     for r in sorted(rounds, key=lambda r: r.start):
         if id(r) not in paired:
-            left_out.append((r, why_left_out(r, partner_of.get(id(r)), chain, within_s)))
+            left_out.append((r, why_left_out(r, with_it.get(id(r), []), chain, within_s)))
     return Pairing(pairs, left_out)
 
 
-def why_left_out(r: Round, partner: "Round | None", chain, within_s: float) -> str:
-    other = OTHER[r.session.seat]
+def other_seats(s: Session, chain) -> "list[str]":
+    """The seats beside `s`'s own; "other member" for one with no session in the chain."""
+    if s.seats <= 2:
+        return [OTHER[s.seat]]
+    found = list(dict.fromkeys(name for x in chain if (name := seat_name(x)) != seat_name(s)))
+    return found + ["other member"] * (s.seats - 1 - len(found))
+
+
+def why_left_out(r: Round, partners: "list[Round]", chain, within_s: float) -> str:
+    """Why `r` is not in a pair; `partners` are the seats' rounds that were found for it."""
     if r.outcome != FINISHED:
         return f"did not reach the end screen (outcome {r.outcome})"
-    if partner is not None:
-        return f"the {other}'s round did not reach the end screen (outcome {partner.outcome})"
+    for partner in partners:
+        if partner.outcome != FINISHED:
+            return (f"the {seat_name(partner.session)}'s round did not reach the end screen "
+                    f"(outcome {partner.outcome})")
     if r.party == tr.SOLO:
         return "flown outside the party: it started from PLAY, not READY"
-    theirs = [s for s in chain if s.seat == other]
+    there = {seat_name(p.session) for p in partners}
+    other = next(name for name in other_seats(r.session, chain) if name not in there)
+    theirs = [s for s in chain if seat_name(s) == other]
     starts = [x for s in theirs for x in s.rounds]
     close = [x for x in starts if abs(x.start - r.start) <= within_s]
     if any(x.party == tr.SOLO for x in close):
@@ -253,18 +292,22 @@ def seat_figures(rounds) -> list:
 def how_the_team_did(p: Pairing) -> "list[str]":
     out = ["## 1. How did the team do?", ""]
     rows = []
-    for n, (a, b) in enumerate(p.pairs, 1):
-        both = a.figures is not None and b.figures is not None
-        rows.append([n, clock(a.start), f"{b.start - a.start:+.1f} s", a.jet or "not read",
-                     a.figures["score"] if a.figures else "not read", kda(a), b.jet or "not read",
-                     b.figures["score"] if b.figures else "not read", kda(b),
-                     a.figures["score"] + b.figures["score"] if both else "–",
-                     "takeover" if a.takeovers or b.takeovers else ""])
+    for n, pair in enumerate(p.pairs, 1):
+        leader, *members = pair
+        cells = [x for r in pair for x in (
+            r.jet or "not read", r.figures["score"] if r.figures else "not read", kda(r))]
+        rows.append([n, clock(leader.start), *(f"{m.start - leader.start:+.1f} s" for m in members),
+                     *cells, sum(r.figures["score"] for r in pair)
+                     if all(r.figures is not None for r in pair) else "–",
+                     "takeover" if any(r.takeovers for r in pair) else ""])
     if not rows:
         return out + ["No round was flown together.", ""]
-    out += table(["#", "Start", "Member's start", "Leader's jet", "Score", "K/D/A",
-                  "Member's jet", "Score", "K/D/A", "Team", "Note"], rows)
-    totals = [(a, a.figures["score"] + b.figures["score"]) for a, b in p.pairs if a.own and b.own]
+    names = [title(name) for name in p.sides()]
+    out += table(["#", "Start", *(f"{name}'s start" for name in names[1:]),
+                  *(head for name in names for head in (f"{name}'s jet", "Score", "K/D/A")),
+                  "Team", "Note"], rows)
+    totals = [(pair[0], sum(r.figures["score"] for r in pair)) for pair in p.pairs
+              if all(r.own for r in pair)]
     groups: "dict[int, list[float]]" = {}
     for a, total in totals:
         groups.setdefault(id(a.session), []).append(float(total))
@@ -275,24 +318,24 @@ def how_the_team_did(p: Pairing) -> "list[str]":
                 f"{statistics.stdev(values):.0f}" if len(values) > 1 else "–", "", "", ""]
     out += ["", *table(["Seat", "Rounds in sessions", "Score", "95% interval", "SD", "Kills",
                         "Deaths", "Assists"],
-                       [["Leader", *seat_figures([a for a, _b in p.pairs])],
-                        ["Member", *seat_figures([b for _a, b in p.pairs])], team_row]), ""]
+                       [*([title(name), *seat_figures(flown)] for name, flown in p.sides().items()),
+                        team_row]), ""]
     return out
 
 
 def missing(p: Pairing) -> "list[str]":
     def count(rounds, test):
         return sum(1 for r in rounds if test(r))
-    leaders, members = [a for a, _b in p.pairs], [b for _a, b in p.pairs]
+    sides = p.sides()
+    unread = listed(f"{count(flown, lambda r: r.figures is None)} ({name})"
+                    for name, flown in sides.items())
+    taken = listed(str(count(flown, lambda r: r.takeovers)) for flown in sides.values())
     out = [f"{len(p.pairs)} rounds paired; {len(p.left_out)} seat rounds not paired. In the pairs, "
-           "left out of the means: "
-           f"unread scores {count(leaders, lambda r: r.figures is None)} (leader) and "
-           f"{count(members, lambda r: r.figures is None)} (member); rounds with a manual takeover "
-           f"{count(leaders, lambda r: r.takeovers)} and {count(members, lambda r: r.takeovers)}.",
+           f"left out of the means: unread scores {unread}; rounds with a manual takeover {taken}.",
            ""]
     if p.left_out:
         out += table(["Not paired", "Seat", "Session", "Score", "Why"],
-                     [[clock(r.start), r.session.seat, r.session.run_id,
+                     [[clock(r.start), seat_name(r.session), r.session.run_id,
                        r.figures["score"] if r.figures else "not read", why]
                       for r, why in p.left_out]) + [""]
     return out
@@ -315,7 +358,7 @@ def what_held_them_back(chain, p: Pairing) -> "list[str]":
         incoming = (s.run.get("ocr_crops") or {}).get("incoming") or {}
         detect = (s.run.get("reaction_segments") or {}).get("detect") or {}
         n = tick.get("n") or 0
-        rows.append([s.seat, s.run_id, s.host, f"{_s(tick, 'median_s')} / {_s(tick, 'p95_s')}",
+        rows.append([seat_name(s), s.run_id, s.host, f"{_s(tick, 'median_s')} / {_s(tick, 'p95_s')}",
                      f"{100 * tick.get('overruns', 0) / n:.0f}%" if n else "–",
                      f"{_s(incoming, 'p50')} / {_s(incoming, 'p95')}", _s(detect, "p50"),
                      f"{_s(reaction, 'p50')} / {_s(reaction, 'p95')}", reaction.get("n", "–")])
@@ -327,7 +370,7 @@ def what_held_them_back(chain, p: Pairing) -> "list[str]":
             "are the deaths with missiles still aboard, by ADR 143's cause; *no card* is a death "
             "the kill card named nobody for, mostly a crash.", ""]
     rows = []
-    for seat, rounds in ((tr.LEADER, [a for a, _b in p.pairs]), (tr.MEMBER, [b for _a, b in p.pairs])):
+    for seat, rounds in p.sides().items():
         own = [r for r in rounds if r.own]
         if own:
             rows.append([seat, *death_figures(own)])
@@ -383,25 +426,26 @@ def compared(name: str, now, then, other: str) -> list:
 def is_it_changing(p: Pairing, earlier: "list[Pairing]", sessions) -> "list[str]":
     out = ["## 3. Is it changing?", ""]
     history = [*earlier, p]
+    seats = list(p.sides())
     rows = []
     for q in history:
         if not q.pairs:
             continue
         cells = []
-        for side in (0, 1):
-            own = [pair[side] for pair in q.pairs if pair[side].own]
+        for seat in seats:
+            own = [r for r in q.sides().get(seat, []) if r.own]
             jets = ", ".join(name for name, _r in jets_of(own)) or "no jet read"
             cells += [f"{statistics.mean(score_of(r) for r in own):.0f}" if own else "–", jets]
         rows.append([clock(q.pairs[0][0].start, True), len(q.pairs), *cells])
     out += ["Every session of this team on file with a round flown together:", "",
-            *table(["First round", "Pairs", "Leader", "Leader's jets", "Member", "Member's jets"],
-                   rows), ""]
+            *table(["First round", "Pairs", *(head for seat in seats for head in (
+                title(seat), f"{title(seat)}'s jets"))], rows), ""]
     rows, unknown = [], 0
     in_a_pair = {id(r) for q in history for pair in q.pairs for r in pair}
-    for side, seat in enumerate((tr.LEADER, tr.MEMBER)):
-        for jet, now in jets_of([pair[side] for pair in p.pairs if pair[side].own]):
-            before = [pair[side] for q in earlier for pair in q.pairs
-                      if pair[side].own and pair[side].jet and same_jet(pair[side].jet, jet)]
+    for seat, flown in p.sides().items():
+        for jet, now in jets_of([r for r in flown if r.own]):
+            before = [r for q in earlier for r in q.sides().get(seat, [])
+                      if r.own and r.jet and same_jet(r.jet, jet)]
             home = now[0].session
             alone = [r for s in sessions if (s.account, s.host) == (home.account, home.host)
                      for r in s.rounds if r.own and r.jet and same_jet(r.jet, jet)
@@ -454,14 +498,15 @@ def tied_together(p: Pairing) -> "list[str]":
     """What differs between the seats, so that their gap is not read as the seat's."""
     if not p.pairs:
         return []
-    a, b = [x for x, _y in p.pairs], [y for _x, y in p.pairs]
-    differ = [name for name, value in (
-        ("host", lambda r: r.session.host), ("account", lambda r: r.session.account),
-        ("jet", lambda r: r.jet)) if {value(r) for r in a}.isdisjoint({value(r) for r in b})]
+    differ = []
+    for name, value in (("host", lambda r: r.session.host),
+                        ("account", lambda r: r.session.account), ("jet", lambda r: r.jet)):
+        theirs = [{value(r) for r in flown} for flown in p.sides().values()]
+        if sum(map(len, theirs)) == len(set().union(*theirs)):      # no two seats share one
+            differ.append(name)
     if not differ:
         return []
-    listed = ", ".join(differ[:-1]) + (" and " if len(differ) > 1 else "") + differ[-1]
-    return [f"The seats never shared a {listed.replace(' and ', ' or ')}, so the gap between them "
+    return [f"The seats never shared a {listed(differ, 'or')}, so the gap between them "
             "cannot be put down to the seat, or to any one of these.", ""]
 
 

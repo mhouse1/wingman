@@ -8,11 +8,11 @@
     "files": 2000
   },
   "functions": {
-    "main.py:main": 1257,
+    "main.py:main": 1255,
     "controller.py:Controller.pursue_and_engage": 948,
     "controller.py:Controller.pursue_and_engage._run": 915,
     "controller.py:Controller.__init__": 596,
-    "analyzer.py:GameStateAnalyzer._run_game_lobby_quick_scan": 436,
+    "analyzer.py:GameStateAnalyzer._run_game_lobby_quick_scan": 426,
     "controller.py:Controller._run_climb_hold": 370,
     "analyzer.py:GameStateAnalyzer.__init__": 336,
     "hotkeys.py:register_hotkeys": 250,
@@ -62,7 +62,7 @@
     "tick_handlers.py:BehaviorTreeHandler": 833,
     "hud.py:HudRenderer": 762,
     "terrain_service.py:TerrainService": 437,
-    "mission_stats.py:MissionStatsTracker": 415,
+    "mission_stats.py:MissionStatsTracker": 419,
     "replay.py:LivePathCaptureEngine": 414,
     "tick_handlers.py:AmmoEventsHandler": 382,
     "performance.py:PerformanceTracker": 368,
@@ -70,9 +70,9 @@
   },
   "complexity": {
     "controller.py:Controller.pursue_and_engage._run": 367,
-    "main.py:main": 230,
+    "main.py:main": 226,
     "controller.py:Controller._run_climb_hold": 148,
-    "analyzer.py:GameStateAnalyzer._run_game_lobby_quick_scan": 146,
+    "analyzer.py:GameStateAnalyzer._run_game_lobby_quick_scan": 145,
     "performance.py:PerformanceTracker._emit_comparison": 76,
     "tick_handlers.py:BehaviorTreeHandler.tick": 76,
     "analyzer.py:GameStateAnalyzer._run_ocr_in_background": 67,
@@ -116,5 +116,7 @@
     "analyzer.py": 3711,
     "tick_handlers.py": 2412
   },
-  "raised": {}
+  "raised": {
+    "classes/mission_stats.py:MissionStatsTracker": "2026-12-27: each round keeps the game's own frame rate; the logic is in game_stats.note_match, these are its entry point and its field"
+  }
 }

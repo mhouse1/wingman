@@ -205,6 +205,16 @@ CREATE TABLE IF NOT EXISTS session_cards (
 );
 CREATE INDEX IF NOT EXISTS session_cards_started_at ON session_cards (started_at);
 
+-- acct4's pilot is Dan, not mobius4 (operator, 2026-12-26). The ingest renames what it still
+-- has a stats file for; this renames the rounds rebuilt from logs that are gone.
+UPDATE rounds SET tags = jsonb_set(tags, '{account}', '"dan"') WHERE tags->>'account' = 'mobius4';
+UPDATE squadron_rankings SET tags = jsonb_set(tags, '{account}', '"dan"')
+    WHERE tags->>'account' = 'mobius4';
+UPDATE resource_sessions SET tags = jsonb_set(tags, '{account}', '"dan"')
+    WHERE tags->>'account' = 'mobius4';
+UPDATE run_timings SET tags = jsonb_set(tags, '{account}', '"dan"')
+    WHERE tags->>'account' = 'mobius4';
+
 -- ADR 255: each round's score against its airframe (the account and the jet), in points
 -- of VEDA's average airframe, so hosts compare whatever jets they drew. VEDA's rounds set
 -- every expectation: an airframe's mean is pulled toward its jet's with the weight of 16
@@ -238,18 +248,22 @@ SELECT f.host, f.run_id, f.mission_index, f.ended_at, f.account, f.jet, f.tags, 
 FROM flown f
 JOIN airframe_expected a USING (account, jet);
 
--- ADR 258: the round a team's two seats flew together, named after the leader's row
--- (`run_id:mission_index`), the same on both rows. NULL: no partner's round. The team, the
--- seat and the party are tags (`team`, `seat`, `party`), which the tags box filters by.
+-- ADR 258: the round a team's seats flew together, named after the leader's row
+-- (`run_id:mission_index`), the same on every seat's row. NULL: a seat's round is missing. The
+-- team, the seat and the party are tags (`team`, `seat`, `party`), which the tags box filters
+-- by; `seats` is the team's size when that is more than two (ADR 267).
 ALTER TABLE rounds ADD COLUMN IF NOT EXISTS pair text;
 CREATE INDEX IF NOT EXISTS rounds_pair ON rounds (pair) WHERE pair IS NOT NULL;
 
--- ADR 259: one row per round a team's two seats flew together, for the team panels and the
--- standings below. `team_score` is both seats' scores, NULL when either went unread or was
--- taken over by hand. `adjusted` is ADR 255's jet-adjusted score with one difference: a
--- round a team flew together sets no expectation, because a jet flown only in a team would
--- be measured against that team's own rounds and its lead would vanish. It is NULL unless
--- VEDA flew both seats' jets for 5 rounds or more outside a team (the baselines).
+-- ADR 259: one row per round a team's seats flew together, for the team panels and the
+-- standings below. `team_score` is every seat's score added up, NULL when one went unread or
+-- was taken over by hand. A team of three or more (ADR 267) has its members in one: their
+-- mean score, their jets, the tags they share and the smaller baseline; `seats` is its size.
+-- A later column goes last: CREATE OR REPLACE VIEW takes a new one nowhere else.
+-- `adjusted` is ADR 255's jet-adjusted score with one difference: a round a team flew
+-- together sets no expectation, because a jet flown only in a team would be measured against
+-- that team's own rounds and its lead would vanish. It is NULL unless VEDA flew every seat's
+-- jet for 5 rounds or more outside a team (the baselines).
 CREATE OR REPLACE VIEW team_rounds AS
 WITH veda AS (
     SELECT a.account, a.jet, a.score
@@ -282,18 +296,44 @@ WITH veda AS (
     LEFT JOIN jet_expected j ON j.jet = n.jet
     LEFT JOIN airframe a ON a.jet = n.jet AND a.account = coalesce(r.tags->>'account', '')
     WHERE r.pair IS NOT NULL
+), members AS (
+    SELECT pair, count(*) AS flown,
+           CASE WHEN count(jet) = count(*)
+                THEN string_agg(jet, ' and ' ORDER BY tags->>'account') END AS jet,
+           min(baseline) AS baseline,
+           CASE WHEN count(score) = count(*) THEN round(avg(score))::integer END AS mean_score,
+           CASE WHEN count(score) = count(*) THEN sum(score)::integer END AS score,
+           CASE WHEN count(kills) = count(*) THEN sum(kills)::integer END AS kills,
+           CASE WHEN count(deaths) = count(*) THEN sum(deaths)::integer END AS deaths,
+           CASE WHEN count(assists) = count(*) THEN sum(assists)::integer END AS assists,
+           CASE WHEN count(adjusted) = count(*) THEN sum(adjusted) END AS adjusted
+    FROM seats
+    WHERE tags->>'seat' = 'member'
+    GROUP BY pair
+), shared_tags AS (
+    SELECT pair, jsonb_object_agg(key, value) AS tags
+    FROM (SELECT s.pair, t.key, t.value
+          FROM seats s
+          JOIN members m USING (pair)
+          CROSS JOIN LATERAL jsonb_each(s.tags) t
+          WHERE s.tags->>'seat' = 'member'
+          GROUP BY s.pair, t.key, t.value, m.flown
+          HAVING count(*) = m.flown) every_member
+    GROUP BY pair
 )
 SELECT l.pair, l.tags->>'team' AS team, l.run_id AS session, l.started_at, l.ended_at,
-       l.tags AS leader_tags, m.tags AS member_tags,
+       l.tags AS leader_tags, t.tags AS member_tags,
        l.jet AS leader_jet, m.jet AS member_jet,
        l.baseline AS leader_baseline, m.baseline AS member_baseline,
-       l.score AS leader_score, m.score AS member_score,
+       l.score AS leader_score, m.mean_score AS member_score,
        l.score + m.score AS team_score,
        l.kills + m.kills AS kills, l.deaths + m.deaths AS deaths,
        l.assists + m.assists AS assists,
-       l.adjusted + m.adjusted AS adjusted
+       l.adjusted + m.adjusted AS adjusted,
+       (m.flown + 1)::integer AS seats
 FROM seats l
-JOIN seats m ON m.pair = l.pair AND m.tags->>'seat' = 'member'
+JOIN members m USING (pair)
+JOIN shared_tags t USING (pair)
 WHERE l.tags->>'seat' = 'leader';
 
 -- ADR 259: how each team stands over every round on record, worked out by
@@ -305,23 +345,27 @@ CREATE TABLE IF NOT EXISTS team_standings (
     rounds           integer NOT NULL,   -- flown together, read and with no takeover
     left_out         integer NOT NULL,   -- flown together, unread or taken over
     sessions         integer NOT NULL,   -- the leader's sessions those rounds are from
-    score            real,               -- both seats' score a round; NULL: no round yet
+    score            real,               -- every seat's score a round; NULL: no round yet
     score_low        real,               -- NULL: a single session has no interval
     score_high       real,
     score_firm       boolean NOT NULL,
     score_verdict    text    NOT NULL,
     leader           real,
-    member           real,
-    kills            real,               -- both seats', a round
+    member           real,               -- a member's, a round
+    kills            real,               -- every seat's, a round
     deaths           real,
     assists          real,
-    adjusted         real,               -- NULL: no round with a baseline for both jets
+    adjusted         real,               -- NULL: no round with a baseline for every jet
     adjusted_low     real,
     adjusted_high    real,
     adjusted_firm    boolean NOT NULL,
     adjusted_verdict text    NOT NULL,
-    jets             text    NOT NULL    -- the leader's and the member's, most flown first
+    jets             text    NOT NULL    -- the leader's and the members', most flown first
 );
+-- ADR 267: the team's size, and its score a round for each seat, which the order and the
+-- verdicts go by: a team of three adds up three scores.
+ALTER TABLE team_standings ADD COLUMN IF NOT EXISTS seats integer NOT NULL DEFAULT 2;
+ALTER TABLE team_standings ADD COLUMN IF NOT EXISTS seat_score real;
 
 -- ADR 265: what went wrong in each round. NULL: not recorded for it, which is not zero.
 -- A crash is a death the kill card named nobody for. A slow spell is one under 300 KPH
@@ -330,6 +374,10 @@ ALTER TABLE rounds ADD COLUMN IF NOT EXISTS crashes integer;
 ALTER TABLE rounds ADD COLUMN IF NOT EXISTS slow_spells integer;
 ALTER TABLE rounds ADD COLUMN IF NOT EXISTS slow_s real;
 ALTER TABLE rounds ADD COLUMN IF NOT EXISTS arena_exits integer;
+
+-- Operator, 2026-12-27: the match's mean frame rate, the game's own figure (Research 017), for
+-- every machine. NULL: it was not read for this round.
+ALTER TABLE rounds ADD COLUMN IF NOT EXISTS avg_fps real;
 
 -- ADR 265: each host's last 3 days of rounds against the 14 before, a row a figure, worked
 -- out by scripts/round-scores.py on each load as team_standings is, and replaced each time.

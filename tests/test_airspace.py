@@ -673,7 +673,7 @@ def test_a_cache_written_before_rearms_carried_manual_still_loads():
 
 def _r_recipe() -> str:
     lines = Path("Makefile").read_text().splitlines()
-    start = next(i for i, line in enumerate(lines) if line.startswith("r: "))
+    start = next(i for i, line in enumerate(lines) if line == "r:")
     body = []
     for line in lines[start + 1:]:
         if not line.startswith("\t"):

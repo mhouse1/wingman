@@ -40,6 +40,17 @@ _REPO = Path(__file__).resolve().parent.parent
 _REAL_CONFIG_PATH = _REPO / "wingman" / "config.yaml"
 _SCREENSHOT_DIR = _REPO / "test_screenshots" / "integration_test"
 
+# The weapon panel where these pictures show it. A game update on 2026-11-18 redrew
+# the panel and the shipped crops moved with it (FR-012), but the pictures are from
+# September 2026: there the shipped crops hold no count, and missiles_empty never fired.
+# The panel the game draws now is read by tests/test_weapon_panel_ocr.py.
+# Delete this once the battle pictures are retaken (job aid 009).
+_PANEL_CROPS_IN_THESE_PICTURES = {
+    "AMMO_FLARES": [[0.7965, 0.9044], [0.8028, 0.9156]],
+    "AMMO_MISSILE": [[0.9639, 0.93], [0.9736, 0.9489]],
+    "WEAPON_NAME": [[0.8125, 0.8983], [0.9974, 0.9217]],
+}
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -87,6 +98,9 @@ def _build_test_config(tmp_path: Path) -> Path:
     # display, which this in-process test has no use for. A run that raised
     # inside main() used to leave that window open after the suite.
     cfg.setdefault("hud", {})["enabled"] = False
+
+    for name, coords in _PANEL_CROPS_IN_THESE_PICTURES.items():
+        cfg["crops"][name]["coords"] = coords
 
     out = tmp_path / "test_config.yaml"
     out.write_text(
@@ -261,12 +275,27 @@ class FakePerformanceTracker:
     def __init__(self, *_args, **_kwargs):
         self.ocr_crops: dict[str, int] = {}  # crop_name → scan count
         self.reaction_count: int = 0
+        self.run_id = "replay_path1_path2"   # names the stats file in tests/test-output
+        self.alarms: list[dict] = []         # ADR 262: main hands it to the lobby errands
 
     def record_ocr_crop(self, crop_name: str, _seconds: float) -> None:
         self.ocr_crops[crop_name] = self.ocr_crops.get(crop_name, 0) + 1
 
     def record_reaction(self, _seconds: float) -> None:
         self.reaction_count += 1
+
+    def record_reaction_segments(self, capture_to_pass: float, detect: float,
+                                 dispatch: float) -> None:
+        pass
+
+    def record_tick(self, seconds: float, interval_s: float) -> None:
+        pass
+
+    def set_host_context(self, **fields) -> None:
+        pass
+
+    def snapshot_since(self, offsets: "dict | None") -> tuple:
+        return {}, offsets or {}
 
     def on_enter_game_lobby(self) -> None:
         pass
@@ -315,6 +344,15 @@ class FakeController:
     def close_all_requested(self) -> bool:
         return False  # no operator, so never a second Backspace (ADR 099)
 
+    def lobby_manual_active(self) -> bool:
+        return False  # no operator holds the lobby (SAF-001.5)
+
+    def note_round_state(self, new_state) -> None:
+        pass  # no operator holds the round (SAF-001.4)
+
+    def manual_held_for_round(self) -> bool:
+        return False  # as above
+
     # --- Missiles-empty strategy (HLDD 015) ---
     # Shipped config enables pursuit mode, but this stub models the eject
     # strategy: fire_eject() asks here which one to start, and both run inside
@@ -333,6 +371,28 @@ class FakeController:
         # Unreachable while pursuit_mode_enabled() is False; mirrors
         # eject_and_dive so a future caller still drives the FSM the same way.
         self.eject_and_dive(on_complete=on_complete)
+
+    # --- A round's start (tick_handlers._ROUND_START_DRAWS) ---
+    # Each trial draws its arm for the round here; the stub flies none of them.
+    def _no_draw(self) -> None:
+        pass
+
+    agreement_trial_new_round = closing_brake_new_round = flare_roll_new_round = _no_draw
+    golden_follow_new_round = gun_aim_new_round = lead_aim_new_round = _no_draw
+    point_run_new_round = pullout_rock_new_round = pursuit_hold_new_round = _no_draw
+    start_climb_new_round = turn_brake_new_round = _no_draw
+
+    # --- The jet on record: none, as after a lobby whose jet was not read ---
+    _jet_profiles: dict = {}
+
+    def _jet_on_record(self) -> "str | None":
+        return None
+
+    def special_weapon_profile(self) -> "dict | None":
+        return None
+
+    def auxiliary_feature_profile(self) -> "dict | None":
+        return None
 
     # --- Per-tick telemetry hooks (tick_handlers.py) ---
     # The real controller turns these into held keys; the stub has none.

@@ -4,65 +4,96 @@ from pathlib import Path
 import subprocess
 import time
 
+from wingman import machine_state
+
 
 ROOT = Path(__file__).resolve().parents[1]
 LAUNCHER = ROOT / "scripts" / "wingman-desktop-launcher.sh"
+TARGETS = (*machine_state.TARGETS, *machine_state.TEAM_TARGETS)
 
 
-def test_desktop_entries_launch_without_a_terminal():
-    for target in ("r", "r1", "r2", "r3", "r4"):
-        app_id = f"org.wingman.Wingman{target.upper()}"
-        entry = ROOT / "examples" / "linux" / f"{app_id}.desktop"
-        values = {
-            line.split("=", 1)[0]: line.split("=", 1)[1]
-            for line in entry.read_text().splitlines()
-            if "=" in line
-        }
-        assert values["Terminal"] == "false"
-        assert values["Exec"].endswith(f" {target}")
+REPLACED = [f"org.wingman.Wingman{t.capitalize()}"                        # ADR 244's icons
+            for t in (*machine_state.TARGETS, "alpha", "bravo", "charlie", "delta")]
+LAUNCHER_ID = "org.wingman.Launcher"
 
 
-def test_reinstall_lets_gnome_shell_drop_the_old_entries(tmp_path):
-    """GNOME Shell keeps an app whose name, Exec, comment and icon are unchanged,
-    so a Terminal= change alone never reached the dash (ADR 244). The installer
-    removes the old entries and waits before writing the new ones."""
-    data_home = tmp_path / "data"
-    applications = data_home / "applications"
-    applications.mkdir(parents=True)
-    for target in ("r", "r1", "r2", "r3", "r4"):
-        (applications / f"org.wingman.Wingman{target.upper()}.desktop").write_text(
-            "[Desktop Entry]\nType=Application\nName=old\nExec=old\nTerminal=true\n"
-        )
+def test_the_one_entry_opens_the_window_and_its_menu_starts_each_team():
+    text = (ROOT / "examples" / "linux" / f"{LAUNCHER_ID}.desktop").read_text()
+    assert "Terminal=false" in text.splitlines()
+    assert "Exec=wingman-launcher.sh\n" in text
+    teams = machine_state.TEAM_TARGETS
+    assert f"Actions={';'.join(teams)};" in text.splitlines()
+    for team in teams:
+        assert f"[Desktop Action {team}]" in text and f"--start {team}\n" in text
+    shipped = {f.stem for d in ("linux", "icon") for f in (ROOT / "examples" / d).iterdir()}
+    assert not shipped & set(REPLACED)
 
+
+def _install(tmp_path, *args):
+    """The installer on a home folder of its own. `gsettings` is a stand-in: the real one would
+    edit the pins of whoever runs the tests."""
     bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    sleep = bin_dir / "sleep"
-    sleep.write_text(
-        "#!/usr/bin/env bash\n"
-        'ls "$WINGMAN_TEST_APPLICATIONS" > "$WINGMAN_TEST_SLEEP_LOG"\n'
-    )
-    sleep.chmod(0o755)
-    env = os.environ.copy()
-    env.update(
-        HOME=str(tmp_path),
-        XDG_DATA_HOME=str(data_home),
-        XDG_DESKTOP_DIR=str(tmp_path / "Desktop"),
-        PATH=f"{bin_dir}:{env['PATH']}",
-        WINGMAN_TEST_APPLICATIONS=str(applications),
-        WINGMAN_TEST_SLEEP_LOG=str(tmp_path / "sleep.log"),
-    )
-
-    result = subprocess.run(
-        [ROOT / "scripts" / "install-launchers.sh", "install"],
-        env=env, capture_output=True, text=True, check=False,
-    )
+    bin_dir.mkdir(exist_ok=True)
+    pins = tmp_path / "pins"
+    tools = {
+        "sleep": 'ls "$WINGMAN_TEST_APPLICATIONS" > "$WINGMAN_TEST_SLEEP_LOG"\n',
+        "gsettings": 'case $1 in list-keys) echo favorite-apps;; get) cat "$WINGMAN_TEST_PINS";;\n'
+                     ' set) printf "%s\\n" "$4" > "$WINGMAN_TEST_PINS";; esac\n',
+        "gio": "exit 0\n",
+    }
+    for name, body in tools.items():
+        (bin_dir / name).write_text("#!/usr/bin/env bash\n" + body)
+        (bin_dir / name).chmod(0o755)
+    env = {**os.environ, "HOME": str(tmp_path), "XDG_DATA_HOME": str(tmp_path / "data"),
+           "XDG_DESKTOP_DIR": str(tmp_path / "Desktop"),
+           "PATH": f"{bin_dir}:{os.environ['PATH']}", "WINGMAN_TEST_PINS": str(pins),
+           "WINGMAN_TEST_APPLICATIONS": str(tmp_path / "data" / "applications"),
+           "WINGMAN_TEST_SLEEP_LOG": str(tmp_path / "sleep.log")}
+    result = subprocess.run([ROOT / "scripts" / "install-launchers.sh", *args], env=env,
+                            capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
+    return pins.read_text().strip()
 
-    during_wait = (tmp_path / "sleep.log").read_text().split()
-    assert not [name for name in during_wait if name.startswith("org.wingman.")]
-    for target in ("r", "r1", "r2", "r3", "r4"):
-        entry = applications / f"org.wingman.Wingman{target.upper()}.desktop"
-        assert "Terminal=false" in entry.read_text().splitlines()
+
+def _old_icons(tmp_path):
+    for folder in ("data/applications", "Desktop", "data/icons/hicolor/scalable/apps"):
+        (tmp_path / folder).mkdir(parents=True)
+        for name in REPLACED:
+            suffix = "svg" if "icons" in folder else "desktop"
+            (tmp_path / folder / f"{name}.{suffix}").write_text("[Desktop Entry]\nName=old\n")
+    pins = ["code.desktop", *(f"{n}.desktop" for n in REPLACED), "trial.desktop"]
+    (tmp_path / "pins").write_text(str(pins) + "\n")
+
+
+def test_the_installer_puts_one_icon_in_place_of_the_nine(tmp_path):
+    _old_icons(tmp_path)
+    pins = _install(tmp_path, "install", "--desktop", "--pin")
+    assert pins == f"['code.desktop', 'trial.desktop', '{LAUNCHER_ID}.desktop']"
+    left = {f.stem for f in tmp_path.rglob("org.wingman.*")}
+    assert left == {LAUNCHER_ID}
+    entry = tmp_path / "data" / "applications" / f"{LAUNCHER_ID}.desktop"
+    script = ROOT / "scripts" / "wingman-launcher.sh"
+    commands = [ln for ln in entry.read_text().splitlines() if ln.startswith("Exec=")]
+    assert commands == [f"Exec={script}", *(f"Exec={script} --start {t}"
+                                            for t in machine_state.TEAM_TARGETS)]
+    assert (tmp_path / "Desktop" / entry.name).read_text() == entry.read_text()
+
+
+def test_a_reinstall_lets_gnome_shell_drop_the_old_entry_first(tmp_path):
+    """GNOME Shell keeps an app whose name, Exec, comment and icon are unchanged, so the
+    installer removes the entry and waits before it writes the new one (ADR 244 D2)."""
+    (tmp_path / "pins").write_text("@as []\n")
+    _install(tmp_path, "install")
+    assert not (tmp_path / "sleep.log").exists()              # nothing to wait for the first time
+    _install(tmp_path, "install")
+    assert LAUNCHER_ID not in (tmp_path / "sleep.log").read_text()
+
+
+def test_uninstall_leaves_nothing_of_either(tmp_path):
+    _old_icons(tmp_path)
+    _install(tmp_path, "install", "--desktop", "--pin")
+    assert _install(tmp_path, "uninstall") == "['code.desktop', 'trial.desktop']"
+    assert not list(tmp_path.rglob("org.wingman.*"))
 
 
 def _environment(tmp_path, *, block=False):
@@ -93,12 +124,12 @@ def _environment(tmp_path, *, block=False):
 def test_launcher_forwards_each_make_target(tmp_path):
     env = _environment(tmp_path)
 
-    for target in ("r", "r1", "r2", "r3", "r4"):
+    for target in TARGETS:
         result = subprocess.run([LAUNCHER, target], env=env, check=False)
         assert result.returncode == 0
 
     calls = [json.loads(line) for line in (tmp_path / "make.log").read_text().splitlines()]
-    assert calls == [["-C", str(ROOT), target] for target in ("r", "r1", "r2", "r3", "r4")]
+    assert calls == [["-C", str(ROOT), target] for target in TARGETS]
 
 
 def test_launcher_refuses_a_second_instance(tmp_path):

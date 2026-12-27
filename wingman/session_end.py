@@ -31,7 +31,7 @@ from dataclasses import dataclass, replace
 
 from . import session_cycle, shutdown
 from .config_schema import schema_default
-from .game_shutdown import close_game, close_nested_display, find_game_pids
+from .game_shutdown import GamePresenceWatch, close_game, close_nested_display, find_game_pids
 from .keybindings import FINISH_ROUND_THEN_EXIT
 from .score_ingest import ingest_scores
 
@@ -65,6 +65,7 @@ class EndReason:
 # The operator's stops. 'z' closes everything (ADR 094); Backspace leaves the game
 # up for them to fly until a second press (ADR 099); a signal or Ctrl-C leaves all up.
 FINISH_ROUND = EndReason("finish_round", GAME)
+STOP_NOW = EndReason("stop_now", GAME)
 STANDBY = EndReason("standby", NOTHING)
 EXIT_REQUESTED = EndReason("exit_requested", NOTHING)
 INTERRUPTED = EndReason("interrupted", NOTHING)
@@ -84,7 +85,7 @@ EJECT_STUCK = EndReason("eject_stuck", NOTHING)             # Anomaly 003, --rec
 REPLAY_FINISHED = EndReason("replay_finished", NOTHING)
 CAPTURE_FINISHED = EndReason("capture_finished", NOTHING)
 
-REASONS = (FINISH_ROUND, STANDBY, EXIT_REQUESTED, INTERRUPTED, SESSION_CYCLE, UPDATE_RELOAD,
+REASONS = (FINISH_ROUND, STOP_NOW, STANDBY, EXIT_REQUESTED, INTERRUPTED, SESSION_CYCLE, UPDATE_RELOAD,
            GAME_GONE, UPDATE_REQUIRED, LIVENESS_GUARD, MEMORY_GUARD, STARTUP_STALL, CRASH,
            EJECT_STUCK, REPLAY_FINISHED, CAPTURE_FINISHED)
 
@@ -142,6 +143,17 @@ class Ending:
             logger.warning("\033[93m🔁 %s\033[0m", self.line())
         else:
             logger.error("%s", self.line())
+
+
+def prepare_session(cfg, *, live: bool):
+    """Build the cycle and game watcher that carry a session through shutdown."""
+    cycle = session_cycle.SessionCycle.from_config(cfg.get("session_cycle"), live=live)
+    if cycle.enabled:
+        logger.info("SESSION CYCLE: stopping after %d rounds, then relaunching in "
+                    "%.0f s (ADR 202)", cycle.rounds, cycle.wait_s)
+    game_watch = GamePresenceWatch(process_name=(cfg.get("resource_monitor") or {}).get(
+        "game_process_name", "Metalstorm.exe"))
+    return cycle, game_watch
 
 
 # --- the limit on recoveries -------------------------------------------------
@@ -291,22 +303,28 @@ class SessionCloser:
 
 
 def carry_out(ending: Ending, closer: SessionCloser, *, cycle, ctrl, game_watch,
-              exit_requested) -> bool:
+              exit_requested, session_control=None) -> bool:
     """Close what the ending closes. True when the process should exit for a relaunch.
 
     Runs after every other shutdown step: a close that hangs or fails must not cost
     the session's records (ADR 094).
     """
-    if ending.standby:
-        stand_by(closer, ctrl=ctrl, game_watch=game_watch)
-        return False
-    if ending.closes == GAME:
-        closer.close_session()
-    elif ending.closes == DISPLAY:
-        # An empty server is the black window the operator reported (ADR 105).
-        logger.info("Game gone: closing the nested display it was hosted on")
-        closer.close_display()
-    return ending.relaunch and wait_for_relaunch(cycle, exit_requested)
+    if session_control is not None:
+        session_control.prepare_relaunch_wait(ending.relaunch)
+    try:
+        if ending.standby:
+            stand_by(closer, ctrl=ctrl, game_watch=game_watch)
+            return False
+        if ending.closes == GAME:
+            closer.close_session()
+        elif ending.closes == DISPLAY:
+            # An empty server is the black window the operator reported (ADR 105).
+            logger.info("Game gone: closing the nested display it was hosted on")
+            closer.close_display()
+        return ending.relaunch and wait_for_relaunch(cycle, exit_requested)
+    finally:
+        if session_control is not None:
+            session_control.stop()
 
 
 def wait_for_relaunch(cycle, exit_requested) -> bool:

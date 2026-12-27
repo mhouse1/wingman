@@ -2,10 +2,18 @@
 
 ## Requirements
 
-- Windows 10/11
+- Ubuntu 24.04 or later, or Windows 10/11
 - Python `>=3.10`
 - Game running in a predictable display layout
 - Astral `uv` package manager (recommended)
+
+---
+
+## Quick Start (Linux)
+
+[Job Aid 015](015-provision-a-wingman-machine.md) takes a machine from a fresh Ubuntu install to its
+first round, and from there into the fleet and a team.
+[Job Aid 010](010-run-metalstorm-on-linux.md) has the game's own setup and troubleshooting.
 
 ---
 
@@ -26,7 +34,7 @@ uv sync --all-groups
 3. Launch Wingman:
 
 ```bash
-make run
+make r
 ```
 
 Or if you need debug logging:

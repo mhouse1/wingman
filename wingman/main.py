@@ -74,7 +74,7 @@ from .focus_guard import FocusGuard, config_for_display
 from .host_mode import log_host_mode
 from .keybindings import FINISH_ROUND_THEN_EXIT
 from . import session_cycle
-from .game_shutdown import GamePresenceWatch
+from . import session_control                 # Design 024, Phase 2
 from .wing_sweep import WingSweepHandler
 from .tick_handlers import (
     AmmoEventsHandler,
@@ -143,7 +143,7 @@ def _terrain_service_config(cfg, repo_root=Path(".")):
     return service_cfg
 
 
-def _record_machine_card(cfg, tracker, overlay, nested_size) -> None:
+def _record_machine_card(cfg, tracker, overlay, nested_size) -> "str | None":
     """Design 023: the machine card, in the run file in full and in the log by its hash only.
     Log lines get quoted into tracked documents, and the card describes the operator's
     machine."""
@@ -157,8 +157,19 @@ def _record_machine_card(cfg, tracker, overlay, nested_size) -> None:
             ocr_device=machine_card.ocr_device(cfg))
         tracker.set_host_context(**{k: v for k, v in card.items() if k != "hostname"})
         logger.info(machine_card.log_line(card))
+        return card.get("tree")
     except Exception as e:
         logger.debug("Design 023: machine card unavailable: %s", e)
+        return None
+
+
+def _start_session_control(live_run, cfg, overlay, nested_display, nested_size, cycle, ctrl,
+                           analyzer, tracker, exit_requested):
+    tree_hash = (_record_machine_card(cfg, tracker, overlay,
+                                      nested_display and nested_size) if live_run else None)
+    return session_control.start_live_session(
+        live_run=live_run, cycle=cycle, ctrl=ctrl, analyzer=analyzer, tracker=tracker,
+        exit_requested=exit_requested, tree_hash=tree_hash)
 
 
 def _learned_share(section, tag: str, share: float) -> float:
@@ -1702,12 +1713,13 @@ def main():
                 if ready and ctrl.finish_round_requested():
                     logger.info("🏁 FINISH ROUND: INVITED accepted but exit is "
                                 "pending — not clicking %s", ready)
-                elif ready == "PLAY":
+                elif ready == "PLAY" or errands.holds(ready):
                     # The frame still shows the solo lobby (2026-11-19 18:33:41,
                     # 1.5 s after ACCEPT); PLAY there could queue alone. The
-                    # quick-scan clicks READY once the squad lobby is drawn.
-                    logger.info("📋 INVITED accepted — PLAY still on screen, leaving "
-                                "READY to the lobby scan")
+                    # quick-scan clicks READY once the squad lobby is drawn, and a
+                    # team of three or more once every seat is in (ADR 267).
+                    logger.info("📋 INVITED accepted — %s on screen, leaving "
+                                "READY to the lobby scan", ready)
                 elif ready and not analyzer.claim_lobby_click():
                     # A second click would toggle the first one off.
                     logger.info("📋 INVITED accepted — %s already clicked by the lobby "
@@ -2053,8 +2065,8 @@ def main():
                                   alarms=tracker.alarms)
     analyzer.set_lobby_errand(
         active=errands.active,
-        pending=lambda: (errands.holds_play() and not ctrl.finish_round_requested()
-                         and not ctrl.operator_stop_requested()))
+        pending=lambda button: (errands.holds(button) and not ctrl.finish_round_requested()
+                                and not ctrl.operator_stop_requested()))
 
     # Load loop interval from config
     loop_interval_sec = cfg.get("loop_interval_sec", 0.5)
@@ -2224,7 +2236,7 @@ def main():
     )
     waiting_fallback = WaitingFallbackHandler(
         analyzer, ctrl, mission_cfg, live_capture=live_capture,
-        lobby_manual=ctrl.lobby_manual_active,
+        lobby_manual=errands.leaves_play,
     )
     health_dropout = HealthDropoutRecorder(
         (cfg.get("health", {}) or {}).get("dropout_capture", {}), analyzer)
@@ -2235,7 +2247,7 @@ def main():
         cfg.get("resource_monitor", {}), perf_tracker=tracker)
     resource_sampler.set_pool_depth_source(analyzer.ocr_queue_depth)
     # Research 017: the game's own frame rate for each match, from its prefix.
-    game_stats = GameStatsWatcher.from_env()
+    game_stats = GameStatsWatcher.from_env(stats_tracker.record_game_stats)
     # ADR 095: record the conditions this session ran under, so it can be
     # compared against the archive rather than assumed equivalent to it.
     try:
@@ -2248,8 +2260,6 @@ def main():
         )
     except Exception as e:
         logger.debug("ADR095: host context unavailable at start: %s", e)
-    if _live_run:                                   # Design 023
-        _record_machine_card(cfg, tracker, _overlay, nested_display and _nested.get("size"))
     # Performance 008: off unless explicitly enabled — it walks the whole heap.
     # ADR 093: bound a session that has stopped making progress. The 2026-08-24
     # livelock ran 110 minutes inert because nothing was watching for absence of
@@ -2275,14 +2285,11 @@ def main():
     end = session_end.EXIT_REQUESTED
     # ADR 202: the game's memory grows as long as it runs, so a live session
     # ends after a few rounds and make r relaunches the game and wingman.
-    cycle = session_cycle.SessionCycle.from_config(
-        cfg.get("session_cycle"), live=not replay_mode and not capture_mode)
-    if cycle.enabled:
-        logger.info("SESSION CYCLE: stopping after %d rounds, then relaunching in "
-                    "%.0f s (ADR 202)", cycle.rounds, cycle.wait_s)
-    game_watch = GamePresenceWatch(
-        process_name=(cfg.get("resource_monitor", {}) or {}).get(
-            "game_process_name", "Metalstorm.exe"))
+    cycle, game_watch = session_end.prepare_session(
+        cfg, live=not replay_mode and not capture_mode)
+    control = _start_session_control(
+        _live_run, cfg, _overlay if _live_run else None, nested_display, _nested.get("size"),
+        cycle, ctrl, analyzer, tracker, exit_requested)
 
     # CR-018-14: every FSM transition from here on, for the state-change pass in
     # the loop. Created last before the loop, as the first comparison used to run
@@ -2343,7 +2350,8 @@ def main():
             # GAME_UNKNOWN and stays there until the first classification, so
             # the safe point was never true and the press did nothing visible.
             # It was also dead in GAME_WAITING, GAME_STARTING and GAME_END_B —
-            # none of which have a round in progress to protect.
+            # none of which have a round in progress to protect. The first two have one
+            # coming, though: ADR 270 leaves the queue before the game is closed.
             _in_round = analyzer.game_state in BATTLE_STATES
             # GAME_END_B is not a round to protect, but it is not a clean stop
             # either: leaving from the end-of-round screen strands MetalStorm
@@ -2365,10 +2373,11 @@ def main():
                             "restart — no further cycle stop this session\033[0m")
             # ADR 166, ADR 256: nor while a lobby errand runs; its navigation sees
             # the pending stop and comes straight back. SAF-001.5: nor the cycle's
-            # own stop while the operator holds the lobby.
+            # own stop while the operator holds the lobby. ADR 270: nor while the account
+            # is queued for a match; asked last, because asking clicks CANCEL.
             if ctrl.finish_round_requested() and not (_in_round or _ending_round
                                                       or cycle.waits_for(ctrl.lobby_manual_active())
-                                                      or _settling or errands.active()):
+                                                      or _settling or errands.delays_stop(analyzer.game_state)):
                 logger.warning(
                     "\033[93m🏁 FINISH ROUND: stopping in %s — no round in progress "
                     "(ADR 094)\033[0m", analyzer.game_state.name)
@@ -2679,14 +2688,14 @@ def main():
 
             errands.watch(current_game_state)       # ADR 262: a team seat left waiting
             # ADR 166, ADR 256: a lobby errand, once the quick-scan has read PLAY in
-            # this lobby (a solo lobby, with nothing over it). The quick-scan holds
-            # the PLAY click meanwhile.
-            if (current_game_state == GameState.GAME_LOBBY and errands.due()
-                    and analyzer.play_seen_within(SQUADRON_PLAY_SEEN_S)
+            # this lobby (a solo lobby, with nothing over it), or held a READY for a team
+            # short of a seat (ADR 267). The quick-scan holds the click meanwhile.
+            solo = analyzer.play_seen_within(SQUADRON_PLAY_SEEN_S)
+            if (current_game_state == GameState.GAME_LOBBY and errands.due(solo)
                     and not ctrl.finish_round_requested()
                     and not ctrl.operator_stop_requested()
                     and not ctrl.lobby_manual_active()):          # SAF-001.5
-                errands.start_due()
+                errands.start_due(solo)
 
             # ADR 168: before the fallback below, which can end the tick.
             if jet_recheck is not None:
@@ -2838,7 +2847,7 @@ def main():
             # rather than spinning at 20 Hz.  The event is set by the background OCR thread
             # whenever a new incoming result is written; we clear it after acting on it.
             elapsed = time.time() - loop_start
-            tracker.record_tick(elapsed, loop_interval_sec)      # Design 023
+            control.record_tick(tracker, elapsed, loop_interval_sec)
             if elapsed < loop_interval_sec:
                 sleep_end = loop_start + loop_interval_sec
                 while True:
@@ -2860,11 +2869,13 @@ def main():
         logger.exception("Unhandled exception in main loop")
         end = session_end.CRASH.because(f"{type(exc).__name__}: {exc}")
     finally:
+        control.set_phase("shutdown")
         shutdown.arm_shutdown_watchdog()
         # ADR 260: what this end closes, and whether make r relaunches.
         ending = session_end.decide(
-            end, cfg=cfg, cycle=cycle, ctrl=ctrl, exit_requested=exit_requested,
-            nested_display=nested_display, run_id=tracker.run_id)
+            control.end_reason(end), cfg=cfg, cycle=cycle, ctrl=ctrl,
+            exit_requested=exit_requested, nested_display=nested_display, run_id=tracker.run_id)
+        control.defer_shutdown_stop(ending.relaunch)
         # ADR 261: every part put away in guarded steps, the keys first.
         outputs = _replay_outputs(args, ctrl, replay_assertions) if replay_mode else ()
         if live_capture is not None:
@@ -2881,7 +2892,8 @@ def main():
                 hud_renderer=hud_renderer, stuck_modifier_guard=stuck_modifier_guard,
                 window_frame_guard=window_frame_guard, takeover_recorder=takeover_recorder,
                 present_copy_guard=present_copy_guard, nested_size_guard=nested_size_guard,
-                pointer_isolated_display=pointer_isolated_display, outputs=outputs),
+                pointer_isolated_display=pointer_isolated_display, outputs=outputs,
+                session_control=control),
             end=ending.record(), keep_hotkeys=ending.standby).steps())
         if report.interrupted or exit_requested.is_set():
             ending = ending.cancelled("a stop was asked for during the shutdown")
@@ -2889,7 +2901,7 @@ def main():
         # hung or failed close cannot cost them.
         relaunch = session_end.carry_out(
             ending, session_end.SessionCloser(cfg, nested_display), cycle=cycle, ctrl=ctrl,
-            game_watch=game_watch, exit_requested=exit_requested)
+            game_watch=game_watch, exit_requested=exit_requested, session_control=control)
     if relaunch:
         sys.exit(session_cycle.EXIT_CODE)
     return None

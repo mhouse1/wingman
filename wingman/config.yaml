@@ -41,6 +41,12 @@ nested:
   # grab fails: 2026-10-25, 3 pixels lost, ten minutes blind (Anomaly
   # 015). true sets the screen back to `size` within a second of it shrinking.
   restore_size: true
+  # ADR 272: true opens the nested display on a headless desktop with a virtual
+  # monitor, which wingman starts itself, instead of on the desktop somebody is
+  # logged in to. For a fleet machine with nobody at it: a desktop with no monitor
+  # draws the game at one frame a second (Research 021). Set it in that machine's
+  # config.local.yaml, not here.
+  headless_desktop: false
   # ADR 226: every thread grab (the pursuit's six a second among them)
   # opens and closes its own X connection. true serves them from one thread over
   # one connection, falling back to a connection of its own when that thread
@@ -1829,20 +1835,24 @@ squadron_ranking:
   squadron: Mobius Squadron
   capture: true
 
-# ADR 256: teams of two wingmen flying in one party. Each team in `roster` has a
+# ADR 256: teams of wingmen flying in one party. Each team in `roster` has a
 # leader and a member, each a WINGMAN_ACCOUNT: acct1 for `make r`, acct2 to acct4
-# for `make r2` to `make r4`, and main for `make r1`, which sets none. The leader
-# invites the member from INVITE PLAYERS in each solo lobby, every retry_after_s,
-# and waits up to join_wait_s after each INVITE for it to join. The member waits in
-# each solo lobby for the invite, and accepts it whatever accept_invite says (ADR 196).
-# Neither clicks PLAY alone: a party's lobby shows READY, and PLAY is held while it
-# shows (operator, 2026-12-23). Neither takes anyone else's invite (D11): the leader
-# rejects every one, and the member only takes one whose dialog (TEAM_INVITER) names
-# its leader. An account may sit in more than one team: `make alpha`, `make bravo` and
-# `make charlie` name theirs in WINGMAN_TEAM (D12). A plain `make rN` names none, so it
-# flies solo and invites nobody (D13). A seat that has waited alone for alone_alarm_s
-# logs an ERROR, sounds the cue and notes it in the run file, and goes on waiting
-# (ADR 262); 0 turns the alarm off.
+# for `make r2` to `make r4`, and main for `make r1`, which sets none. A team of three
+# or more lists `members` in place of `member`, each account with the fleet peer it flies
+# on, by its name in fleet.pull.hosts (ADR 267):
+#   delta: {leader: acct1, members: {acct2: <peer>, acct3: <other peer>}}
+# The leader invites each member from INVITE PLAYERS in each solo lobby, every
+# retry_after_s, and waits up to join_wait_s after the INVITEs for them to join. A member
+# waits in each solo lobby for the invite, and accepts it whatever accept_invite says
+# (ADR 196). No seat clicks PLAY alone: a party's lobby shows READY, and PLAY is held while
+# it shows (operator, 2026-12-23). In a team of three or more no seat clicks READY either,
+# until the PARTY header counts every seat (ADR 267). No seat takes anyone else's invite
+# (D11): the leader rejects every one, and a member only takes one whose dialog
+# (TEAM_INVITER) names its leader. An account may sit in more than one team: `make alpha`,
+# `make bravo`, `make charlie`, `make delta` and `make epsilon` name theirs in WINGMAN_TEAM
+# (D12). A plain `make rN` names none, so it flies solo and invites nobody (D13). A seat
+# that has waited for its team for alone_alarm_s logs an ERROR, sounds the cue and notes it
+# in the run file, and goes on waiting (ADR 262); 0 turns the alarm off.
 # `names` spells each account's in-game name as the game does, boxed letters and
 # all. The roster and the names are the operator's: set them, and `enabled`, in
 # wingman/config.local.yaml. `capture` keeps the INVITE PLAYERS frame of each try

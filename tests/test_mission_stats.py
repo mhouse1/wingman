@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from wingman.game_stats import LastMatchStats
 from wingman.mission_stats import MissionStatsTracker
 from wingman.round_performance import RoundPerformance
 from wingman.stall_guard import SlowSpells
@@ -474,6 +475,21 @@ class TestJsonSerialisation:
         data = json.loads((tmp_path / "current" / "run_test_run_003_stats.json").read_text())
         assert [m["slow_spells"] for m in data["missions"]] == [
             {"count": 1, "seconds": 3.0}, {"count": 0, "seconds": 0.0}]
+
+    def test_each_round_records_the_games_own_figures(self, tmp_path):
+        """Written while the round is still open, after it ended, and not at all."""
+        t = _tracker(tmp_path)
+        t._startup_done = True
+        for battle, read_at in ((0.0, 195.0), (300.0, 520.0), (600.0, None)):
+            _enter_battle(t, ts=battle)
+            if read_at and read_at < battle + 200.0:
+                t.record_game_stats(LastMatchStats(39.94, 0.05, 33.0), read_at)
+            _leave_battle(t, ts=battle + 200.0)
+            if read_at and read_at > battle + 200.0:
+                t.record_game_stats(LastMatchStats(57.6, 0.05, 20.0), read_at)
+        t.finalize(run_id="test_run_004")
+        data = json.loads((tmp_path / "current" / "run_test_run_004_stats.json").read_text())
+        assert [(m["game"] or {}).get("avg_fps") for m in data["missions"]] == [39.9, 57.6, None]
 
     def test_run_id_defaults_to_session_timestamp(self, tmp_path):
         t = _tracker(tmp_path)

@@ -6,6 +6,7 @@ import threading
 import time
 from pathlib import Path
 
+from .game_stats import note_match
 from .round_trial import round_arm_events
 
 logger = logging.getLogger(__name__)
@@ -464,6 +465,11 @@ class MissionStatsTracker:
             for key, value in mission["performance"].items():
                 self._round_totals[key] += value
 
+    def record_game_stats(self, stats, ts: float) -> None:
+        """The game's own figures for a match, on its round (Design 018)."""
+        with self._lock:
+            note_match(stats, ts, self._missions + [self._current] * self._in_mission)
+
     def record_squadron_ranking(self, reading, ts: float) -> None:
         """One reading of the squadron leaderboard (ADR 166): a
         `SquadronReading` (rank, trophies), at `ts`."""
@@ -768,6 +774,7 @@ class MissionStatsTracker:
             **dict.fromkeys(_ROUND_COUNTS.values(), 0),
             "outcome": "unknown",
             "performance": None,
+            "game": None,
             "died_armed": dict.fromkeys(self._died_armed, 0),   # ADR 258
             # ADR 264: spells under 300 KPH and the seconds in them, filled as they are flown.
             "slow_spells": self._slow_spells.new_round() if self._slow_spells else None,

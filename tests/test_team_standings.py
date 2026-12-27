@@ -23,12 +23,14 @@ DASHBOARD = Path("grafana/dashboards/score-per-round.json")
 SCHEMA = Path("grafana/schema.sql")
 
 
-def _round(team, session, leader, member, adjusted=None, baselines=(50, 50), jets=("F-14", "F-5")):
+def _round(team, session, leader, member, adjusted=None, baselines=(50, 50), jets=("F-14", "F-5"),
+           seats=2):
+    """A row of the team_rounds view: `member` is the mean of the members'."""
     read = leader is not None and member is not None
     return {"team": team, "session": session, "leader_jet": jets[0], "member_jet": jets[1],
             "leader_baseline": baselines[0], "member_baseline": baselines[1],
             "leader_score": leader, "member_score": member,
-            "team_score": leader + member if read else None,
+            "team_score": leader + member * (seats - 1) if read else None, "seats": seats,
             "kills": 4 if read else None, "deaths": 6 if read else None,
             "assists": 2 if read else None, "adjusted": adjusted}
 
@@ -80,6 +82,19 @@ def test_a_team_with_no_round_yet_is_listed_last():
     assert out[0]["score_low"] is None and out[0]["score_verdict"] == "leads, not shown to be best"
 
 
+def test_a_team_with_no_round_yet_can_be_stored():
+    """2026-12-25: delta joined the roster before its first round, its empty `jets` loaded as
+    NULL, and the table refused every team's standings."""
+    schema = Path("grafana/schema.sql").read_text(encoding="utf-8")
+    table = schema[schema.index("CREATE TABLE IF NOT EXISTS team_standings ("):]
+    required = set(re.findall(r"^    (\w+) +\w+ +NOT NULL", table[:table.index(");")], re.M))
+    assert {"rounds", "jets"} <= required
+    [row] = rs.standings([], ("delta",))
+    empty = {c for c in rs.STANDING_COLUMNS if row[c] in (None, "")}
+    assert empty & required == {"jets"}
+    assert "FORCE_NOT_NULL (jets)" in rs.standings_script([row])
+
+
 def test_an_unread_or_taken_over_round_is_counted_and_left_out_of_the_mean():
     rows = [_round("alpha", "a", 300, 100), _round("alpha", "a", None, 900)]
     alpha = _by_team(rows)["alpha"]
@@ -105,6 +120,24 @@ def test_the_jets_are_listed_the_most_flown_first():
     assert _by_team(rows)["alpha"]["jets"] == "F-14 and F-5 (5); not read and F-5 (1)"
 
 
+def test_a_team_of_three_is_ranked_by_its_score_a_seat():
+    """ADR 267: 3 seats at 400 add up to more than 2 seats at 500, and are the lower team."""
+    rows = _flown("alpha", 4, 500, 500) + _flown("delta", 4, 400, 400, seats=3)
+    alpha, delta = rs.standings(rows)
+    assert (alpha["team"], delta["team"]) == ("alpha", "delta")
+    assert delta["score"] > alpha["score"] and delta["seat_score"] < alpha["seat_score"]
+    assert (delta["seats"], delta["score_verdict"]) == (3, "lower than alpha")
+    assert alpha["score_verdict"] == "best"
+    assert delta["score_low"] <= delta["score"] <= delta["score_high"]     # the sum's interval
+
+
+def test_the_size_changes_no_verdict_between_teams_of_two():
+    rows = _flown("alpha", 4, 300, 100) + _flown("bravo", 4, 800, 200)
+    by_sum = rs._verdicts({t: rs._by_session([r for r in rows if r["team"] == t], "team_score")
+                           for t in ("alpha", "bravo")})
+    assert {t: s["score_verdict"] for t, s in _by_team(rows).items()} == by_sum
+
+
 def test_no_team_and_no_round_is_no_standing():
     assert rs.standings([]) == []
 
@@ -114,7 +147,7 @@ def test_no_team_and_no_round_is_no_standing():
 def test_the_standings_replace_the_table_in_one_transaction():
     script = rs.standings_script(rs.standings(_flown("alpha", 2, 300, 100), ("bravo",)))
     assert script.startswith("BEGIN;\nDELETE FROM team_standings;") and script.endswith("COMMIT;\n")
-    body = script[script.index("csv);\n") + 6:script.index("\\.\n")]
+    body = script[script.index("(jets));\n") + 9:script.index("\\.\n")]
     rows = list(csv.reader(io.StringIO(body)))
     assert [r[0] for r in rows] == ["alpha", "bravo"]
     assert all(len(r) == len(rs.STANDING_COLUMNS) for r in rows)
@@ -137,8 +170,9 @@ def test_the_ingest_ranks_the_rounds_it_reads_back(monkeypatch):
 def test_the_schema_has_every_standing_column_and_stays_idempotent():
     schema = SCHEMA.read_text(encoding="utf-8")
     table = schema[schema.index("CREATE TABLE IF NOT EXISTS team_standings"):]
+    later = re.findall(r"ALTER TABLE team_standings ADD COLUMN IF NOT EXISTS (\w+)", schema)
     for column in rs.STANDING_COLUMNS:
-        assert re.search(rf"^\s+{column}\s", table, re.M), column
+        assert column in later or re.search(rf"^\s+{column}\s", table, re.M), column
 
 
 def test_a_round_a_team_flew_sets_no_expectation_for_its_own_jets():
@@ -173,7 +207,7 @@ def test_the_standings_panel_shows_what_the_ingest_stored():
     """Every round on record, whatever the time range: SQL recomputes no interval."""
     sql = _panel("Fleet: which team performs better")["targets"][0]["rawSql"]
     assert "FROM team_standings" in sql and "$" not in sql
-    assert "ORDER BY score DESC NULLS LAST" in sql
+    assert "ORDER BY seat_score DESC NULLS LAST" in sql         # ADR 267
     assert "score_verdict" in sql and "adjusted_verdict" in sql
     assert "CASE WHEN score_firm THEN '' ELSE ' *' END" in sql
 
@@ -187,4 +221,5 @@ def test_the_chart_counts_each_teams_rounds_before_the_time_range_cuts_them():
     assert "leader_tags @> ${tags:sqlstring}::jsonb AND member_tags @>" in sql
     colours = {o["matcher"]["options"]: o["properties"][0]["value"].get("fixedColor")
                for o in panel["fieldConfig"]["overrides"] if o["matcher"]["options"] != "Round"}
-    assert set(colours) == {"alpha", "bravo", "charlie"} and len(set(colours.values())) == 3
+    assert set(colours) == {"alpha", "bravo", "charlie", "delta", "epsilon"}
+    assert len(set(colours.values())) == 5

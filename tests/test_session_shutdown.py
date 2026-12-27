@@ -137,6 +137,7 @@ def test_the_keys_go_up_before_anything_that_can_block():
     allowed = {"ammo_events.flare_trigger.stop", "stop_lobby_escape", "stuck_modifier_guard.stop",
                "window_frame_guard.stop"}
     assert set(calls[:first]) == allowed
+    assert calls.index("session_control.stop_after_shutdown") > first
     assert calls[-1] == "ctrl.release_every_key", "and once more for a writer that outlived it"
 
 

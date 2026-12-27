@@ -13,8 +13,8 @@ from wingman.session_end import (
     CAPTURE_FINISHED, CRASH, DISPLAY, EJECT_STUCK, EXIT_REQUESTED, FINISH_ROUND, GAME,
     GAME_GONE, INTERRUPTED, LIVENESS_GUARD, MEMORY_GUARD, NOTHING, RECOVERY, REASONS,
     REPLAY_FINISHED, SESSION_CYCLE, STANDBY, STARTUP_STALL, UPDATE_RELOAD, UPDATE_REQUIRED,
-    Ending, RecoveryLimit, SessionCloser, carry_out, decide, finish_round_reason, stand_by,
-    wait_for_relaunch,
+    STOP_NOW, Ending, RecoveryLimit, SessionCloser, carry_out, decide, finish_round_reason,
+    stand_by, wait_for_relaunch,
 )
 
 FAILURES = (LIVENESS_GUARD, MEMORY_GUARD, STARTUP_STALL, CRASH)
@@ -39,7 +39,8 @@ def limit_file(tmp_path, monkeypatch):
 # --- the table ---------------------------------------------------------------
 
 UNATTENDED = {
-    FINISH_ROUND: (GAME, False), EXIT_REQUESTED: (NOTHING, False), INTERRUPTED: (NOTHING, False),
+    FINISH_ROUND: (GAME, False), STOP_NOW: (GAME, False),
+    EXIT_REQUESTED: (NOTHING, False), INTERRUPTED: (NOTHING, False),
     SESSION_CYCLE: (GAME, True), UPDATE_RELOAD: (GAME, True),
     GAME_GONE: (DISPLAY, False), UPDATE_REQUIRED: (GAME, False),
     LIVENESS_GUARD: (GAME, True), MEMORY_GUARD: (GAME, True), STARTUP_STALL: (GAME, True),

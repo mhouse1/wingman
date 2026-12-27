@@ -2,14 +2,15 @@
 
 | Status | Date       | Wingman Version |
 |--------|------------|-----------------|
-| Draft  | 2026-10-11 | 1.9.0           |
+| Draft  | 2026-12-26 | 1.10.0          |
 
 ## Purpose
 
 Wingman can fly more than one MetalStorm account on the same machine, one at a
 time. Each account is a separate Wine prefix. This job aid covers two tasks:
 
-- adding another account, so that `make g2` and `make r2` (or `g3`, `r4`, …) work
+- adding another account, so that `make g2` and `make r2` (or `g3`, `r4`, …) work,
+  or flying an account you already have [on another machine](#the-same-account-on-another-machine)
 - keeping every account on the same key bindings and game settings
 
 It replaces the bootstrap steps in
@@ -24,9 +25,12 @@ copy the main prefix. Do not copy it; see [Why not copy the main prefix](#why-no
 | `make g1`, `make r1`    | MOBIUS1 | `Metalstorm` (the main prefix)           | none    |
 | `make g2`, `make r2`    | MOBIUS2 | `Metalstorm-acct2`                       | `acct2` |
 | `make g3`, `make r3`    | MOBIUS3 | `Metalstorm-acct3`                       | `acct3` |
-| `make g4`, `make r4`    | MOBIUS4 | `Metalstorm-acct4`                       | `acct4` |
+| `make g4`, `make r4`    | Dan     | `Metalstorm-acct4`                       | `acct4` |
 
-The target's number is the pilot's call-sign number (operator, 2026-10-31), so
+`make r4` runs on VEDA and Impulse only and refuses any other machine (operator, 2026-12-26).
+To change that, edit `ONLY_ON` in `wingman/machine_state.py` and `r4-host` in the Makefile.
+
+The target's number is the pilot's call-sign number (operator, 2026-10-31), except Dan's, so
 `r` flies acct1 and `r1` flies the main prefix. The dashboard names a session's
 pilot from its run tag (`ACCOUNT_NAMES` in `scripts/round-scores.py`).
 
@@ -61,6 +65,9 @@ Expect these two things, both normal on this first launch:
 
 - the line `settings sync skipped: … user.reg not found`
 - a game window named `Metalstorm` instead of `Wine Desktop`
+
+The game may open as a new pilot instead of a login screen: on its first start it can make a guest
+account. Ignore it. The login in Step 2 replaces it.
 
 When the game is up, quit it from inside the game: ESC, then **Exit to
 Desktop**. Do not log in yet.
@@ -115,6 +122,11 @@ make r2
 
 Performance and mission-stats files from this run carry the account tag:
 `docs/performance/current/run_<timestamp>_acct2.json`.
+
+### The same account on another machine
+
+An account you already have needs no second login. `make share-login` copies the one it has to another
+machine: [Job Aid 016](016-copy-an-accounts-login-to-another-machine.md) has the steps.
 
 ## Keep bindings and settings in sync
 
@@ -181,6 +193,10 @@ up is lost. That is how acct2 first came up without bindings on 2026-10-11.
 | `ERROR: … is in use — quit the game first` from `make sync-settings-N` | That account's game is running | Quit the game, then run it again |
 | The same `copied N settings` line on every launch of one account | The game is rewriting those settings in that account | Run `make sync-settings-N DRY=--dry-run` after a session to see which, and report it |
 | Game window is `Metalstorm`, not `Wine Desktop`, after Step 1 | It was launched with `make g WINE_PREFIX=…` instead of `make gN` | Launch with `make gN` |
+| A new prefix opens as a pilot you do not know | The game made a guest account on its first start | Log in (Step 2), or use `make share-login` from VEDA |
+| `REFUSED: … is already logged in to an account` from `make share-login` | That prefix has an account's login, which is never replaced | Nothing, if `make gN` there shows the right pilot. Otherwise log out in the game first |
+| `REFUSED: the game is still open in …` | Its wineserver still runs there | Quit the game there, wait a few seconds, and run it again |
+| `REFUSED: … is not built there yet`, or `… has never started in …` | Step 1 is missing on that machine | Do Step 1 there |
 | A new prefix comes up logged in as the main account | The prefix was copied from the main prefix | Delete the copy and build it with Step 1 |
 
 ## Add targets for another account
@@ -248,12 +264,15 @@ new device id. The prefixes on disk show otherwise (checked 2026-10-11):
 
 ## What has been checked
 
-| Item | State on 2026-10-11 |
+| Item | State on 2026-10-11, unless the row gives a date |
 |---|---|
 | Step 1 builds a prefix that logs in as a separate account | Done live for acct2 |
 | `make r2` reaches the lobby and starts matchmaking | Done live |
 | `make sync-settings-2` leaves acct2 matching the main prefix | Done, 50 of 50 settings identical |
 | The copy inside a launch | Unit tests pass. Not yet watched on a live launch |
+| `make share-login` from VEDA: acct3 on the third machine | Done live on 2026-12-26 with the script the target came from: `make g3` opened as MOBIUS3 with no login. The target itself has had its tests and a dry run |
+| `make share-login` from VEDA: acct4 on Impulse | Done live on 2026-12-26: 5 values, and `make g4` there reached the lobby with no login |
+| Two machines on one login | Impulse and VEDA hold the same acct1 login. Impulse flew 66 rounds on it from 2026-12-04 to 2026-12-24, in turns with VEDA, and both stayed logged in |
 | How long wineserver takes to exit after the game is stopped | Not measured. The copy waits 20 seconds, then skips |
 
 ## References
@@ -266,5 +285,5 @@ new device id. The prefixes on disk show otherwise (checked 2026-10-11):
   main prefix
 - [Job Aid 011](011-wingman-keybindings.md) — the bindings Wingman needs
 - `Makefile`, "Per-account run targets" — the targets and `sync-account-settings`
-- `scripts/sync-metalstorm-settings.py`, `scripts/ensure-virtual-desktop.py`,
+- `scripts/sync-metalstorm-settings.py`, `scripts/share-game-folder.py`, `scripts/ensure-virtual-desktop.py`,
   `wingman/wine_prefix.py`

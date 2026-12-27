@@ -3,11 +3,13 @@
 
 Run via: make preflight
 Exits 0 if all hard checks pass; exits with the count of failures otherwise.
-Warnings (e.g. keyboard privileges on Linux) do not affect the exit code.
+Warnings do not affect the exit code: on Linux they name what a launch of the game
+still lacks, which a machine that only runs the tests does not need (Job Aid 015).
 """
 
 import importlib.metadata
 import importlib.util
+import os
 import shutil
 import subprocess
 import sys
@@ -71,7 +73,6 @@ def check_xwd_tools():
     """Check xwd and xwininfo are available on Linux/Wayland (ADR 050)."""
     if sys.platform == "win32":
         return []
-    import os
     if os.environ.get("XDG_SESSION_TYPE", "").lower() != "wayland":
         return []
     results = []
@@ -101,6 +102,21 @@ def check_gi():
     return [_line(PASS, "gi", f"{gi.__version__} (Gst 1.0, PipeWire capture)")]
 
 
+def check_launcher():
+    """Check GTK 4 and libadwaita load for the launcher window (Design 024, Linux only). A
+    warning: every make target works without the window."""
+    if sys.platform != "linux":
+        return []
+    try:
+        import gi
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Adw", "1")
+        from gi.repository import Adw, Gtk  # noqa: F401
+    except (ImportError, ValueError) as e:
+        return [_line(WARN, "launcher", f"{e} — sudo apt install gir1.2-gtk-4.0 gir1.2-adw-1")]
+    return [_line(PASS, "launcher", "(GTK 4, libadwaita: make launcher)")]
+
+
 def check_xvfb():
     """Check Xvfb is on PATH for the make tp gate lanes (ADR 153, Linux only)."""
     if sys.platform != "linux":
@@ -110,28 +126,41 @@ def check_xvfb():
     return [_line(PASS, "Xvfb", "(gate lanes, ADR 153)")]
 
 
-def check_keyboard():
-    if importlib.util.find_spec("keyboard") is None:
-        return _line(FAIL, "keyboard", "not importable — run: uv sync")
-    ver = _pkg_version("keyboard") or "(installed)"
-    if sys.platform != "linux":
-        return _line(PASS, "keyboard", ver)
+def _foreign_architectures():
     try:
-        with open("/dev/input/event0", "rb"):
-            pass
-        return _line(PASS, "keyboard", ver)
-    except PermissionError:
-        return _line(
-            WARN,
-            "keyboard",
-            f"{ver}  (Linux: root or 'input' group required — sudo usermod -aG input $USER)",
-        )
-    except FileNotFoundError:
-        return _line(
-            WARN,
-            "keyboard",
-            f"{ver}  (Linux: /dev/input/event0 not found — cannot probe privileges)",
-        )
+        return subprocess.check_output(["dpkg", "--print-foreign-architectures"],
+                                       text=True).split()
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+
+def check_game_host(environ=None):
+    """What `make rN` needs beside Python to launch the game on Linux, each a warning with
+    the step of Job Aid 010 that puts it there. The Makefile passes its own UMU_RUN,
+    PROTON_ROOT and GAME_EXE, so a check and a launch look in the same place; run without
+    them, there is nothing to check."""
+    environ = os.environ if environ is None else environ
+    umu, proton, game = (environ.get(k) for k in ("UMU_RUN", "PROTON_ROOT", "GAME_EXE"))
+    if sys.platform != "linux" or not (umu and proton and game):
+        return []
+    checks = [
+        ("umu-run", os.access(umu, os.X_OK), "launches the game",
+         "not installed — Job Aid 010, Step 7"),
+        ("proton", os.path.isfile(os.path.join(proton, "toolmanifest.vdf")),
+         os.path.basename(proton),
+         "no build where the Makefile looks — start the game once in Heroic, or set "
+         "PROTON_ROOT (Job Aid 010, Step 4)"),
+        ("MetalStorm", os.path.isfile(game), "installed",
+         "not installed where the Makefile looks — Job Aid 010, Step 3, or set GAME_EXE"),
+        ("i386", "i386" in _foreign_architectures(), "32-bit graphics libraries can install",
+         "architecture not enabled — Job Aid 010, Prerequisites"),
+        ("Xwayland", shutil.which("Xwayland") is not None, "the nested display (ADR 099)",
+         "not found — sudo apt install xwayland"),
+        ("rrsync", shutil.which("rrsync") is not None, "a fleet peer's outbox (Job Aid 015)",
+         "not found, needed on a fleet peer — sudo apt install rsync"),
+    ]
+    return [_line(PASS, name, good) if ok else _line(WARN, name, bad)
+            for name, ok, good, bad in checks]
 
 
 def main():
@@ -143,7 +172,7 @@ def main():
         check_package("cv2"),
         check_package("easyocr"),
         check_package("mss"),
-        check_keyboard(),
+        check_package("keyboard"),
         check_package("numpy"),
         check_package("yaml", pkg_name="pyyaml"),
         check_package("transitions"),
@@ -152,6 +181,8 @@ def main():
         *check_xwd_tools(),
         *check_gi(),
         *check_xvfb(),
+        *check_launcher(),
+        *check_game_host(),
     ]
 
     for _, line in results:

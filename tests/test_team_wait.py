@@ -92,7 +92,7 @@ def test_a_party_that_forms_ends_the_wait(caplog):
     seat.lobby(20, play=False)
     waited = seat.now - 1000.0
     seat.lobby(10, play=False, state=GameState.GAME_WAITING)
-    assert "the wait for the partner is over after 17 min" in caplog.text
+    assert "the wait for the team is over after 17 min" in caplog.text
     assert seat.alarms[0]["waited_s"] == pytest.approx(waited, abs=2 * TICK_S)
 
 

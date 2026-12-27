@@ -124,7 +124,7 @@ def test_the_schema_has_every_column_the_ingest_writes():
     text = SCHEMA.read_text(encoding="utf-8")
     table = text.split("CREATE TABLE IF NOT EXISTS regressions (")[1].split(");")[0]
     assert re.findall(r"^    ([a-z_]+) ", table, re.M) == list(rs.REGRESSION_COLUMNS)
-    for column in ("crashes", "slow_spells", "slow_s", "arena_exits"):
+    for column in ("crashes", "slow_spells", "slow_s", "arena_exits", "avg_fps"):
         assert f"ALTER TABLE rounds ADD COLUMN IF NOT EXISTS {column} " in text
 
 

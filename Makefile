@@ -49,7 +49,7 @@
 #   make p2          -> capture screenshots for PATH2 using live Wingman play
 
 .PHONY: team-report team-backfill fleet-check fleet-pull fleet-deploy fleet-backfill fleet-status install-fleet-timer
-.PHONY: hooks upgrade-linux test-fast fsm hud-digits hud-digits-eval fast-pullout-lead size-ratchet session-report sr airspace-build trial-shares airspace grafana-check grafana grafana-ingest grafana-down leak-check leak-check-gate test test1 test2 docker-build docker-test docker-shell require-veda tp tp-full runtime-perf-csv-release runtime-perf-csv-preview runtime-perf-release runtime-perf-preview clean wrelease s d c t f n p squash q nb g updater r invite hud rounds clip launch-game wait-game setup-capture capture-frame find-game move-game-window undecorate-game-window debug-crops y newpaths p1 p2 p3 rr-path1 rr-validate-path1 rr-path1-gate rr-live-path1 rr-live-validate-path1 rr-live-path1-gate calibrate recalibrate calibrate-crop add-crops screenshot show ti preflight tree v frame install-launchers uninstall-launchers
+.PHONY: hooks upgrade-linux test-fast fsm hud-digits hud-digits-eval fast-pullout-lead size-ratchet session-report sr airspace-build trial-shares airspace grafana-check grafana grafana-ingest grafana-down leak-check leak-check-gate test test1 test2 docker-build docker-test docker-shell require-veda tp tp-full runtime-perf-csv-release runtime-perf-csv-preview runtime-perf-release runtime-perf-preview clean wrelease s d c t f n p squash q nb g updater r invite hud rounds clip launch-game wait-game setup-capture capture-frame find-game move-game-window undecorate-game-window debug-crops y newpaths p1 p2 p3 rr-path1 rr-validate-path1 rr-path1-gate rr-live-path1 rr-live-validate-path1 rr-live-path1-gate calibrate recalibrate calibrate-crop add-crops screenshot show ti preflight tree v frame launcher sessions finish install-launchers uninstall-launchers
 
 PYTHON ?= python
 HAS_UV := $(shell if command -v uv >/dev/null 2>&1; then echo 1; else echo 0; fi)
@@ -152,7 +152,7 @@ format-check:
 
 # Validate host environment before first run (ADR 047)
 preflight:
-	$(PYTHON_RUN) tests/preflight.py
+	@UMU_RUN="$(UMU_RUN)" PROTON_ROOT="$(PROTON_ROOT)" GAME_EXE="$(GAME_EXE)" $(PYTHON_RUN) tests/preflight.py
 
 # Requirements gate (research 002 / ADR 066): validates the .sdoc documents and
 # the @relation() source markers in wingman/. Exits 1 on any dangling relation
@@ -666,16 +666,20 @@ endif
 # CYCLE_MAKE, not $(MAKE): a recipe line naming $(MAKE) runs even under make -n,
 # and this recipe is one line, so `make -n r3` started wingman (2026-11-23).
 CYCLE_MAKE := $(MAKE)
-r: $(GAME_LAUNCH_DEPS)
+
+# ADR 273: session-start comes before the game launch, so a peer opens the game with the
+# code VEDA last pushed, and a pushed fix reaches a machine whose game does not open. The
+# first launch goes through a sub-make too, which reads the Makefile that came with it.
+r:
 	status=75; first=1; \
 	while [ $$status -eq 75 ]; do \
 	  if [ $$first -eq 0 ]; then \
 	    echo "Session cycle (ADR 202): relaunching MetalStorm and wingman"; \
-	    $(if $(GAME_LAUNCH_DEPS),$(CYCLE_MAKE) --no-print-directory $(GAME_LAUNCH_DEPS) WINE_PREFIX="$(WINE_PREFIX)",true) \
-	      || { status=$$?; echo "Session cycle (ADR 202): relaunch failed ($$status)"; break; }; \
 	  fi; \
 	  first=0; \
 	  $(PYTHON_RUN) scripts/fleet.py session-start || true; \
+	  $(if $(GAME_LAUNCH_DEPS),$(CYCLE_MAKE) --no-print-directory $(GAME_LAUNCH_DEPS) WINE_PREFIX="$(WINE_PREFIX)",true) \
+	    || { status=$$?; echo "The game launch failed ($$status); wingman was not started"; break; }; \
 	  $(WINGMAN_ACCOUNT_ENV) $(WINGMAN_ENV) $(WINGMAN_NESTED_ENV) $(WINGMAN_PREFIX_ENV) $(WINGMAN_NICE) $(PYTHON_RUN) -m wingman.main --log-file wingman.log $(RECORD_FLAG); \
 	  status=$$?; \
 	  $(PYTHON_RUN) scripts/fleet.py session-end --status $$status || true; \
@@ -733,15 +737,16 @@ clip:
 #   2. make gN — virtual desktop and settings copy, then log in and quit.
 #   3. make rN.
 # Never cp -a another prefix: a real copy carries that account's login and
-# device id (checked 2026-10-11; Research 005's cp -a recipe is wrong).
+# device id (checked 2026-10-11; Research 005's cp -a recipe is wrong). To fly one
+# account on a second machine, `make share-login` below moves its login alone.
 #
-# The target's number is the call sign's number (operator, 2026-10-31). The login
+# The target's number is the call sign's number (operator, 2026-10-31), but for Dan. The login
 # and the tag belong to the prefix, so a tag keeps naming one pilot in the history:
 #   r, g    MOBIUS0  Metalstorm-acct1  tag acct1
 #   r1, g1  MOBIUS1  Metalstorm        no tag
 #   r2, g2  MOBIUS2  Metalstorm-acct2  tag acct2
 #   r3, g3  MOBIUS3  Metalstorm-acct3  tag acct3
-#   r4, g4  MOBIUS4  Metalstorm-acct4  tag acct4
+#   r4, g4  Dan      Metalstorm-acct4  tag acct4
 MAIN_PREFIX  ?= $(HOME)/Games/Heroic/Prefixes/Metalstorm
 ACCT1_PREFIX ?= $(HOME)/Games/Heroic/Prefixes/Metalstorm-acct1
 ACCT2_PREFIX ?= $(HOME)/Games/Heroic/Prefixes/Metalstorm-acct2
@@ -787,6 +792,17 @@ sync-settings-3:
 sync-settings-4:
 	@$(PYTHON_RUN) scripts/sync-metalstorm-settings.py \
 	  "$(SETTINGS_SRC_PREFIX)" "$(ACCT4_PREFIX)" $(DRY)
+
+# A new machine's game folders from this one, over the fleet's ssh login (Job Aid 014, 015).
+# The game must have started once in the peer's folder and be closed there.
+#   make share-settings HOST=<name>               # main prefix: settings and bindings, no login
+#   make share-login ACCOUNT=acct3 HOST=<name>    # that account's login; never replaces another's
+#   ... DRY=--dry-run                             # list only, and send no value
+share-settings:
+	@$(PYTHON_RUN) scripts/share-game-folder.py settings --host "$(HOST)" $(DRY)
+
+share-login:
+	@$(PYTHON_RUN) scripts/share-game-folder.py login --account "$(ACCOUNT)" --host "$(HOST)" $(DRY)
 
 # Keybindings under version control (scripts/metalstorm-keybindings.reg), so a
 # second PC flies VEDA's bindings. Controls only — no volumes, resolution or
@@ -869,24 +885,46 @@ r3: WINGMAN_ENV += WINGMAN_ACCOUNT=acct3
 r3: ensure-virtual-desktop r
 r4: WINE_PREFIX := $(ACCT4_PREFIX)
 r4: WINGMAN_ENV += WINGMAN_ACCOUNT=acct4
-r4: ensure-virtual-desktop r
+r4: r4-host ensure-virtual-desktop r
 
-# ADR 256: a team's two seats from one command: `make alpha` (r and r3), `make
-# bravo` (r1 and r2) or `make charlie` (r4 and r3), the leader's target first, as
-# teams.roster in wingman/config.local.yaml seats them. scripts/team.py checks both
-# machines and refuses while a session runs on either; deploys this tree to
-# the fleet peer (DEPLOY=0 skips it); starts the member there in the systemd
+# R4 is available on VEDA and Impulse only (operator, 2026-12-26): ONLY_ON in
+# wingman/machine_state.py, which the launcher and the teams read. First, so a refusal
+# stops no running game.
+r4-host:
+	@case "$$(hostname)" in veda|impulse) ;; *) \
+		echo "ERROR: R4 flies on veda and impulse only, and this is '$$(hostname)'"; exit 1 ;; \
+	esac
+
+# ADR 256: a team's seats from one command: `make alpha` (r and r3), `make
+# bravo` (r1 and r2), `make charlie` (r4 and r3), `make delta` (r, r2 and r3) or `make
+# epsilon` (r1, r4 and r3), the last two one seat a machine (ADR 267), the leader's
+# target first, as teams.roster in
+# wingman/config.local.yaml seats them. scripts/team.py checks every machine and
+# refuses while a session runs on any; deploys this tree to each member's
+# fleet peer (DEPLOY=0 skips it); starts the member there in the systemd
 # user unit wingman-<target>; and prints the leader's target, which then flies
 # here in the foreground as its own target would, ADR 202 loop included.
-# WINGMAN_TEAM tells each seat its team, since acct3 is the member of two; by hand,
+# WINGMAN_TEAM tells each seat its team, since acct3 is the member of several; by hand,
 # `make r3 WINGMAN_TEAM=charlie` does the same. A plain `make rN` names no team, so it
 # flies solo and invites nobody (D13).
-# HOST= names the peer when fleet.pull.hosts lists more than one; `make alpha
+# HOST= names the peer of a team of two whose roster names none; `make alpha
 # v` records the leader's session. CYCLE_MAKE, not $(MAKE): under `make -n
 # alpha` neither team.py nor the leader runs (see r above).
-alpha bravo charlie:
+alpha bravo charlie delta epsilon:
 	@leader=$$($(PYTHON_RUN) scripts/team.py start $@ $(if $(HOST),--host $(HOST),) $(if $(filter 0,$(DEPLOY)),--no-deploy,)) || exit $$?; \
 	exec $(CYCLE_MAKE) --no-print-directory $$leader WINGMAN_TEAM=$@ $(filter v,$(MAKECMDGOALS))
+
+# Design 024, ADR 268: the window that starts every team and pilot, and what each machine
+# flies as text. install-launchers puts the window's one icon in the applications menu, on the
+# Desktop and in the dash, and removes the nine it replaces (ADR 244).
+launcher:
+	@scripts/wingman-launcher.sh
+
+sessions:
+	@$(PYTHON_RUN) scripts/session-ctl.py status
+
+finish:
+	@$(PYTHON_RUN) scripts/session-ctl.py finish $(if $(TEAM),--team "$(TEAM)",) $(if $(HOST),--host "$(HOST)",)
 
 install-launchers:
 	@scripts/install-launchers.sh install --desktop --pin
@@ -915,7 +953,7 @@ nested-status:
 nested-stop:
 	@$(PYTHON_RUN) scripts/nested-display.py stop
 
-.PHONY: g1 g2 g3 g4 r1 r2 r3 r4 alpha bravo charlie ensure-virtual-desktop sync-settings-1 sync-settings-2 sync-settings-3 sync-settings-4 sync-account-settings export-keybindings deploy-keybindingsstop-game nested-setup nested-focus nested-status nested-stop
+.PHONY: g1 g2 g3 g4 r1 r2 r3 r4 r4-host alpha bravo charlie delta epsilon ensure-virtual-desktop sync-settings-1 sync-settings-2 sync-settings-3 sync-settings-4 sync-account-settings share-settings share-login export-keybindings deploy-keybindingsstop-game nested-setup nested-focus nested-status nested-stop
 
 # Launch MetalStorm via umu-run + GE-Proton (no Heroic UI click needed).
 # Always kills any stale instance and relaunches fresh so the window comes to front.

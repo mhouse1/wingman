@@ -9,14 +9,28 @@ installing and running it on Ubuntu via Heroic Games Launcher with Proton-GE, wh
 the community-verified path as of mid-2026. Once MetalStorm ships on Steam the Steam +
 Proton path will be simpler; until then, use this guide.
 
+This guide ends with the game and wingman running on one machine. To set a machine up from the start,
+its accounts, the fleet link and a seat in a team included, follow
+[Job Aid 015](015-provision-a-wingman-machine.md), which sends you here for the details.
+
+**Get the code first.** Every command below runs in the checkout:
+
+```bash
+sudo apt install git make curl
+git clone https://github.com/mhouse1/wingman.git
+cd wingman
+bash scripts/setup-linux.sh
+```
+
 **Automation available:** `scripts/setup-linux.sh` covers everything below except Steps 2
 and 3 (EGS login, MetalStorm install), which need a human and are done inside the
 script's two pauses rather than as separate steps: Flatpak/Heroic install (Step 1),
 Proton-GE download (part of Step 4), the i386 multiarch prerequisite, `uv`, dependency
 sync and the PyGObject build (Steps 5–6, through `scripts/upgrade-linux.sh`), and the `umu-run` symlink (Step 7, run after the pauses
 since Heroic only fetches its bundled copy once a game install has happened). It does
-**not** touch `input` group membership — see Step 8, that's obsolete. It does not run
-`make r` for you (Step 9) — do that yourself once it finishes.
+**not** touch `input` group membership — see Step 8, that's obsolete. It ends with
+`make preflight`. It does not run `make r` for you (Step 9) — do that yourself once it
+finishes.
 
 ---
 
@@ -140,6 +154,10 @@ what's actually installed before assuming the Wingman Makefile default is right:
 ls ~/.var/app/com.heroicgameslauncher.hgl/config/heroic/tools/proton/
 ```
 
+A build whose name ends in `aarch64` is for ARM, and does not run on an x86_64 machine. Heroic
+picked one on a new machine (2026-12-25). If it is the only one there,
+[Job Aid 015](015-provision-a-wingman-machine.md), step A2, links the right one.
+
 The Makefile uses `GE-Proton-latest` if it is there, else `Proton-CachyOS-latest`
 (ADR 244 D5). Override `PROTON_ROOT` (see Step 9) only for another build — do not edit
 the Makefile default, per the `?=` convention documented there.
@@ -249,7 +267,9 @@ Two things about the nested lane that are not obvious:
 - **The nested server needs your Wayland session.** Xwayland is itself a Wayland
   client, so `nested-setup` runs *without* the game's env. `WAYLAND_DISPLAY` is
   stripped for the game only — that stops Wine choosing `winewayland.drv` and
-  bypassing the nested display — and stripping it for the server is fatal.
+  bypassing the nested display — and stripping it for the server is fatal. A machine
+  that nobody logs in to can use a headless desktop instead:
+  [Job Aid 015, Part D](015-provision-a-wingman-machine.md#part-d--fly-with-nobody-logged-in).
 - **The nested window has no window manager.** Nothing repositions the game, so
   it maps at the origin and `game_window_offset` is exactly zero. Closing the
   nested server window takes the whole lane down with it.
@@ -260,9 +280,9 @@ Run `make preflight` first to surface any missing dependencies:
 make preflight
 ```
 
-`make preflight` currently still WARNs about `keyboard`/`input` group privileges — that
-check predates ADR 053 and is stale; the warning is safe to ignore since the actual
-Linux runtime path doesn't use that library.
+A `[FAIL]` is something wingman or its tests need. A `[WARN]` is something a launch of the
+game still lacks (`umu-run`, a Proton build, the game, i386, Xwayland), with the step that puts
+it there. It looks where the Makefile looks, so a `PROTON_ROOT` or `GAME_EXE` override counts.
 
 If the game launches but Wingman never finds it (`PipeWireBackend: game window not
 found`, or it locks onto the wrong window via the frame-diff fallback), the game most
@@ -294,6 +314,7 @@ values win over the defaults):
 | Symptom | Likely cause | Fix |
 |---------|-------------|-----|
 | Every click and key suppressed, `FocusGuard: game does not have focus (None)` | ADR 098's guard is querying the wrong display — the game is on the nested one | Ensure `focus_guard.display` is unset in config so it follows the injection display automatically (ADR 099 D6) |
+| The game loads for over a minute and `GAME STATS` in the log says `avg_fps=2.0` or less, or the start stops with `its desktop has no monitor` | The desktop is a Remote Login session with no client connected, so nothing draws the game's window | Log in at the machine itself, or [Job Aid 015, Part D](015-provision-a-wingman-machine.md#part-d--fly-with-nobody-logged-in) |
 | Hotkeys (backspace, `z`, `i/j/k/l`) do nothing | Only one display is being observed. `:0` is a rootless Xwayland and sees keys only while an X11 client has focus — the nested lane removes the only one there was | Confirm startup logs `XKey: observing hotkeys on display` for BOTH displays (ADR 099 D4). Keys typed into native-Wayland windows are invisible to X11 either way |
 | Game exits at launch with `vulkan: No DRI3 support detected` | The nested server is Xephyr, which has no DRI3, so DXVK cannot present | Use rootful Xwayland — `scripts/nested-display.py` does. Xephyr cannot run the game at all |
 | `umu-shim: No such file or directory` | Launched Heroic from VS Code snap terminal | Open GNOME Terminal (not VS Code) and launch Heroic from there |
@@ -318,6 +339,7 @@ values win over the defaults):
 - ADR 050 — PipeWire screen capture on GNOME Wayland
 - ADR 053 — Linux one-command launch: input injection stack, no root/`input` group required
 - ADR 047 — Host environment pre-flight check
+- [ADR 272](../adr/272-a-machine-with-nobody-logged-in-flies-on-a-headless-desktop.md) — Flying with nobody logged in
 - Research 007 — PyCharm IDE fit (documents the retired `system_gi_bridge.pth` approach)
 - Heroic Games Launcher: [Flathub page](https://flathub.org/apps/com.heroicgameslauncher.hgl)
 - Proton-GE: available via Heroic Wine Manager → PROTON-GE tab (or whatever build Heroic

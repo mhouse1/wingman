@@ -23,6 +23,7 @@ Usage:
     nested-display.py focus   [--display :3] [--timeout 30]
     nested-display.py status  [--display :3]
     nested-display.py stop    [--display :3]
+    nested-display.py check                    # "refuse <why>" when nothing would draw it
 
 `start` is idempotent: a display that already answers is left alone, so it is
 safe as a Makefile prerequisite on every run.
@@ -44,6 +45,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # title test is not merely weaker here, it is the specific trap that ADR's probe
 # caught - an editor window titled "...Metalstorm..." satisfies a substring test
 # with the game shut down. Reused rather than reimplemented.
+from wingman import headless_desktop  # noqa: E402
+from wingman.config_local import merge, read_overlay  # noqa: E402
 from wingman.focus_guard import game_session_pids, game_session_windows  # noqa: E402
 
 DEFAULT_DISPLAY = ":3"
@@ -56,7 +59,8 @@ CONFIG_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__fil
 def load_nested_config(override=None) -> dict:
     """The `nested:` section of config.yaml, with an optional override.
 
-    config.yaml is the source of truth so that `make r` and wingman itself
+    config.yaml, with this machine's config.local.yaml over it as in a live run,
+    is the source of truth so that `make r` and wingman itself
     agree on the lane without a second switch to keep in sync. `override`
     is the per-run escape hatch (`make r NESTED=0`) - needed because a single
     global flag would otherwise force two simultaneous accounts into one lane.
@@ -65,7 +69,8 @@ def load_nested_config(override=None) -> dict:
     try:
         import yaml
         with open(CONFIG_PATH) as fh:
-            cfg = (yaml.safe_load(fh) or {}).get("nested", {}) or {}
+            shipped = yaml.safe_load(fh) or {}
+        cfg = merge(shipped, read_overlay(CONFIG_PATH)).get("nested", {}) or {}
     except Exception:
         cfg = {}
     enabled = bool(cfg.get("enabled", False))
@@ -75,6 +80,7 @@ def load_nested_config(override=None) -> dict:
         "enabled": enabled,
         "display": str(cfg.get("display") or DEFAULT_DISPLAY).strip(),
         "size": str(cfg.get("size") or DEFAULT_SIZE).strip(),
+        "headless_desktop": bool(cfg.get("headless_desktop", False)),
     }
 
 
@@ -285,7 +291,49 @@ def host_session_env(environ=None) -> dict:
     return env
 
 
-def start(display: str, size: str) -> int:
+def _on_desktop(pid: int, wayland_display: str, proc: str = "/proc") -> bool:
+    """True when process `pid` was started for the desktop `wayland_display` names."""
+    try:
+        with open(f"{proc}/{pid}/environ", "rb") as fh:
+            return f"WAYLAND_DISPLAY={wayland_display}".encode() in fh.read().split(b"\0")
+    except OSError:
+        return False
+
+
+def _attach_env(headless: bool) -> "dict | None":
+    """Xwayland's environment, naming a desktop that draws, or None with the reason printed
+    (ADR 272)."""
+    env = host_session_env()
+    if headless:
+        try:
+            env["WAYLAND_DISPLAY"] = headless_desktop.ensure_running()
+        except headless_desktop.DesktopError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return None
+        return env
+    if not env.get("WAYLAND_DISPLAY"):
+        # Xwayland is a Wayland client: it needs the operator's compositor to
+        # attach its root window to. Stripping WAYLAND_DISPLAY is correct for
+        # the *game* (it stops Wine choosing winewayland.drv and bypassing the
+        # nested display) but fatal here, so the two must not share an env.
+        print("ERROR: WAYLAND_DISPLAY is unset - Xwayland has no compositor to "
+              "attach to. Run this target without the nested env, or set "
+              "nested.headless_desktop on a machine nobody is logged in to.",
+              file=sys.stderr)
+        return None
+    return env
+
+
+def cmd_check(nc: dict) -> int:
+    """Print `refuse <why>` when this machine could not draw the nested display. A team's
+    check runs it on every machine before any seat starts (scripts/team.py)."""
+    why = headless_desktop.trouble(nc["headless_desktop"]) if nc["enabled"] else None
+    if why:
+        print(f"refuse {why}")
+    return 1 if why else 0
+
+
+def start(display: str, size: str, headless: bool = False) -> int:
     """Bring up a rootful Xwayland on `display`. Idempotent for an IDLE server.
 
     A server that already answers but still has a game attached is NOT left
@@ -301,6 +349,16 @@ def start(display: str, size: str) -> int:
     operator's compositor with an old, no-longer-relevant window in the mix
     instead of one unambiguous new one.
     """
+    if (not headless and os.environ.get("WAYLAND_DISPLAY")
+            and headless_desktop.has_monitor() is False):
+        print(f"ERROR: not starting {display}: {headless_desktop.NO_MONITOR}", file=sys.stderr)
+        return 1
+    if headless:
+        try:
+            headless_desktop.ensure_authority_file()      # before the first probe needs it
+        except headless_desktop.DesktopError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
     state = probe_display(display)
     if state == "up":
         try:
@@ -315,19 +373,26 @@ def start(display: str, size: str) -> int:
             # on a GPU-less Xvfb, and wingman captured an all-black frame.
             try:
                 from wingman.game_shutdown import find_nested_display_pids
-                ours = bool(find_nested_display_pids(display))
+                servers = find_nested_display_pids(display)
+                ours = bool(servers)
             except Exception:
-                ours = True
+                servers, ours = [], True
             if not ours:
                 owners = _x_socket_owner_pids(display)
                 print(f"ERROR: an X server answers on {display} but it is not the "
                       f"nested Xwayland (owner: {_describe_pids(owners)}). Stop it "
                       f"before starting a session.", file=sys.stderr)
                 return 1
-            print(f"nested display {display} already running (idle) — reusing")
-            return 0
-        print(f"nested display {display} already running with a game still "
-              f"attached — closing both and starting fresh")
+            desktop = headless_desktop.socket_path()
+            if not headless or (all(_on_desktop(pid, desktop) for pid in servers)
+                                and headless_desktop.draws(desktop)):
+                print(f"nested display {display} already running (idle) — reusing")
+                return 0
+            print(f"nested display {display} is not on a headless desktop that draws "
+                  f"— closing it and starting fresh")
+        else:
+            print(f"nested display {display} already running with a game still "
+                  f"attached — closing both and starting fresh")
         try:
             from wingman.game_shutdown import close_game, close_nested_display
             # Game first, same ordering as every other teardown here (ADR 099):
@@ -356,13 +421,8 @@ def start(display: str, size: str) -> int:
               f"Kill it before starting a session.", file=sys.stderr)
         return 1
 
-    if not os.environ.get("WAYLAND_DISPLAY"):
-        # Xwayland is a Wayland client: it needs the operator's compositor to
-        # attach its root window to. Stripping WAYLAND_DISPLAY is correct for
-        # the *game* (it stops Wine choosing winewayland.drv and bypassing the
-        # nested display) but fatal here, so the two must not share an env.
-        print("ERROR: WAYLAND_DISPLAY is unset - Xwayland has no compositor to "
-              "attach to. Run this target without the nested env.", file=sys.stderr)
+    env = _attach_env(headless)
+    if env is None:
         return 1
 
     # A server killed with SIGKILL, or one that crashed, leaves /tmp/.XN-lock
@@ -393,11 +453,17 @@ def start(display: str, size: str) -> int:
     # context manager is safe: the detached server keeps writing through its own
     # copy after this closes.
     # ADR 104 rev 2: choose placement from the host, not from a hardcoded flag.
-    host = host_output_size()
-    placement = "-fullscreen" if should_fullscreen(size, host) else "-decorate"
+    # ADR 272: no title bar on the headless desktop. Nobody moves that window, and
+    # drawing one loads GTK, which asks the login's settings portal for the theme.
+    # With nobody logged in the portal never answers, and the server hung for a
+    # minute at its start and at every reset (measured 2026-12-26).
+    host = headless_desktop.MONITOR if headless else host_output_size()
+    placement = ([] if headless else
+                 ["-fullscreen"] if should_fullscreen(size, host) else ["-decorate"])
     print(f"nested display {display}: host output "
           f"{'unknown' if host is None else f'{host[0]}x{host[1]}'}, "
-          f"geometry {size} — starting {placement.lstrip('-')}")
+          f"geometry {size} — starting "
+          f"{placement[0].lstrip('-') if placement else 'without a title bar'}")
 
     try:
         with open(SERVER_LOG, "ab", buffering=0) as log:
@@ -417,8 +483,8 @@ def start(display: str, size: str) -> int:
                 # refuses to start at all ("cannot use the decorate option
                 # when running fullscreen") — and is moot anyway: a fullscreen
                 # window has no decorations to draw.
-                ["Xwayland", display, "-geometry", size, placement],
-                stdout=log, stderr=log, env=host_session_env(),
+                ["Xwayland", display, "-geometry", size, *placement],
+                stdout=log, stderr=log, env=env,
                 start_new_session=True,   # outlive the make recipe that spawned us
             )
     except FileNotFoundError:
@@ -544,14 +610,14 @@ def cmd_setup(nc: dict) -> int:
     """Start the server iff the lane is enabled. A no-op otherwise."""
     if not nc["enabled"]:
         return 0
-    return start(nc["display"], nc["size"])
+    return start(nc["display"], nc["size"], nc["headless_desktop"])
 
 
 def main(argv) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command",
-                    choices=["start", "focus", "status", "stop", "env", "setup"])
+                    choices=["start", "focus", "status", "stop", "env", "setup", "check"])
     ap.add_argument("--nested", default=None,
                     help="override config: 1 enables the lane, 0 disables it")
     ap.add_argument("--display", default=None)
@@ -569,7 +635,9 @@ def main(argv) -> int:
     if a.command == "setup":
         return cmd_setup(nc)
     if a.command == "start":
-        return start(display, size)
+        return start(display, size, nc["headless_desktop"])
+    if a.command == "check":
+        return cmd_check(nc)
     if a.command == "focus":
         # A no-op when the lane is off, so it is safe as an unconditional
         # prerequisite of the on-screen run targets. Keyed on the RESOLVED

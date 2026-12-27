@@ -453,7 +453,9 @@ def snapshot_tree(repo: Path) -> str:
     with tempfile.TemporaryDirectory(prefix="wingman-fleet-") as tmp:
         scratch = Path(tmp) / "index"
         if index.exists():
-            shutil.copyfile(index, scratch)     # its stat cache makes the add fast
+            # Its stat cache makes the add fast. copy2 keeps its time: under a newer one git trusts
+            # the cache for a file edited again in the second that the index was written.
+            shutil.copy2(index, scratch)
         env = {**os.environ, "GIT_INDEX_FILE": str(scratch)}
         _git(repo, "add", "-A", env=env, timeout=120.0)
         return _git(repo, "write-tree", env=env)
@@ -494,28 +496,45 @@ def push_env() -> dict:
 
 
 # The data a peer flies that git does not carry: the maps (Design 020) with the airspace records
-# built from them (Design 017), and the trial shares (ADR 211).
-DEPLOY_DATA = ("test_screenshots/terrain/", "test_screenshots/trials/")
+# built from them (Design 017), the trial shares (ADR 211), and the pictures that a session matches
+# the special weapon's symbol and the INCOMING warning against. An entry that ends in a slash is a
+# folder. `special_weapon/` itself is not one: beside `glyphs/` it holds each host's own captures.
+# Every file config.yaml names must be under one of these (tests/test_fleet.py).
+DEPLOY_DATA = ("test_screenshots/terrain/", "test_screenshots/trials/",
+               "test_screenshots/special_weapon/glyphs/", "test_screenshots/INCOMING.png")
 # Where the push leaves that data in the peer's checkout (fleet/ is ignored). The peer copies it
 # into place at its own session start (`apply_data`), so a running session's data never changes.
 INCOMING = "fleet/incoming"
 
 
 def data_push_commands(host: PullHost, repo: Path, bwlimit_kbps: int) -> "list[list[str]]":
-    """rsync of the learned and map data to the peer's incoming folder. No --delete: a file VEDA
-    drops stays on the peer, which flies only the paths its config names.
-
-    The source ends in a slash, so rsync copies the folder's contents, not the folder itself
-    (Path drops the slash that DEPLOY_DATA's entries end in)."""
+    """rsync of DEPLOY_DATA to the peer's incoming folder. No --delete: a file VEDA drops stays on
+    the peer, which flies only the paths its config names."""
     remote = host.checkout_on_peer(repo)
     cmds = []
     for rel in DEPLOY_DATA:
-        if (Path(repo) / rel).is_dir():
+        source = _rsync_source(Path(repo), rel)
+        if source:
             cmds.append(["rsync", "-a", *RSYNC_SAFE, "--compress", "--mkpath",
                          f"--bwlimit={int(bwlimit_kbps)}", "--timeout=60",
                          "-e", _ssh_e(ssh_options()),
-                         f"{Path(repo) / rel}/", f"{host.address}:{remote}/{INCOMING}/{rel}"])
+                         source, f"{host.address}:{remote}/{INCOMING}/{_rsync_folder(rel)}"])
     return cmds
+
+
+def _rsync_source(root: Path, rel: str) -> "str | None":
+    """What rsync copies for the DEPLOY_DATA entry `rel` under `root`, or None when it is not there.
+    A folder keeps its slash, which Path drops, so rsync copies its contents and not the folder."""
+    path = root / rel
+    if rel.endswith("/"):
+        return f"{path}/" if path.is_dir() else None
+    return str(path) if path.is_file() else None
+
+
+def _rsync_folder(rel: str) -> str:
+    """The folder that `rel` lands in. A file's ends in a slash too, or rsync could take a folder
+    that is missing for the file's new name."""
+    return rel if rel.endswith("/") else f"{Path(rel).parent}/"
 
 
 def data_apply_commands(repo: Path) -> "list[list[str]]":
@@ -524,11 +543,11 @@ def data_apply_commands(repo: Path) -> "list[list[str]]":
     repo = Path(repo)
     cmds = []
     for rel in DEPLOY_DATA:
-        src = repo / INCOMING / rel
-        if src.is_dir():
+        source = _rsync_source(repo / INCOMING, rel)
+        if source:
             cmds.append(["rsync", "-a", "--mkpath", f"--exclude={RSYNC_PARTIAL_DIR}/",
                          f"--exclude={RSYNC_HOLDING_DIR}/", "--out-format=%n",
-                         f"{src}/", f"{repo / rel}"])
+                         source, f"{repo / _rsync_folder(rel)}/"])
     return cmds
 
 

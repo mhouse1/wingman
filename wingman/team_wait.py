@@ -69,13 +69,13 @@ class TeamWaitAlarm:
         self._entry = {"kind": "team_wait", "team": self._tag, "at": round(now, 3),
                        "waited_s": round(waited)}
         self._alarms.append(self._entry)
-        logger.error("%s: alone in the lobby for %.0f min, and the partner has not joined. "
-                     "This seat keeps waiting and does not fly alone. Check that the "
-                     "partner's session is running (ADR 262)", self._tag, waited / 60)
+        logger.error("%s: %.0f min in the lobby, and the party is not complete. This seat "
+                     "keeps waiting and does not fly without its team. Check that every "
+                     "other seat's session is running (ADR 262)", self._tag, waited / 60)
         self._notify()
 
     def _over(self) -> None:
         if self._entry is not None:
-            logger.info("%s: the wait for the partner is over after %.0f min (ADR 262)",
+            logger.info("%s: the wait for the team is over after %.0f min (ADR 262)",
                         self._tag, self._entry["waited_s"] / 60)
         self._since = self._entry = None

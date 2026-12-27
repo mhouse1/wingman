@@ -115,12 +115,64 @@ def test_make_r_loops_on_75_and_dry_run_starts_nothing():
                          text=True, timeout=60).stdout
     assert "while [ $status -eq 75 ]" in out
     assert "round-scores: " not in out           # the ingest did not run
-    recipe = Path("Makefile").read_text().split("\nr: $(GAME_LAUNCH_DEPS)\n", 1)[1]
+    recipe = Path("Makefile").read_text().split("\nr:\n", 1)[1]
     recipe = recipe.split("\n\n", 1)[0]
     assert "$(MAKE)" not in recipe and "$(CYCLE_MAKE)" in recipe
     # Wingman ran the ingest before the wait on exit 75; make runs it on any other exit.
     assert ("if [ $$status -ne 75 ]; then $(PYTHON_RUN) scripts/round-scores.py "
             "after-session; fi;") in recipe
+
+
+STAND_INS = {
+    # Each logs what it was called with. Wingman asks for one relaunch, then ends.
+    "python": """#!/bin/sh
+echo "python $*" >> "$LOG"
+case "$*" in *wingman.main*)
+  [ -e "$LOG.flown" ] && exit 0
+  touch "$LOG.flown"; exit 75;; esac
+""",
+    "make": """#!/bin/sh
+echo "make $*" >> "$LOG"
+case "$*" in *launch-game*) exit "$LAUNCH_STATUS";; esac
+""",
+}
+
+
+def _run_recipe_r(tmp_path, launch_status):
+    """(exit status, what ran) of `make r`'s own recipe with every command a stand-in. The recipe
+    comes from `make -n`, so no process here looks like a session to the launcher or a team."""
+    for name, body in STAND_INS.items():
+        path = tmp_path / name
+        path.write_text(body)
+        path.chmod(0o755)
+    recipe = subprocess.run(
+        ["make", "-n", "--no-print-directory", "r", f"PYTHON_RUN={tmp_path}/python",
+         f"CYCLE_MAKE={tmp_path}/make", "GAME_LAUNCH_DEPS=launch-game", "WINE_PREFIX=/prefix"],
+        capture_output=True, text=True, timeout=60, check=True).stdout
+    assert "uv run" not in recipe and "umu" not in recipe      # nothing real is left in it
+    log = tmp_path / "ran"
+    proc = subprocess.run(["sh", "-c", recipe], cwd=tmp_path, capture_output=True, text=True,
+                          timeout=60, env={"PATH": "/usr/bin:/bin", "LOG": str(log),
+                                           "LAUNCH_STATUS": str(launch_status)})
+    steps = {"session-start": "code", "launch-game": "game", "wingman.main": "wingman",
+             "session-end": "end", "after-session": "scores"}
+    return proc.returncode, [next(name for word, name in steps.items() if word in line)
+                             for line in log.read_text().splitlines()]
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="make not installed")
+def test_a_start_takes_the_pushed_code_before_it_opens_the_game(tmp_path):
+    """ADR 273, at the first start and at the relaunch."""
+    status, ran = _run_recipe_r(tmp_path, 0)
+    assert status == 0
+    assert ran == ["code", "game", "wingman", "end", "code", "game", "wingman", "end", "scores"]
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="make not installed")
+def test_a_game_that_does_not_open_ends_the_start_with_the_new_code_in_place(tmp_path):
+    """2026-12-26: a pushed fix never reached the machine, whose game did not open without it."""
+    status, ran = _run_recipe_r(tmp_path, 2)
+    assert status == 2 and ran == ["code", "game"]
 
 
 def test_the_cycles_stop_waits_while_the_operator_holds_the_lobby():

@@ -64,7 +64,7 @@ def test_each_fleet_folder_is_a_host_and_veda_comes_first(tmp_path):
 def test_a_row_takes_its_host_in_its_column_and_its_tags():
     (row,) = rs.with_host(rs.rows_from_stats(_stats()), "impulse")
     assert row.host == "impulse" and row.tags["host"] == "impulse"
-    assert row.tags["account"] == "mobius4"
+    assert row.tags["account"] == "dan"
     first = next(csv.reader(io.StringIO(rs.rounds_csv([row]))))
     assert first[rs.COLUMNS.index("host")] == "impulse"
 
@@ -200,6 +200,14 @@ def test_the_host_box_comes_first_and_shows_veda_until_changed():
     assert host["allValue"] == "'%'"
 
 
+def test_the_host_box_lists_a_machine_from_its_first_session():
+    """2026-12-26: a third machine had two sessions loaded and no finished round, and the box,
+    filled from the rounds alone, did not offer it."""
+    query = _dashboard()["templating"]["list"][0]["query"]
+    assert "SELECT host FROM rounds" in query and "SELECT host FROM session_cards" in query
+    assert "UNION\n" in query, "each host once"
+
+
 def test_every_panel_but_the_fleet_ones_keeps_to_the_picked_host():
     for p in _dashboard()["panels"]:
         for t in p["targets"]:
@@ -213,6 +221,16 @@ def test_the_boxes_list_only_the_picked_hosts_values():
     boxes = {v["name"]: v for v in _dashboard()["templating"]["list"]}
     for name in ("account", "jet", "version"):
         assert "host LIKE ${host:sqlstring}" in boxes[name]["query"], name
+
+
+def test_each_box_has_a_value_for_a_host_with_no_rounds():
+    """2026-12-26: with a machine picked before its first round, the Account, Jet and Version
+    boxes were empty, All became IN (), and Postgres refused five queries."""
+    boxes = {v["name"]: v["query"] for v in _dashboard()["templating"]["list"]}
+    for name, value in (("account", "'no account'"), ("jet", "'not recorded', 0"),
+                        ("version", "'none yet'")):
+        assert re.search(rf"SELECT {re.escape(value)} WHERE NOT EXISTS \(SELECT 1 FROM \w+\s+"
+                         r"WHERE [^)]*host LIKE \$\{host:sqlstring\}\)", boxes[name]), name
 
 
 def test_the_change_markers_show_only_at_veda():
@@ -229,7 +247,7 @@ def test_a_resource_session_is_its_start_and_its_host():
 
 def test_the_fleet_panels_compare_hosts_from_the_cards_and_shared_hours():
     fleet = {p["title"]: p for p in _dashboard()["panels"] if p["title"].startswith("Fleet:")}
-    assert len(fleet) == 10     # with the teams' four (ADRs 258, 259) and ADR 265's watch
+    assert len(fleet) == 14     # with the teams' four (ADRs 258, 259) and ADR 265's watch
     tick = fleet["Fleet: tick p95 per session by host"]["targets"][0]["rawSql"]
     assert "FROM session_cards" in tick and "host AS metric" in tick
     shared = fleet["Fleet: wingman by host and jet in shared hours"]["targets"][0]["rawSql"]
@@ -244,6 +262,63 @@ def test_the_fleet_panels_compare_hosts_from_the_cards_and_shared_hours():
     red = [o for o in parity["fieldConfig"]["overrides"]
            if o["properties"][0]["value"][0]["options"]["different"]["color"] == "red"]
     assert len(red) == 3
+
+
+def _fleet_panel(name):
+    return next(p for p in _dashboard()["panels"] if p["title"] == f"Fleet: {name}")
+
+
+def test_the_systems_table_has_a_row_for_every_machine_with_a_session():
+    """Operator, 2026-12-26: see how the systems perform. A machine that has flown no round, or
+    read nothing, keeps its row with those figures blank."""
+    panel = _fleet_panel("how each system performs")
+    sql = panel["targets"][0]["rawSql"]
+    assert "FROM latest l\n" in sql and "FROM session_cards" in sql
+    for part in ("counts c", "scores s", "ticks t", "timings m", "samples r"):
+        assert f"LEFT JOIN {part} USING (host)" in sql, part
+    columns = set(re.findall(r'AS "([^"]+)"', sql))
+    named = {o["matcher"]["options"] for o in panel["fieldConfig"]["overrides"]}
+    assert named <= columns, named - columns
+    for name in columns - {"Host", "Latest session", "CPU"}:
+        assert f"{name}" in panel["description"] or name in ("CPU hottest",), name
+
+
+def test_the_tick_by_host_counts_only_sessions_that_flew_a_round():
+    """2026-12-26: a machine that had only sat in the lobby read a p95 of 0.13 s, against 1.5 s
+    on VEDA in battle, and would have shown as the fastest."""
+    chart = _fleet_panel("tick p95 per session by host")["targets"][0]["rawSql"]
+    assert "(run_id, host) IN (SELECT run_id, host FROM rounds" in chart
+    table = _fleet_panel("how each system performs")["targets"][0]["rawSql"]
+    assert "FROM cards JOIN flown USING (host, run_id)" in table
+
+
+def test_the_games_frame_rate_is_shown_for_every_host():
+    """Operator, 2026-12-27. A round whose figure was not read is left out, never drawn as 0."""
+    chart = _fleet_panel("game FPS per round by host")
+    sql = chart["targets"][0]["rawSql"]
+    assert "avg_fps AS value" in sql and "avg_fps IS NOT NULL" in sql and "${host" not in sql
+    table = _fleet_panel("how each system performs")
+    assert 'round(c.fps::numeric, 1) AS "Game FPS"' in table["targets"][0]["rawSql"]
+    assert "sum(fps) / nullif(sum(timed), 0) AS fps" in table["targets"][0]["rawSql"]
+    assert chart["gridPos"]["y"] == table["gridPos"]["y"] + table["gridPos"]["h"]
+    spots = [(p["gridPos"]["x"], p["gridPos"]["y"]) for p in _dashboard()["panels"]]
+    assert len(set(spots)) == len(spots) and len({p["id"] for p in _dashboard()["panels"]}) == len(spots)
+
+
+def test_a_host_keeps_one_colour_on_every_chart_by_host():
+    """VEDA yellow, Impulse green, and any further machine purple, matched without its name: the
+    repository is public, so a third host is named in config.local.yaml only (Design 023)."""
+    charts = [p for p in _dashboard()["panels"] if p["type"] == "timeseries"
+              and any("host AS metric" in t["rawSql"] for t in p["targets"])]
+    assert len(charts) == 10
+    for p in charts:
+        rules = {o["matcher"]["options"]: o["properties"][0]["value"]["fixedColor"]
+                 for o in p["fieldConfig"]["overrides"]}
+        (other,) = set(rules) - {"veda", "impulse"}
+        assert rules == {"veda": "yellow", "impulse": "green", other: "purple"}, p["title"]
+        pattern = re.compile(other.strip("/"))
+        assert pattern.search("a-third-host") and pattern.search("impulse-2")
+        assert not pattern.search("veda") and not pattern.search("impulse"), p["title"]
 
 
 def _view(schema, name):

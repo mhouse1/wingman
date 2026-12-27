@@ -4,9 +4,10 @@
 # Automates (numbers match the Step sections below):
 #   1. Flatpak
 #   2. Heroic Games Launcher install
-#   3. Proton-GE-latest download into Heroic's tools directory (so the Wingman
-#      Makefile's PROTON_ROOT default resolves without an override — Heroic
-#      left to its own defaults does not always pick GE-Proton)
+#   3. Proton-GE's newest release into Heroic's tools directory, under its own
+#      version's name. The Makefile looks for the build Heroic keeps current
+#      (GE-Proton-latest or Proton-CachyOS-latest), which Heroic installs as the
+#      game first starts; the preflight at the end says whether it is there
 #   4. i386 multiarch + 32-bit GL/Vulkan libs (Steam Runtime container
 #      requirement — needed even though MetalStorm itself is 64-bit)
 #   5. uv install, then scripts/upgrade-linux.sh (ADR 154): the .venv on a
@@ -105,27 +106,29 @@ fi
 info "Fetching latest Proton-GE release info from GitHub..."
 RELEASE_JSON=$(curl -sf "https://api.github.com/repos/GloriousEggroll/proton-ge-custom/releases/latest")
 TAG=$(echo "$RELEASE_JSON" | grep '"tag_name"' | head -1 | cut -d'"' -f4)
-TARBALL_URL=$(echo "$RELEASE_JSON" | grep "browser_download_url" | grep "\.tar\.gz\"" | head -1 | cut -d'"' -f4)
+# Each release carries an aarch64 build too, listed first: take the x86_64 one by name.
+TARBALL_URL=$(echo "$RELEASE_JSON" | grep "browser_download_url" | grep -- "-x86_64\.tar\.gz\"" | head -1 | cut -d'"' -f4 || true)
 
 if [[ -z "$TAG" || -z "$TARBALL_URL" ]]; then
-    warn "Could not fetch Proton-GE release info. Check your internet connection."
+    warn "Could not find an x86_64 Proton-GE release. Check your internet connection."
     warn "Download manually from https://github.com/GloriousEggroll/proton-ge-custom/releases"
-    warn "Extract into: ${PROTON_DIR}/"
+    warn "Extract the x86_64 tarball into: ${PROTON_DIR}/"
 else
-    PROTON_NAME="${TAG}"   # e.g. GE-Proton9-27
+    # The archive's own top folder, e.g. GE-Proton11-19-x86_64
+    PROTON_NAME="$(basename "$TARBALL_URL" .tar.gz)"
     INSTALL_PATH="${PROTON_DIR}/${PROTON_NAME}"
 
     if [[ -d "$INSTALL_PATH" ]]; then
-        info "Proton-GE ${TAG} already installed at ${INSTALL_PATH}"
+        info "${PROTON_NAME} already installed at ${INSTALL_PATH}"
     else
-        info "Downloading Proton-GE ${TAG}..."
+        info "Downloading ${PROTON_NAME}..."
         mkdir -p "$PROTON_DIR"
         TMP=$(mktemp -d)
-        curl -L --progress-bar "$TARBALL_URL" -o "${TMP}/${TAG}.tar.gz"
+        curl -L --progress-bar "$TARBALL_URL" -o "${TMP}/${PROTON_NAME}.tar.gz"
         info "Extracting..."
-        tar -xf "${TMP}/${TAG}.tar.gz" -C "$PROTON_DIR"
+        tar -xf "${TMP}/${PROTON_NAME}.tar.gz" -C "$PROTON_DIR"
         rm -rf "$TMP"
-        info "Proton-GE ${TAG} installed to ${INSTALL_PATH}"
+        info "${PROTON_NAME} installed to ${INSTALL_PATH}"
     fi
 fi
 
@@ -222,18 +225,21 @@ fi
 echo ""
 echo -e "${GRN}${BLD}Setup complete.${RST}"
 echo ""
+info "What the machine has, and what a launch of the game still lacks:"
+make -C "${REPO_ROOT}" --no-print-directory preflight || true
+echo ""
 echo "Next steps:"
-echo "  • Check what Proton build Heroic actually installed — this script's Proton-GE"
-echo "    download should make the Wingman Makefile default (PROTON_ROOT) resolve"
-echo "    without an override, but confirm with:"
+echo "  • A [WARN] on proton: start the game once in Heroic, which installs its own build,"
+echo "    or set PROTON_ROOT to one of these (job aid 010, Step 9):"
 echo "      ls ${PROTON_DIR}/"
 echo "  • If the game crashes instantly with a Xalia/SDL 'No displays available' error,"
 echo "    export PROTON_USE_XALIA=0 before launching (see job-aid 010 troubleshooting)."
 echo "  • Then run Wingman from the repo root:"
-echo "      make preflight   # verify dependencies"
+echo "      make preflight   # again, once a [WARN] above is fixed"
 echo "      make g           # launch the game alone first, confirm it comes up windowed"
 echo "      make r           # start Wingman"
 echo "  • After every Ubuntu release upgrade, and after pulling a dependency change,"
 echo "    run 'make upgrade-linux' before anything else (ADR 154)."
 echo ""
-echo "See docs/job-aids/010-run-metalstorm-on-linux.md for the full troubleshooting table."
+echo "Next: docs/job-aids/015-provision-a-wingman-machine.md, step A3 — bindings, accounts,"
+echo "the fleet and a team. Troubleshooting: docs/job-aids/010-run-metalstorm-on-linux.md."

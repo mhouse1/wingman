@@ -26,8 +26,11 @@ and be able to compare if wingman runs better on VEDA or impulse". The request c
    content. VEDA's existing rows become `host = veda`.
 4. **The hosts fly the same code, config and data, or the comparison means nothing.**
    - At each of its session starts, VEDA pushes the working tree it is about to fly to each peer
-     (operator, 2026-12-22). The terrain data, the airspace records and the trial shares go with it.
-   - A peer switches to the pushed tree at its own next session start, never in mid-session.
+     (operator, 2026-12-22). The terrain data, the airspace records, the trial shares and the
+     pictures a session matches the screen against go with it.
+   - A peer switches to the pushed tree at its own next session start, before it opens the game
+     ([ADR 273](../adr/273-a-peer-takes-the-pushed-code-before-it-opens-the-game.md)), never in
+     mid-session.
    - Each session records a machine card: hardware, OS, the tree's hash and the config hash. The
      dashboard compares hosts only where the cards match.
 5. **Two comparisons, two methods.**
@@ -90,6 +93,12 @@ From Phase 6 the instances exchange intent with each other directly.
 - **VEDA** is the operator's main machine and the only dashboard host
   ([ADR 100](../adr/100-repository-growth-and-generated-artifacts.md) D8). **Impulse** is the second
   instance.
+- **A machine with nobody logged in** flies on a headless desktop of wingman's own
+  ([ADR 272](../adr/272-a-machine-with-nobody-logged-in-flies-on-a-headless-desktop.md)), and a team's check
+  refuses one whose desktop has no monitor.
+- **A third machine** joins as a peer (operator, 2026-12-25), to fly the third seat of team delta
+  ([ADR 267](../adr/267-a-team-may-have-more-than-one-member-and-no-seat-readies-until-the-party-is-full.md)).
+  Its name and address are in `config.local.yaml` only.
 - **The premise** (operator): every instance runs the same Ubuntu LTS release, on one wifi LAN.
 - **The same accounts** (operator, 2026-12-22).
   - An account prefix such as `acct2` logs in the same game account on every host. The ingest's
@@ -303,6 +312,8 @@ sequenceDiagram
   - Every panel gets a `host` variable, as `account` and `jet` work today. It defaults to `veda`,
     so the existing panels keep their meaning on the day Impulse's 2,422 backfilled rounds land.
     The Fleet row shows every host.
+    The box lists every host with a session on record, so a new machine can be picked before its
+    first round.
   - The change markers (`grafana/changes.yaml`) say when a change went live on VEDA. They show only
     when the variable is `veda`, because a peer took each change at a different time.
 
@@ -344,19 +355,32 @@ so the card stays out of every tracked file.
 automatically, and a peer applies the pushed tree at its own session boundary.
 
 1. **Snapshot.** At each VEDA session start, VEDA writes its working tree into a throwaway git
-   index. This happens in the `make r` recipe before wingman starts, and at each ADR 202 relaunch.
+   index. This happens in the `make r` recipe before the game launch, and at each ADR 202 relaunch.
    - The index holds every tracked file as it is on disk, and every untracked file that
      `.gitignore` does not exclude.
    - `git write-tree` gives the tree's hash, and `git commit-tree` a commit on top of `HEAD`.
    - VEDA's own index and branch do not change.
 2. **Push.** VEDA pushes that commit to each reachable peer's checkout as `refs/fleet/deploy`, over
    the operator's SSH login.
-   - With it, rsync copies `test_screenshots/terrain/` and `test_screenshots/trials/` into the
-     peer's `fleet/incoming/`. The terrain data is 757 MB the first time, then only its changes.
+   - With it, rsync copies the data that git ignores and a session reads into the peer's
+     `fleet/incoming/`: `test_screenshots/terrain/`, `test_screenshots/trials/`,
+     `test_screenshots/special_weapon/glyphs/` (the special weapon's symbols) and
+     `test_screenshots/INCOMING.png` (the missile warning). The terrain data is 757 MB the first
+     time, then only its changes.
+   - The list is `DEPLOY_DATA` in `wingman/fleet.py`. `tests/test_fleet.py` fails when
+     `config.yaml` names a file outside it.
+   - Until 2026-12-26 the symbols and the warning's picture were missing from the list. A session
+     with no symbols does not look for one, so a peer never pressed a special weapon it knows by
+     its symbol, nor an unknown one
+     ([ADR 190](../adr/190-an-unknown-special-weapon-is-pressed-whenever-it-is-lit.md)). It used
+     only those that a jet's own profile names. A comparison of hosts over rounds flown before
+     that date includes this difference. The missing warning picture made none: in 165 of VEDA's
+     logs, OCR made every detection and the picture none.
    - The push runs detached, so VEDA's session starts at once. Its output goes to
      `fleet/deploy.log`, and a lock keeps two pushes from overlapping.
    - A peer that is off is skipped, and gets the next start's push.
-3. **Apply.** At each of the peer's own session starts, its `make r` recipe first copies
+3. **Apply.** At each of the peer's own session starts, before the game launch
+   ([ADR 273](../adr/273-a-peer-takes-the-pushed-code-before-it-opens-the-game.md)), its `make r` recipe first copies
    `fleet/incoming/` into `test_screenshots/`, leaving out a transfer still under way. A running
    session's data therefore never changes under it. It then checks out `refs/fleet/deploy`,
    detached and forced, when that tree differs from the one the peer has.
@@ -366,8 +390,10 @@ automatically, and a peer applies the pushed tree at its own session boundary.
      step goes back to the previous tree, which `refs/fleet/previous` keeps with the peer's own
      edits, and says so. It does not try that pushed tree again. A tree pushed in the middle of an
      edit, with a config key its schema does not yet declare, is caught here.
-   - The running `make` keeps the recipe it started with. A changed `Makefile` takes effect at the
-     operator's next `make r`.
+   - The game launch runs in a `make` of its own, so it uses the pushed `Makefile` at once. The `r`
+     recipe around it keeps the text it started with until the next `make r`.
+   - The check does not cover the launch code. A fault there stops the next start, and another push
+     repairs it, because the apply comes first.
 
 - **Why a commit, not a file copy.** A commit of the whole tree carries new files that are not yet
   added. Checking it out also removes files that VEDA deleted or renamed. A copy of `git ls-files`
@@ -467,8 +493,18 @@ slower reaction, for example, should show as fewer missiles survived.
 
 **Fleet panels on the dashboard** (Phase 1a, from a `session_cards` table that holds each run
 file's card and tick summary).
-- Machine figures by host: the tick's p95 and the CPU temperature at session end, one point per
-  session, one colour per host.
+- **How each system performs** (operator, 2026-12-26): a table with a row per machine over the time
+  range, from its first session on: rounds, jet-adjusted score, tick p95 and late ticks, OCR read
+  time, missile warning to flares, CPU temperature, load, peak memory, power profile and CPU. A
+  figure a machine has not recorded yet is blank.
+- Machine figures by host: the tick's p95, the CPU temperature at session end, the OCR read time and
+  the missile warning to flares, one point per session.
+- The tick, in the table and the chart, counts only sessions in which wingman flew a round. Lobby
+  ticks are quick on any machine: on 2026-12-26 the third machine had only sat in the lobby, and its
+  p95 of 0.13 s would have ranked it ahead of VEDA's 1.5 s.
+- One colour per host on every chart by host: VEDA yellow, Impulse green, any other machine purple.
+  The rule matches "any other", so the third machine's name stays out of the dashboard file. A
+  fourth machine needs a colour rule of its own.
 - Outcome by host and jet, from the hours in which two or more hosts flew: rounds, mean score with
   its interval, kills and deaths.
 - Parity: each host's latest tree, config hash and trial shares against VEDA's, then its terrain
@@ -680,7 +716,7 @@ Tests, replays and clones therefore run none of it. Real host names and addresse
 |---|---|---|
 | `make fleet-check` | Any | For each peer: the name resolves, SSH answers, the pull key reads only the outbox, the clocks agree within 100 ms, the Ubuntu release matches, and the tree hashes match. It prints pass or fail per check, not the values |
 | `make fleet-pull` | VEDA | Pulls each peer's finished files, then runs the ingest when the stack is up |
-| `make fleet-deploy [HOST=<peer>]` | VEDA | Pushes the working tree, the terrain data and the trial shares to the peer, or to every peer, now instead of at VEDA's next session start |
+| `make fleet-deploy [HOST=<peer>]` | VEDA | Pushes the working tree and the data in `DEPLOY_DATA` (terrain, trial shares, pictures) to the peer, or to every peer, now instead of at VEDA's next session start |
 | `make fleet-backfill` | Peer | Once: copies the peer's existing run files, stats files and rotated logs into its outbox |
 | `make fleet-status` | VEDA | Shows each peer's last pull, last heartbeat, state, parity, and the account prefix of its latest session |
 | `make install-fleet-timer` | VEDA | Installs the systemd user timer that runs `fleet-pull` every 15 minutes, and from Phase 3 the listener service |
@@ -689,7 +725,7 @@ Tests, replays and clones therefore run none of it. Real host names and addresse
 
 - On VEDA: the snapshot and push at each session start, and the pull before the after-session
   ingest.
-- On a peer: the apply at each session start, and the outbox steps.
+- On a peer: the apply at each session start, before the game opens, and the outbox steps.
 
 ### Files
 
@@ -739,11 +775,13 @@ flowchart TD
 | 6 | Coordination in shadow. Intent messages and `COORD:` lines | 5 | The rate of conflicts (two instances on one base or one target) is measured |
 | 7 | Design 004's base split, flown as a per-round trial | 6, the SAF requirement, and Design 004 revised | Its trial verdict, on score within sessions |
 | 8 | Design 002's roles, flown as a per-round trial | 6, and Design 002 revised against ACS | Its trial verdict |
-| 9 | A third instance | 3 | Joining takes config and a key only. The transport is re-assessed for N hosts |
+| 9 | A third instance | 3 for the live link. The data link needs 1b only: every peer in `fleet.pull.hosts` is pulled from, pushed to and checked alike, so a third machine joins it by [Job Aid 015](../job-aids/015-provision-a-wingman-machine.md) | Joining takes config and a key only. The transport is re-assessed for N hosts |
 
 ### Operator setup (Phases 0 and 1)
 
-Nothing switches the fleet on by itself. These steps are the operator's, in order.
+Nothing switches the fleet on by itself. These steps are the operator's, in order. They are how Impulse
+joined. For another machine follow [Job Aid 015](../job-aids/015-provision-a-wingman-machine.md), which
+starts from a fresh install, checks each step, and has the ssh host key and the team's seats as well.
 
 The order matters because the peer starts on code that predates the fleet. Its `Makefile` has no
 fleet steps and no `fleet-backfill`, and its schema refuses a `fleet:` key: wingman stops at startup
@@ -776,7 +814,7 @@ gains `fleet:` after it.
    - "Same tree" fails whenever VEDA's tree has changed since the last push, until the next push.
    - The clock check fails beyond 100 ms. It matters for Phase 3's live link, not for the
      dashboard.
-7. Both hosts fly at once only on different accounts: the game signs an account out of one
+7. Hosts fly at once only on different accounts: the game signs an account out of one
    device when another signs in. Until Phase 2's account schedule, the operator picks them.
 
 ## Validation

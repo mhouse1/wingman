@@ -277,11 +277,11 @@ def register_hotkeys(ctrl, keyboard_module) -> None:
                     # A deferred action that cannot be recalled is a trap:
                     # the operator waits minutes with no way back except
                     # killing the process (ADR 094).
-                    ctrl._finish_round_event.clear()
+                    ctrl.request_finish_round(False)
                     logger.info("\033[93m🏁 FINISH ROUND: cancelled — the "
                                 "session continues\033[0m")
                     return
-                ctrl._finish_round_event.set()
+                ctrl.request_finish_round(True)
                 # Pressed in the lobby the stop is immediate: the main loop's
                 # safe point is already true, and the quick-scan is now barred
                 # from starting another round. Say which one is happening -
@@ -289,8 +289,8 @@ def register_hotkeys(ctrl, keyboard_module) -> None:
                 # long wait and invites a second press.
                 if _st is not None and _st not in BATTLE_STATES:
                     logger.info("\033[93m🏁 FINISH ROUND: requested in %s — no "
-                                "round in progress, stopping now and closing "
-                                "MetalStorm (ADR 094).\033[0m", _st.name)
+                                "round in progress: out of any queue, then closing "
+                                "MetalStorm (ADR 094, ADR 270).\033[0m", _st.name)
                 else:
                     logger.info("\033[93m🏁 FINISH ROUND: requested — wingman will "
                                 "stop at the next lobby, then close MetalStorm "

@@ -138,7 +138,9 @@ def test_request_and_cancel_toggle():
     assert Controller.finish_round_requested(c) is False
     Controller.request_finish_round(c, True)
     assert Controller.finish_round_requested(c) is True
-    Controller.request_finish_round(c, False)      # V3 — a second press cancels
+    Controller.request_finish_round(c, True)  # repeated socket finish is idempotent
+    assert Controller.finish_round_requested(c) is True
+    Controller.request_finish_round(c, False)  # V3 — a second press cancels
     assert Controller.finish_round_requested(c) is False
 
 

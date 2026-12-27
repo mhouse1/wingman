@@ -48,6 +48,7 @@ sys.path.insert(0, str(REPO))
 from wingman import session_compare, team_rounds  # noqa: E402
 from wingman.config_local import merge, read_overlay  # noqa: E402
 from wingman.fleet import HOST_NAME, RESERVED_HOST_NAMES  # noqa: E402
+from wingman.game_stats import match_logged, note_match  # noqa: E402
 from wingman.config_schema import ConfigError, assert_valid_config, schema_default  # noqa: E402
 
 CONFIG = REPO / "wingman" / "config.yaml"
@@ -61,6 +62,9 @@ CURRENT_LOG = REPO / "wingman.log"
 FLEET_DIR = REPO / "fleet"
 # ADR 265: the slow spells and arena exits of rounds flown before they were recorded.
 FAULT_BACKFILL = team_rounds.BACKFILL_DIR / "round_faults.json"
+# The game's own figures for rounds flown before the session's file held them, off its log. The
+# ingest writes it, once a session (`with_logged_games`).
+GAME_BACKFILL = team_rounds.BACKFILL_DIR / "game_stats.json"
 CHANGES = REPO / "grafana" / "changes.yaml"
 SCHEMA = REPO / "grafana" / "schema.sql"
 COMPOSE = REPO / "grafana" / "compose.yaml"
@@ -78,7 +82,7 @@ LOG_MATCH_S = 5.0
 
 COLUMNS = ("run_id", "mission_index", "started_at", "ended_at", "score", "kills",
            "deaths", "assists", "wingman_version", "tags", "manual_takeovers", "host", "pair",
-           "crashes", "slow_spells", "slow_s", "arena_exits")
+           "crashes", "slow_spells", "slow_s", "arena_exits", "avg_fps")
 # Each table's key. Every key holds `host` (Design 023): two hosts fly the same account
 # prefixes, so two sessions on two hosts can share a run_id or a start second.
 ROUND_KEY = ("run_id", "mission_index", "host")
@@ -169,14 +173,16 @@ class Round:
     # dashboard charts it apart from wingman's own rounds (operator, 2026-10-29).
     manual_takeovers: int = 0
     host: str = VEDA_HOST
-    # ADR 258: the round a team's two seats flew together, named after the leader's; the
-    # same on both rows. None for a round with no partner's round.
+    # ADR 258: the round a team's seats flew together, named after the leader's; the same
+    # on every seat's row. None for a round that lacks a seat's.
     pair: "str | None" = None
     # ADR 265: what went wrong in the round. None: not recorded, which is not zero.
     crashes: "int | None" = None        # deaths the kill card named nobody for
     slow_spells: "int | None" = None    # spells under 300 KPH (ADR 264), and the seconds in them
     slow_s: "float | None" = None
     arena_exits: "int | None" = None    # RETURN TO BATTLE, confirmed
+    # The match's mean frame rate, the game's own figure. None: the game's was not read.
+    avg_fps: "float | None" = None
 
     @property
     def key(self) -> "tuple[str, int, str]":
@@ -245,9 +251,10 @@ class Ranking:
 MAIN_ACCOUNT = "main"
 # The pilot who logs in on each prefix (operator, 2026-10-31). A run_id names the
 # prefix, not the make target, so this holds on both sides of the Makefile's swap
-# of r and r1. The numbers do not line up: acct1 is mobius0, the main prefix mobius1.
+# of r and r1. The numbers do not line up: acct1 is mobius0, the main prefix mobius1,
+# and acct4 is Dan, not mobius4 (operator, 2026-12-26).
 ACCOUNT_NAMES = {"acct1": "mobius0", MAIN_ACCOUNT: "mobius1", "acct2": "mobius2",
-                 "acct3": "mobius3", "acct4": "mobius4"}
+                 "acct3": "mobius3", "acct4": "dan"}
 
 # The pilot of a session whose log names no run_id: it ended before its run file,
 # and it started before PerformanceTracker named the run_id at the start
@@ -302,9 +309,49 @@ def read_fault_backfill(path: "Path | None" = None) -> dict:
         return {}
 
 
-def rows_from_stats(data: dict, faults: "dict | None" = None) -> "list[Round]":
+def games_in_log(lines, missions: "list[dict]") -> "dict[str, dict]":
+    """{mission index: the game's figures for its match} off its session's log."""
+    rounds = [dict(m) for m in missions]
+    for line in lines:
+        if "GAME STATS" not in line:
+            continue
+        stats, at = match_logged(line), line_time(_ANSI_RE.sub("", line))
+        if stats is not None and at is not None:
+            note_match(stats, at.timestamp(), rounds)
+    return {str(m["index"]): m["game"] for m in rounds if m.get("game")}
+
+
+def with_logged_games(known: dict, sessions, logs) -> dict:
+    """`known` ({run_id: `games_in_log`'s}) and every session it lacks, off its log. A session
+    whose own file holds the figures needs none, and one whose log is not here yet waits for a
+    later load."""
+    starts = [(start, path) for path in logs if (start := log_start(path)) is not None]
+    found = dict(known)
+    for data in sessions:
+        run_id, missions = str(data.get("run_id", "")), data.get("missions") or []
+        began = session_start(run_id)
+        if began is None or not missions or run_id in found or any("game" in m for m in missions):
+            continue
+        path = next((p for start, p in starts
+                     if abs((start - began).total_seconds()) <= LOG_MATCH_S), None)
+        if path is not None:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                found[run_id] = games_in_log(fh, missions)
+    return found
+
+
+def write_game_backfill(hosts: dict) -> None:
+    GAME_BACKFILL.parent.mkdir(parents=True, exist_ok=True)
+    tmp = GAME_BACKFILL.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({"hosts": hosts}, sort_keys=True), encoding="utf-8")
+    tmp.replace(GAME_BACKFILL)
+
+
+def rows_from_stats(data: dict, faults: "dict | None" = None,
+                    games: "dict | None" = None) -> "list[Round]":
     """One row per click-to-finish mission of a session's stats file, with its
-    manual takeovers counted. `faults` is the session's backfill (ADR 265). None for a
+    manual takeovers counted. `faults` is the session's backfill (ADR 265), and `games`
+    its game figures off its log. None for a
     file from before the reader (no `round_performance` block): its rounds were never
     read, and counting them as unread would drag the read rate down."""
     if "round_performance" not in data:
@@ -319,6 +366,7 @@ def rows_from_stats(data: dict, faults: "dict | None" = None) -> "list[Round]":
         if start is None or duration is None:
             continue
         perf = mission.get("performance") or {}
+        game = mission.get("game") or (games or {}).get(str(mission["index"])) or {}
         rows.append(Round(
             run_id, int(mission["index"]),
             datetime.fromtimestamp(start, timezone.utc),
@@ -327,7 +375,8 @@ def rows_from_stats(data: dict, faults: "dict | None" = None) -> "list[Round]":
             data.get("wingman_version"),
             {**base, **_string_tags(mission.get("tags"))},     # a mission's own tags win
             int(mission.get("manual_takeover_count") or 0),
-            **faults_of(mission, (faults or {}).get(str(mission["index"])))))
+            **faults_of(mission, (faults or {}).get(str(mission["index"]))),
+            avg_fps=game.get("avg_fps")))
     return rows
 
 
@@ -339,17 +388,18 @@ def with_team_tags(rows: "list[Round]", backfill: dict, host: str) -> "list[Roun
 
 
 def with_pairs(rows, within_s: float) -> "list[Round]":
-    """ADR 258: `rows` with `pair` set on both seats' rows of each round a team flew
-    together."""
+    """ADR 258: `rows` with `pair` set on every seat's row of each round a team flew
+    together, all its seats."""
     seats = [team_rounds.SeatRound(r.key, r.tags[team_rounds.TEAM], r.tags[team_rounds.SEAT],
                                    r.tags.get(team_rounds.PARTY, team_rounds.UNKNOWN),
-                                   r.started_at.timestamp())
+                                   r.started_at.timestamp(), r.tags.get("account", ""),
+                                   int(r.tags.get(team_rounds.SEATS, 2)))
              for r in rows if r.started_at is not None
              and team_rounds.TEAM in r.tags and team_rounds.SEAT in r.tags]
     names = {}
-    for leader, member in team_rounds.pair_rounds(seats, within_s):
-        run_id, index, _host = leader.key
-        names[leader.key] = names[member.key] = f"{run_id}:{index}"
+    for together in filter(team_rounds.whole, team_rounds.pair_rounds(seats, within_s)):
+        run_id, index, _host = together[0].key
+        names.update((seat.key, f"{run_id}:{index}") for seat in together)
     return [replace(r, pair=names.get(r.key)) for r in rows]
 
 
@@ -360,14 +410,15 @@ STANDING_COLUMNS = (
     "team", "rounds", "left_out", "sessions",
     "score", "score_low", "score_high", "score_firm", "score_verdict",
     "leader", "member", "kills", "deaths", "assists",
-    "adjusted", "adjusted_low", "adjusted_high", "adjusted_firm", "adjusted_verdict", "jets")
+    "adjusted", "adjusted_low", "adjusted_high", "adjusted_firm", "adjusted_verdict", "jets",
+    "seats", "seat_score")
 # VEDA's rounds in a jet outside a team before a team's round in it is jet-adjusted: the
 # team_rounds view leaves `adjusted` NULL below it.
 BASELINE_ROUNDS = 5
 _TEAM_ROUNDS_SQL = ("SELECT row_to_json(t) FROM (\n"
                     "    SELECT team, session, leader_jet, member_jet, leader_baseline,\n"
                     "           member_baseline, leader_score, member_score, team_score,\n"
-                    "           kills, deaths, assists, adjusted\n"
+                    "           kills, deaths, assists, adjusted, seats\n"
                     "    FROM team_rounds ORDER BY started_at) t;\n")
 
 
@@ -406,7 +457,7 @@ def _verdicts(sessions: "dict[str, list]") -> "dict[str, str]":
 
 
 def _jets(flown) -> str:
-    """The pairs of jets a team flew, the most flown first, with their rounds."""
+    """The jets a team flew together, the most flown first, with their rounds."""
     pairs: "dict[tuple, int]" = {}
     for r in flown:
         key = (r["leader_jet"] or "not read", r["member_jet"] or "not read")
@@ -423,16 +474,22 @@ def _no_baseline(rounds) -> str:
 
 
 def standings(rounds: "list[dict]", teams=()) -> "list[dict]":
-    """One STANDING_COLUMNS row per team from `team_rounds` rows, the highest team score
-    first; `teams` are listed even with no round. A round counts when both seats' scores
-    were read and neither was taken over. Every interval and verdict resamples the leader's
-    whole sessions (wingman/session_compare.py), as `make team-report`'s team total does."""
+    """One STANDING_COLUMNS row per team from `team_rounds` rows, the highest score a seat
+    first; `teams` are listed even with no round. A round counts when every seat's score
+    was read and none was taken over. Every interval and verdict resamples the leader's
+    whole sessions (wingman/session_compare.py), as `make team-report`'s team total does.
+    `score` and `adjusted` add the seats up, and the verdicts compare them a seat, so that a
+    team of three does not lead for its third seat (ADR 267)."""
     flown = {team: [] for team in sorted({*teams, *(r["team"] for r in rounds)})}
     for r in rounds:
-        flown[r["team"]].append(r)
+        flown[r["team"]].append({**r, **{f"seat_{figure}": None if r[figure] is None
+                                         else r[figure] / r["seats"]
+                                         for figure in ("team_score", "adjusted")}})
     scores = {team: _by_session(rs, "team_score") for team, rs in flown.items()}
     adjusted = {team: _by_session(rs, "adjusted") for team, rs in flown.items()}
-    score_verdicts, adjusted_verdicts = _verdicts(scores), _verdicts(adjusted)
+    score_verdicts, adjusted_verdicts = (
+        _verdicts({team: _by_session(rs, figure) for team, rs in flown.items()})
+        for figure in ("seat_team_score", "seat_adjusted"))
     out = []
     for team, all_rounds in flown.items():
         counted = [r for r in all_rounds if r["team_score"] is not None]
@@ -453,15 +510,18 @@ def standings(rounds: "list[dict]", teams=()) -> "list[dict]":
             *(_mean(counted, f) for f in ("leader_score", "member_score", "kills", "deaths",
                                           "assists")),
             *((adj.mean, adj.low, adj.high, adj.firm) if adj else (None, None, None, False)),
-            adjusted_verdict, _jets(counted)), strict=True)))
-    return sorted(out, key=lambda s: (s["score"] is None, -(s["score"] or 0.0), s["team"]))
+            adjusted_verdict, _jets(counted), max((r["seats"] for r in counted), default=2),
+            _mean(counted, "seat_team_score")), strict=True)))
+    return sorted(out, key=lambda s: (s["score"] is None, -(s["seat_score"] or 0.0), s["team"]))
 
 
 def standings_script(rows: "list[dict]") -> str:
     """One transaction that replaces the team_standings table with `rows`."""
     text = _csv([s[c] for c in STANDING_COLUMNS] for s in rows)
+    # A team with no round yet has flown no jets, "", which csv would load as NULL.
     return ("BEGIN;\nDELETE FROM team_standings;\n"
-            f"COPY team_standings ({', '.join(STANDING_COLUMNS)}) FROM STDIN WITH (FORMAT csv);\n"
+            f"COPY team_standings ({', '.join(STANDING_COLUMNS)}) FROM STDIN "
+            "WITH (FORMAT csv, FORCE_NOT_NULL (jets));\n"
             f"{text}\\.\nCOMMIT;\n")
 
 
@@ -987,7 +1047,8 @@ def rounds_csv(rows) -> str:
     """The rows as COPY … (FORMAT csv) input, in COLUMNS order."""
     return _csv((r.run_id, r.mission_index, r.started_at, r.ended_at, r.score, r.kills,
                  r.deaths, r.assists, r.wingman_version, r.tags, r.manual_takeovers, r.host,
-                 r.pair, r.crashes, r.slow_spells, r.slow_s, r.arena_exits) for r in rows)
+                 r.pair, r.crashes, r.slow_spells, r.slow_s, r.arena_exits, r.avg_fps)
+                for r in rows)
 
 
 def changes_csv(changes) -> str:
@@ -1169,6 +1230,8 @@ def ingest(dry_run: bool = False, project: "str | None" = None,
     from_stats = from_logs = 0
     backfill = team_rounds.read_backfill()
     faults = read_fault_backfill()
+    games_known = read_fault_backfill(GAME_BACKFILL)
+    games = {}
     per_host: "dict[str, int]" = {}
     for src in sources():
         runs = read_runs(src.stats_dirs)
@@ -1179,10 +1242,13 @@ def ingest(dry_run: bool = False, project: "str | None" = None,
         sessions = [d for d in read_stats(src.stats_dirs)
                     if str(d.get("run_id", "")) not in foreign]
         before = len(rows)
+        rotated = sorted(src.logs_dir.glob("wingman_*.log")) if src.logs_dir.is_dir() else []
+        games[src.host] = with_logged_games(games_known.get(src.host, {}), sessions, rotated)
         for data in sessions:
+            run_id = str(data.get("run_id"))
             session_rows = with_team_tags(with_host(rows_from_stats(
-                data, faults.get(src.host, {}).get(str(data.get("run_id")))), src.host),
-                                          backfill, src.host)
+                data, faults.get(src.host, {}).get(run_id), games[src.host].get(run_id)),
+                                                    src.host), backfill, src.host)
             from_stats += bool(session_rows)
             rows.update((r.key, r) for r in session_rows)
             rankings.update(((r.run_id, r.read_at, r.host), r)
@@ -1194,7 +1260,6 @@ def ingest(dry_run: bool = False, project: "str | None" = None,
 
         known = [s for s in (session_start(str(d.get("run_id", ""))) for d in sessions) if s]
         known += known_db.get(src.host, [])
-        rotated = sorted(src.logs_dir.glob("wingman_*.log")) if src.logs_dir.is_dir() else []
         for path, start in logs_to_rebuild(rotated, known):
             run_id = log_run_id(start)
             with open(path, encoding="utf-8", errors="replace") as fh:
@@ -1227,6 +1292,8 @@ def ingest(dry_run: bool = False, project: "str | None" = None,
             if card is not None:
                 cards[(card.run_id, card.host)] = card
 
+    if not dry_run and games != games_known:
+        write_game_backfill({**games_known, **games})
     changes = load_changes(CHANGES.read_text(encoding="utf-8"))
     cfg = merged_config()
     ordered = sorted(with_pairs(rows.values(), pair_within_s(cfg)),

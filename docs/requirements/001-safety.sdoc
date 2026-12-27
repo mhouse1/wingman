@@ -588,3 +588,23 @@ regardless. Fixed the same day; see ADR 121's "Code review caught two
 regressions before they shipped live" section for this and a second,
 narrower repeat-signal gap found and fixed alongside it.
 <<<
+
+[REQUIREMENT]
+UID: SAF-016
+TITLE: Launcher control finishes only after the round and only for the local login
+STATEMENT: >>>
+A launcher finish request shall be accepted only from the Wingman login on the
+same machine. It shall request the existing finish-round behavior without
+injecting input, shall be idempotent when repeated, and shall not end a session
+while a round is in progress. A carry-on request may clear a pending finish
+before shutdown begins. A finish requested while the session is starting or
+between cycle launches shall be retained until Wingman can act on it.
+<<<
+RATIONALE: >>>
+Design 024 Phase 2 adds a local Unix-domain socket so the launcher can ask
+Wingman to finish without sending a key to the game. The socket is restricted
+to the user's runtime directory and checks the caller's uid. A one-shot file
+in that same private directory covers the periods when no session has opened
+its socket yet. This keeps the command a request to the existing main-loop
+finish path rather than a second way to fly or close the game.
+<<<

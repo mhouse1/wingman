@@ -676,17 +676,39 @@ the method and its weights.
 
 **Fleet: team panels
 ([ADR 258](../adr/258-each-round-records-its-team-seat-and-party-and-a-report-pairs-the-seats.md)).**
-Two panels under the parity table show only the rounds a team's two seats flew together: each
-seat's score as a dot, and a table with both seats' figures and the team's score. They join on
-`pair`. `make team-report` gives the same rounds with intervals and the ones that did not pair.
+Two panels under the parity table show only the rounds a team's seats flew together: each
+seat's score as a dot, and a table with the seats' figures and the team's score, with a row for each
+member. They join on `pair`. `make team-report` gives the same rounds with intervals and the ones that
+did not pair.
 
 **Fleet: which team performs better
 ([ADR 259](../adr/259-the-dashboard-ranks-the-teams-by-the-score-of-the-rounds-they-flew-together.md)).**
 Two panels under the hosts' moving average rank the teams. The table gives each team's score a
-round, both seats added up, with its interval and a verdict against the top team. The ingest works
-it out over every round on record and stores it in `team_standings`, so the time range and the tags
-box do not change it. The chart draws each team's moving average by the rounds it has flown, and
+round, every seat added up, with its interval, and its score a seat, which the order and the verdict
+against the top team go by, so that teams of two and three compare
+([ADR 267](../adr/267-a-team-may-have-more-than-one-member-and-no-seat-readies-until-the-party-is-full.md)).
+The ingest works it out over every round on record and stores it in `team_standings`, so the time range
+and the tags box do not change it. The chart draws each team's moving average by the rounds it has flown, and
 follows both. Both read the `team_rounds` view, one row per round flown together.
+
+**Fleet: how each system performs
+([Design 023](023-fleet-link-veda-and-impulse-hldd.md), operator 2026-12-26).** A table above the
+regression watch gives each machine a row: its rounds and jet-adjusted score, how fast the game and
+wingman run on it (game FPS, tick, OCR read time, missile warning to flares) and how hard it works (CPU
+temperature, load, memory). Four charts by host, further down, draw the tick, the CPU temperature, the
+OCR read time and the warning to flares per session.
+
+**Fleet: game FPS per round by host** (operator, 2026-12-27). A chart under that table draws the game's
+own mean frame rate for each match, a point a round. It is the figure that showed both faults of the third
+machine's desktop ([Research 021](../research/021-a-virtual-desktop-for-machines-with-nobody-logged-in.md),
+[Anomaly 034](../anomaly/034-the-third-machines-desktop-stopped-drawing-and-guests-hid-the-missing-seat.md)).
+
+- `wingman/game_stats.py` reads the figures from the account's prefix, and each round of the stats file
+  keeps them as `game`: `avg_fps`, `bad_frames` and `ping_ms`. `rounds.avg_fps` holds the first.
+- The game writes them as the match ends, which in a third of rounds is before wingman sees the end.
+  `note_match` therefore puts them on the last round that began a minute or more before the reading.
+- For a session flown before its file held them, the ingest reads its log once and keeps the result in
+  `test_screenshots/trials/backfill/game_stats.json`. A session whose log is gone has none.
 
 **Fleet: regression watch ([ADR 265](../adr/265-the-dashboard-shows-what-got-worse.md)).** A table
 compares each host's last 3 days with its 14 before, jet for jet, and says which of score, kills,

@@ -982,14 +982,16 @@ SCHEMA = Section(
             "squadron": Leaf(types=(str,), default="Mobius Squadron"),
             "capture": Leaf(types=(bool,), default=False),
         }),
-        # ADR 256: teams of two wingmen in one party, each seat a WINGMAN_ACCOUNT
-        # ("main" for make r1). None ship: the roster and the names are the
-        # operator's (config.local.yaml).
+        # ADR 256: teams of wingmen in one party, each seat a WINGMAN_ACCOUNT ("main" for
+        # make r1). `member` is one member; `members` (ADR 267) names each one and the
+        # fleet peer it flies on. None ship: the roster and the names are the operator's
+        # (config.local.yaml).
         "teams": Section(children={
             "enabled": Leaf(types=(bool,), default=False),
             "names": MapOf(STR),
-            "roster": MapOf(Section(children={"leader": STR, "member": STR},
-                                    required=frozenset({"leader", "member"}))),
+            "roster": MapOf(Section(
+                children={"leader": STR, "member": STR, "members": MapOf(STR)},
+                required=frozenset({"leader"}))),
             "join_wait_s": Leaf(types=(int, float), default=90.0, minimum=5.0),
             "retry_after_s": Leaf(types=(int, float), default=60.0, minimum=0.0),
             "alone_alarm_s": Leaf(types=(int, float), default=900.0, minimum=0.0),  # ADR 262
@@ -1614,6 +1616,9 @@ SCHEMA = Section(
             # desktop is not shown. Off until a covered-window flight confirms it.
             "block_page_flips": Leaf(types=(bool,), default=False),
             "restore_size": Leaf(types=(bool,), default=True),   # ADR 162
+            # ADR 272: open the nested display on a headless desktop of wingman's own. For
+            # a machine nobody is logged in to; set it in that machine's config.local.yaml.
+            "headless_desktop": Leaf(types=(bool,), default=False),
             # ADR 226 (Future 020 item 5): serve grab_from_thread from one thread and one X
             # connection instead of a new connection per grab. Off until a session
             # confirms the pursuit's frames are as fresh.

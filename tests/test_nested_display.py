@@ -12,6 +12,9 @@ import sys
 import unittest.mock as mock
 from pathlib import Path
 
+import pytest
+
+import wingman.headless_desktop as headless_desktop
 import wingman.move_game_window as game_window
 import wingman.focus_guard as focus_guard
 
@@ -22,6 +25,17 @@ sys.modules["nested_display"] = nd
 _spec.loader.exec_module(nd)
 
 SESSION = {4242, 4243}
+
+
+@pytest.fixture(autouse=True)
+def _no_real_desktop(monkeypatch):
+    """No test asks this machine's own desktop for its monitors, or starts one."""
+    def refuse(*_a, **_k):
+        raise AssertionError("a test reached the real desktop")
+    monkeypatch.setattr(headless_desktop, "has_monitor", lambda *_a, **_k: True)
+    monkeypatch.setattr(headless_desktop, "ensure_running", refuse)
+    monkeypatch.setattr(headless_desktop, "draws", refuse)
+    monkeypatch.setattr(headless_desktop, "ensure_authority_file", lambda *_a: None)
 
 
 class _FakeProp:
@@ -244,6 +258,92 @@ def test_start_survives_xwayland_missing_from_path():
         assert nd.start(":3", "1920x1200") == 1
 
 
+# --- ADR 272: a desktop that draws, or a refusal ------------------------------
+
+def test_start_refuses_a_desktop_with_no_monitor(monkeypatch, capsys):
+    """2026-12-26: five rounds at two frames a second on a remote login nobody had open."""
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    monkeypatch.setattr(headless_desktop, "has_monitor", lambda *_a: False)
+    with mock.patch.object(nd, "probe_display") as probe, mock.patch("subprocess.Popen") as popen:
+        assert nd.start(":3", "1920x1200") == 1
+    probe.assert_not_called()                    # an idle server on it is refused as well
+    popen.assert_not_called()
+    assert "no monitor" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("answer", [True, None])
+def test_start_goes_on_when_there_is_a_monitor_or_no_answer(monkeypatch, answer):
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    monkeypatch.setattr(headless_desktop, "has_monitor", lambda *_a: answer)
+    with mock.patch.object(nd, "probe_display", return_value="down"), \
+         mock.patch.object(nd, "display_is_up", return_value=True), \
+         mock.patch.object(nd.os.path, "exists", return_value=False), \
+         mock.patch("subprocess.Popen") as popen, mock.patch("time.sleep"):
+        assert nd.start(":3", "1920x1200") == 0
+    assert popen.call_args.kwargs["env"]["WAYLAND_DISPLAY"] == "wayland-0"
+
+
+def test_the_headless_desktop_hosts_the_server_with_nobody_logged_in(monkeypatch):
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    monkeypatch.setattr(headless_desktop, "ensure_running", lambda: "/run/x/wayland-wingman")
+    with mock.patch.object(nd, "probe_display", return_value="down"), \
+         mock.patch.object(nd, "display_is_up", return_value=True), \
+         mock.patch.object(nd, "host_output_size", return_value=(1920, 1080)), \
+         mock.patch.object(nd.os.path, "exists", return_value=False), \
+         mock.patch("subprocess.Popen") as popen, mock.patch("time.sleep"):
+        assert nd.start(":3", "1920x1200", True) == 0
+    assert popen.call_args.kwargs["env"]["WAYLAND_DISPLAY"] == "/run/x/wayland-wingman"
+    # Neither the panel's -fullscreen nor a title bar, whose GTK waits for a login's portal.
+    assert popen.call_args.args[0] == ["Xwayland", ":3", "-geometry", "1920x1200"]
+
+
+def test_a_headless_desktop_that_does_not_start_stops_the_launch(monkeypatch, capsys):
+    def fail():
+        raise headless_desktop.DesktopError("no answer")
+    monkeypatch.setattr(headless_desktop, "ensure_running", fail)
+    with mock.patch.object(nd, "probe_display", return_value="down"), \
+         mock.patch("subprocess.Popen") as popen:
+        assert nd.start(":3", "1920x1200", True) == 1
+    popen.assert_not_called()
+    assert "no answer" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("on_it, draws, closed", [(True, True, 0), (False, True, 1),
+                                                  (True, False, 1)])
+def test_an_idle_server_is_kept_only_on_a_headless_desktop_that_draws(monkeypatch, on_it, draws,
+                                                                      closed):
+    monkeypatch.setattr(headless_desktop, "draws", lambda _path: draws)
+    monkeypatch.setattr(headless_desktop, "ensure_running", lambda: "/run/x/wayland-wingman")
+    with mock.patch.object(nd, "probe_display", return_value="up"), \
+         mock.patch("wingman.game_shutdown.find_game_pids", return_value=[]), \
+         mock.patch("wingman.game_shutdown.find_nested_display_pids", return_value=[7]), \
+         mock.patch("wingman.game_shutdown.close_game"), \
+         mock.patch("wingman.game_shutdown.close_nested_display") as close, \
+         mock.patch.object(nd, "_on_desktop", return_value=on_it), \
+         mock.patch.object(nd, "display_is_up", return_value=True), \
+         mock.patch.object(nd.os.path, "exists", return_value=False), \
+         mock.patch("subprocess.Popen") as popen, mock.patch("time.sleep"):
+        assert nd.start(":3", "1920x1200", True) == 0
+    assert close.call_count == popen.call_count == closed
+
+
+def test_a_servers_desktop_is_read_from_its_environment(tmp_path):
+    (tmp_path / "7").mkdir()
+    (tmp_path / "7" / "environ").write_bytes(b"A=1\0WAYLAND_DISPLAY=/run/x/w\0B=2\0")
+    assert nd._on_desktop(7, "/run/x/w", str(tmp_path))
+    assert not nd._on_desktop(7, "/run/x", str(tmp_path))
+    assert not nd._on_desktop(8, "/run/x/w", str(tmp_path))
+
+
+def test_check_prints_a_refusal_the_team_check_reads(monkeypatch, capsys):
+    monkeypatch.setattr(headless_desktop, "trouble", lambda headless: None if headless else "why")
+    assert nd.cmd_check({"enabled": True, "headless_desktop": False}) == 1
+    assert capsys.readouterr().out == "refuse why\n"
+    assert nd.cmd_check({"enabled": True, "headless_desktop": True}) == 0
+    assert nd.cmd_check({"enabled": False, "headless_desktop": False}) == 0
+    assert capsys.readouterr().out == ""
+
+
 # --- a snap terminal's toolkit must not reach Xwayland -----------------------
 
 _SNAP_TERMINAL_ENV = {
@@ -330,13 +430,23 @@ def test_config_drives_the_lane(tmp_path):
     with mock.patch.object(nd, "CONFIG_PATH",
                            _cfg(tmp_path, "nested:\n  enabled: true\n  display: ':7'\n  size: '800x600'\n")):
         nc = nd.load_nested_config()
-    assert nc == {"enabled": True, "display": ":7", "size": "800x600"}
+    assert nc == {"enabled": True, "display": ":7", "size": "800x600",
+                  "headless_desktop": False}
+
+
+def test_a_machines_own_file_goes_over_the_shipped_one(tmp_path):
+    """A live run merges config.local.yaml, so the lane must read it too (ADR 272)."""
+    config = _cfg(tmp_path, "nested:\n  enabled: true\n  headless_desktop: false\n")
+    (tmp_path / "config.local.yaml").write_text("nested:\n  headless_desktop: true\n")
+    with mock.patch.object(nd, "CONFIG_PATH", config):
+        nc = nd.load_nested_config()
+    assert nc["headless_desktop"] is True and nc["enabled"] is True
 
 
 def test_override_forces_the_lane_off():
     """`make r NESTED=0` must escape a global config flag — otherwise two
     simultaneous accounts are forced into the same lane."""
-    with mock.patch.object(nd, "load_nested_config", nd.load_nested_config):
+    with mock.patch.object(nd, "read_overlay", return_value={}):
         with mock.patch("builtins.open", mock.mock_open(
                 read_data="nested:\n  enabled: true\n")):
             assert nd.load_nested_config("0")["enabled"] is False
@@ -475,7 +585,7 @@ def test_the_nested_lane_is_still_the_default_for_ordinary_runs():
     """Only the real-screen lane opts out. `make r` keeps the ADR 099 default,
     which is what lets the operator use the machine."""
     mk = _makefile()
-    for target in ("r:", "g:"):
-        line = next(ln for ln in mk.splitlines() if ln.startswith(target))
-        assert "GAME_LAUNCH_DEPS" in line
+    assert "\ng: $(GAME_LAUNCH_DEPS)\n" in mk
+    recipe = mk.split("\nr:\n", 1)[1].split("\n\n", 1)[0]
+    assert "$(CYCLE_MAKE) --no-print-directory $(GAME_LAUNCH_DEPS)" in recipe    # ADR 273
     assert "r: NESTED" not in mk

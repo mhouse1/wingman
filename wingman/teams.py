@@ -1,11 +1,12 @@
-"""Teams: two wingmen flying in one party (ADR 256).
+"""Teams: two or more wingmen flying in one party (ADR 256, ADR 267).
 
-A team is a leader and a member, each named by its WINGMAN_ACCOUNT: acct1 for
+A team is a leader and its members, each named by its WINGMAN_ACCOUNT: acct1 for
 `make r`, acct2 to acct4 for `make r2` to `make r4`, and `main` for `make r1`,
 which sets none. The roster (`teams.roster`) and each account's in-game name
 (`teams.names`) are the operator's, in config.local.yaml. An account may sit in more
-than one team: `make alpha`, `make bravo` and `make charlie` name theirs to both seats
-in WINGMAN_TEAM (D12). A session started without it, a plain `make rN`, flies solo (D13).
+than one team: `make alpha`, `make bravo`, `make charlie`, `make delta` and `make epsilon`
+name theirs to every seat in WINGMAN_TEAM (D12). A session started without it, a plain
+`make rN`, flies solo (D13).
 
 The leader invites the member between rounds. From a solo lobby (PLAY on screen,
 PARTY (1/5)) it clicks INVITE TO PARTY in the lobby's PARTY panel, finds the
@@ -14,6 +15,11 @@ own back arrow and holds PLAY while the member joins. The member holds PLAY in
 each solo lobby while it waits for the invite, and accepts it on ADR 196's path
 whatever `accept_invite` says. In the party the lobby shows READY in place of
 PLAY, and the quick-scan readies each of them as it does any squad.
+
+READY shows from the first member's join on, so in a team of three or more it does not
+say that the team is whole. There every seat holds READY too, until the PARTY panel lists
+them all by name, and the leader invites whoever is missing from the party's own lobby
+(ADR 267). A guest in the party takes no seat (ADR 275).
 
 Neither seat takes anyone else's invite (D11, `InvitePolicy`): the leader rejects
 every one, and the member reads the sender off the INVITED dialog by the squares of
@@ -28,6 +34,10 @@ Each account's own ALLOW PARTY INVITES FROM, top left of INVITE PLAYERS, is turn
 to ALL PLAYERS by its arrows: by the leader on each try, and by the member on a
 visit of its own from its first solo lobby. A member set to DON'T ALLOW INVITES
 never gets the invite (Anomaly 031).
+
+The leader's invite may come during that visit. The visit then ends where it is, and the
+quick-scan answers the dialog. An invite that a whole join wait left unanswered may be one
+the member no longer has: the leader's next try withdraws it and sends another (Anomaly 033).
 
 ESC is never pressed: on the lobby it opens Exit to Desktop (ADR 166).
 """
@@ -63,6 +73,7 @@ TITLE = "STALL_INVITE_PLAYERS"      # INVITE PLAYERS: its title
 PLAY = "PLAY"                       # the solo lobby's button
 READY = "READY"                     # the squad lobby's button
 CROPS = (PARTY_PANEL, INVITE_LIST, INVITE_NAMES, BACK, SETTING, TITLE, PLAY, READY)
+INVITE_DIALOG = "INVITED"           # the INVITED dialog's ACCEPT, as the quick-scan reads it
 
 # Where `teams.capture` keeps the INVITE PLAYERS frame of each try (PNG: a JPEG
 # blurs the boxes' edges) and the last frame of a try that failed.
@@ -78,6 +89,7 @@ OFFLINE, NOT_LISTED = "offline", "not listed"
 IN_PARTY, FAILED, STOPPED = "in a party", "failed", "stopped"
 _INVITED = "invited"                # inside a try: sent now, or still out
 ALLOWED = "invites allowed"         # the member's visit: its setting reads ALL PLAYERS
+INVITE_SHOWN = "invite shown"       # the member's visit: an invite came during it
 
 # ALLOW PARTY INVITES FROM: the choice it must show, and how hard to try for it.
 ALL_PLAYERS = "ALL PLAYERS"
@@ -96,6 +108,8 @@ READ_ROWS_TIMEOUT_S = 30.0
 # escape loop pressed ESC between asks), and below a round flown.
 NEW_LOBBY_GAP_S = 120.0
 MAX_FAILURES = 5        # leader: tries in a row that failed before the session stops
+MAX_UNREAD = 10         # ADR 267: PARTY headers in a row unread before READY is let go
+READY_HELD_S = 10.0     # ADR 267: READY held this lately is a party's lobby still on screen
 MIN_BOX_PX = 8          # a boxed letter's square is this tall or taller, at 1920 px
 MIN_BOXES = 3           # squares in a row that make a boxed name
 
@@ -135,11 +149,13 @@ class PartnerName(NamedTuple):
 
 
 class Seat(NamedTuple):
-    """This session's place in the roster; `partner` is the member a leader invites."""
+    """This session's place in the roster; `partners` are the members a leader invites,
+    and `size` counts the team's seats."""
 
     team: str
     role: str
-    partner: "PartnerName | None"
+    partners: "tuple[PartnerName, ...]" = ()
+    size: int = 2
 
 
 class Box(NamedTuple):
@@ -174,15 +190,28 @@ def session_team(environ=None) -> "str | None":
     return environ.get("WINGMAN_TEAM", "") or None
 
 
+def members_of(entry) -> "dict[str, str | None]":
+    """A roster entry's members, in its order: each one's account, and the fleet peer it
+    flies on (ADR 267). `member: acct3` is one member with no peer named."""
+    entry = entry or {}
+    alone = {entry[MEMBER]: None} if entry.get(MEMBER) else {}
+    return {**alone, **(entry.get("members") or {})}
+
+
 def _roster_seats(section, account: str) -> "list[tuple[str, str]]":
     """Every (team, role) `teams.roster` gives `account`, by the teams' names."""
-    return [(name, role) for name, pair in sorted((section.get("roster") or {}).items())
-            for role in (LEADER, MEMBER) if (pair or {}).get(role) == account]
+    seats = []
+    for name, entry in sorted((section.get("roster") or {}).items()):
+        if (entry or {}).get(LEADER) == account:
+            seats.append((name, LEADER))
+        if account in members_of(entry):
+            seats.append((name, MEMBER))
+    return seats
 
 
 def find_seat(section, account: str, team: str, warn: bool = True) -> "Seat | None":
     """`account`'s seat in `team`, by `teams.roster`, or None. An account seated twice in
-    the team, or a leader whose member has no name in `teams.names`, gets none."""
+    the team, or a leader with a member that has no name in `teams.names`, gets none."""
     roster = section.get("roster") or {}
     every = _roster_seats(section, account)
     listed = ", ".join(f"{name}'s {role}" for name, role in every)
@@ -197,15 +226,27 @@ def find_seat(section, account: str, team: str, warn: bool = True) -> "Seat | No
             logger.warning("TEAMS: off — %s has two seats in one team: %s (ADR 256)", account,
                            listed)
         return None
-    role = seats[0][1]
-    if role == MEMBER:
-        return Seat(team, MEMBER, None)
-    member = roster[team].get(MEMBER)
-    partner = PartnerName.parse(str((section.get("names") or {}).get(member, "")))
-    if partner is None and warn:
+    members = members_of(roster[team])
+    if seats[0][1] == MEMBER:
+        return Seat(team, MEMBER, size=1 + len(members))
+    names = section.get("names") or {}
+    partners = {member: PartnerName.parse(str(names.get(member, ""))) for member in members}
+    nameless = [member for member, partner in partners.items() if partner is None]
+    if nameless and warn:
         logger.warning("TEAMS: off — team %s's member %s has no name in teams.names "
-                       "(ADR 256)", team, member)
-    return None if partner is None else Seat(team, LEADER, partner)
+                       "(ADR 256)", team, ", ".join(nameless))
+    if nameless or not partners:
+        return None
+    return Seat(team, LEADER, tuple(partners.values()), 1 + len(members))
+
+
+def crew_names(section, team: str, account: str) -> "tuple[PartnerName, ...]":
+    """The names of the other seats in `team` (ADR 275): a leader's members, or a member's leader
+    and the rest. Empty when one of them has no name in `teams.names`: heads are counted then."""
+    entry, names = (section.get("roster") or {}).get(team) or {}, section.get("names") or {}
+    crew = [PartnerName.parse(str(names.get(who, "")))
+            for who in (entry.get(LEADER), *members_of(entry)) if who != account]
+    return tuple(crew) if all(crew) else ()
 
 
 def session_seat(cfg, live: bool, account: str, quiet: bool = False) -> "Seat | None":
@@ -228,6 +269,11 @@ def session_seat(cfg, live: bool, account: str, quiet: bool = False) -> "Seat | 
     return seat
 
 
+def plain_name(text: str) -> str:
+    """A name's letters and digits, without the squadron tag in front of it."""
+    return "".join(c for c in _TAG_RE.sub("", text).upper() if c.isalnum())
+
+
 def read_inviter(reader, frame, crop, tail: str) -> "tuple[int, str] | None":
     """The INVITED dialog's sender (D11): (squares, what reads after them) for a boxed
     name, (0, its letters and digits, without the squadron tag) for a plain one; None when
@@ -239,7 +285,7 @@ def read_inviter(reader, frame, crop, tail: str) -> "tuple[int, str] | None":
     if len(run) >= MIN_BOXES:
         return len(run), read_after(reader, gray, run, tail)
     text = " ".join(str(t) for t in reader.readtext(gray, detail=0, paragraph=False, workers=0))
-    plain = "".join(c for c in _TAG_RE.sub("", text).upper() if c.isalnum())
+    plain = plain_name(text)
     return (0, plain) if plain else None
 
 
@@ -444,8 +490,66 @@ def words(reader, frame, crop) -> "list[tuple[str, float, float, float, float]]"
 def party_size(reader, frame, crop) -> "int | None":
     """How many are in the party, off the PARTY panel's header (PARTY (2/5)); None
     when no header reads."""
-    match = _PARTY_RE.search(" ".join(text.upper() for text, *_ in words(reader, frame, crop)))
+    return _header_count(words(reader, frame, crop))
+
+
+def _header_count(found) -> "int | None":
+    match = _PARTY_RE.search(" ".join(text.upper() for text, *_ in found))
     return int(match.group(1)) if match else None
+
+
+def _tail_to_read(partners) -> str:
+    """The tail that says how many glyphs to read after a boxed name's squares, and whether
+    they are digits, when any of `partners` may be there: the longest."""
+    return max((p.tail for p in partners if p.boxed), key=len, default="")
+
+
+class PartyReading(NamedTuple):
+    """The PARTY panel off one frame (ADR 275)."""
+
+    size: "int | None" = None               # the header's count; None when the panel did not read
+    here: "tuple[PartnerName, ...]" = ()    # which of the names asked for it lists
+
+    def seats(self, crew) -> "int | None":
+        """How many of the team are in the party: this session, and each of `crew` it lists. A
+        guest takes no seat. Every head counts when `crew` is empty."""
+        if self.size is None or not crew:
+            return self.size
+        return min(self.size, 1 + sum(p in self.here for p in crew))
+
+
+def read_party(reader, frame, crop, partners) -> PartyReading:
+    """Which of `partners` the PARTY panel lists between its header and INVITE TO PARTY, or the
+    friends under it when a full party has no such button."""
+    gray = _crop(frame, crop)
+    if gray is None:
+        return PartyReading()
+    h, w = frame.shape[:2]
+    factor, top = max(1.0, 1920.0 / max(1, w)), int(crop.y1 * h)
+    found = words(reader, frame, crop)
+    header = [y2 for text, _x1, _y1, _x2, y2 in found if _PARTY_RE.search(text.upper())]
+    below = [y1 for text, _x1, y1, _x2, _y2 in found
+             if "TOPARTY" in letters(text) or letters(text).startswith(("ONLINE", "OFFLINE"))]
+    if not header or not below:
+        return PartyReading()
+    listed = []
+    for text, _x1, y1, _x2, y2 in found:
+        if not header[0] <= y1 < min(below):
+            continue
+        line = gray[max(0, int((y1 - top) * factor) - 4):int((y2 - top) * factor) + 4]
+        run = boxed_run(line)
+        if len(run) >= MIN_BOXES:
+            name = read_after(reader, line, run, _tail_to_read(partners))
+            listed += [p for p in partners if (p.boxed, p.tail) == (len(run), name)]
+        else:
+            listed += [p for p in partners if (p.boxed, p.tail) == (0, plain_name(text))]
+    return PartyReading(_header_count(found), tuple(p for p in partners if p in listed))
+
+
+def in_party(reader, frame, crop, partners) -> "list[PartnerName]":
+    """Which of `partners` the PARTY panel lists (ADR 267): the friends below it are not in
+    the party."""
+    return list(read_party(reader, frame, crop, partners).here)
 
 
 def _row_name(reader, frame, names, found, middle: float, tail: str) -> "tuple[int, str]":
@@ -460,9 +564,9 @@ def _row_name(reader, frame, names, found, middle: float, tail: str) -> "tuple[i
     run = boxed_run(gray) if gray is not None else []
     if len(run) >= MIN_BOXES:
         return len(run), read_after(reader, gray, run, tail)
-    plain = "".join(text for text, a1, b1, _a2, b2 in found
+    pieces = sorted((a1, text) for text, a1, b1, _a2, b2 in found
                     if x1 <= a1 < x2 and y1 <= (b1 + b2) / 2 <= y2)
-    return 0, "".join(c for c in plain.upper() if c.isalnum())
+    return 0, "".join(plain_name(text) for _a1, text in pieces)      # the tag is often its own
 
 
 def read_rows(reader, frame, crops, tail: str) -> "list[InviteRow]":
@@ -490,11 +594,9 @@ def read_rows(reader, frame, crops, tail: str) -> "list[InviteRow]":
 
 
 def matches(row: InviteRow, partner: PartnerName) -> bool:
-    """A boxed name: as many squares, and its tail after them. A plain name: within
-    the row's, on a row with no squares."""
-    if partner.boxed:
-        return row.boxed == partner.boxed and row.name == partner.tail
-    return row.boxed == 0 and partner.tail in row.name
+    """A boxed name: as many squares, and its tail after them. A plain name: the row's
+    whole name, on a row with no squares, since "Dan" within "Jordan" is someone else."""
+    return (row.boxed, row.name) == (partner.boxed, partner.tail)
 
 
 def describe(row: InviteRow) -> str:
@@ -565,6 +667,10 @@ class _Stopped(Exception):
     screen as it is, at once."""
 
 
+class _InviteShown(Exception):
+    """The INVITED dialog covers the member's visit: leave it to the quick-scan, at once."""
+
+
 class InvitePlayersTrip:
     """A trip from a solo lobby to INVITE PLAYERS and back by the page's own arrow.
 
@@ -586,6 +692,8 @@ class InvitePlayersTrip:
         self.clock = clock
         self.last_frame = None
         self.setting_frame = None           # the last frame ALLOW PARTY INVITES FROM read on
+        self.full = 2                       # a party this large ends the trip before it opens
+        self.size = 1                       # the party, as `_open` counted it
 
     def _grab(self):
         if self.stop():
@@ -606,8 +714,10 @@ class InvitePlayersTrip:
         deadline = self.clock() + (self.step_timeout_s if timeout_s is None else timeout_s)
         while True:
             frame = self._grab()
-            if frame is not None and check(frame):
-                return True
+            if frame is not None:
+                if check(frame):
+                    return True
+                self._look_over(frame)
             if self.clock() >= deadline:
                 return False
             self.sleep_fn(poll_s)
@@ -619,19 +729,25 @@ class InvitePlayersTrip:
             return self._run()
         except _Stopped:
             return STOPPED, "stopped before it was done"
+        except _InviteShown:
+            return INVITE_SHOWN, "a party invite came during the visit; the lobby scan answers it"
 
     def _run(self) -> "tuple[str, str]":
         raise NotImplementedError
 
     def _open(self) -> "tuple[str, str] | None":
-        """From a solo lobby to INVITE PLAYERS: None once its title reads, else the
-        outcome and why, in the lobby."""
+        """From a solo lobby, or for a team of three or more its party's, to INVITE PLAYERS:
+        None once its title reads, else the outcome and why, in the lobby."""
         frame = self._grab()
-        if frame is None or not self._shows(frame, PLAY, "PLAY"):
+        if frame is None or not (self._shows(frame, PLAY, "PLAY") or (
+                self.full > 2 and self._shows(frame, READY, "READY"))):
+            if frame is not None:
+                self._look_over(frame)
             return FAILED, "the solo lobby is not on screen"
-        size = self.ocr(party_size, frame, self.crops[PARTY_PANEL])
-        if size is not None and size >= 2:
+        size = self._count(frame)
+        if size is not None and size >= self.full:
             return IN_PARTY, f"the party already has {size}"
+        self.size = size or 1
         entry = self.ocr(word_box, frame, self.crops[PARTY_PANEL], "INVITE TO PARTY")
         if entry is None:
             return FAILED, "no INVITE TO PARTY in the PARTY panel"
@@ -639,6 +755,13 @@ class InvitePlayersTrip:
         if not self._wait_until(lambda f: self._shows(f, TITLE, "INVITE PLAYERS")):
             return FAILED, self._back("INVITE PLAYERS did not open")
         return None
+
+    def _count(self, frame) -> "int | None":
+        """How many are in the party; None when that does not read."""
+        return self.ocr(party_size, frame, self.crops[PARTY_PANEL])
+
+    def _look_over(self, frame) -> None:
+        """A frame that did not show what a step looked for: what else may be on it."""
 
     def allow_all_players(self) -> "tuple[bool, str]":
         """ALLOW PARTY INVITES FROM turned to ALL PLAYERS: by its right arrow, then by its
@@ -700,88 +823,170 @@ class InvitePlayersTrip:
 
 
 class InviteNavigation(InvitePlayersTrip):
-    """One of the leader's tries: from a solo lobby to INVITE PLAYERS, its own ALLOW
-    PARTY INVITES FROM to ALL PLAYERS, the member's INVITE, and back, then the wait for
-    the member to join."""
+    """One of the leader's tries: from the lobby to INVITE PLAYERS, its own ALLOW PARTY
+    INVITES FROM to ALL PLAYERS, the INVITE of each member not in the party yet, and back,
+    then the wait for them to join.
 
-    def __init__(self, crops, grab_frame, ocr, click, stop, partner: PartnerName,
+    `unanswered` is the session's, one set for all its tries: the members invited in a try
+    whose whole join wait ran out. An invite still out to one of them is withdrawn and sent
+    again; any other is left alone and waited for (D4)."""
+
+    def __init__(self, crops, grab_frame, ocr, click, stop, partners: "tuple[PartnerName, ...]",
                  join_wait_s: float, step_timeout_s: float = 8.0,
-                 sleep_fn=time.sleep, clock=time.monotonic):
+                 sleep_fn=time.sleep, clock=time.monotonic, unanswered: "set | None" = None):
         super().__init__(crops, grab_frame, ocr, click, stop, step_timeout_s, sleep_fn, clock)
-        self.partner = partner
+        self.partners = tuple(partners)
+        self.full = 1 + len(self.partners)
         self.join_wait_s = join_wait_s
+        self.unanswered = set() if unanswered is None else unanswered
+        self.missing = self.partners        # the members to invite
         self.rows_frame = None
         self.rows: list = []
         self.joined_after: "float | None" = None
+
+    def _count(self, frame) -> "int | None":
+        """How many of a team of three or more are in the party, by their names, so a guest does
+        not fill a member's seat (ADR 275). A member in it is not invited again (ADR 267)."""
+        if self.full <= 2:
+            return super()._count(frame)
+        party = self.ocr(read_party, frame, self.crops[PARTY_PANEL], self.partners,
+                         timeout=READ_ROWS_TIMEOUT_S)
+        if party is None or party.size is None:
+            return None
+        self.missing = tuple(p for p in self.partners if p not in party.here) or self.partners
+        return party.seats(self.partners)
 
     def _run(self) -> "tuple[str, str]":
         refused = self._open()
         if refused is not None:
             return refused
         _allowed, setting = self.allow_all_players()
-        outcome, why = self._invite()
-        why = self._back(f"{setting}; {why}")
+        self._read_member_rows()
+        answers = [self._invite(partner) for partner in self.missing]
+        why = self._back(f"{setting}; {'; '.join(said for _outcome, said in answers)}")
         if "NOT back in the lobby" in why:
             return FAILED, why
-        if outcome != _INVITED:
-            return outcome, why
-        return self._wait_for_join(why)
+        invited = [partner.name for partner, (outcome, _said)
+                   in zip(self.missing, answers, strict=True) if outcome == _INVITED]
+        if not invited:
+            return answers[0][0], why
+        answer = self._wait_for_join(why, min(self.full, self.size + len(invited)))
+        if self.joined_after is None:       # the whole wait, and not all of them joined
+            self.unanswered.update(invited)
+        return answer
 
-    def _read_partner_rows(self) -> "list[InviteRow]":
-        mine: list = []
+    def _rows_of(self, partner: PartnerName) -> "list[InviteRow]":
+        return [row for row in self.rows if matches(row, partner)]
+
+    def _read_member_rows(self) -> None:
+        """INVITE PLAYERS' rows, off the first frame of READ_TRIES that shows a row for each
+        member to invite; else those of the last."""
         for attempt in range(READ_TRIES):
             if attempt:
                 self.sleep_fn(POLL_S)
             frame = self._grab()
             if frame is None:
                 continue
-            self.rows = self.ocr(read_rows, frame, self.crops, self.partner.tail,
+            self.rows = self.ocr(read_rows, frame, self.crops, _tail_to_read(self.missing),
                                  timeout=READ_ROWS_TIMEOUT_S) or []
             self.rows_frame = frame
-            mine = [row for row in self.rows if matches(row, self.partner)]
-            if mine:
+            if all(self._rows_of(partner) for partner in self.missing):
                 break
-        return mine
 
-    def _invite(self) -> "tuple[str, str]":
-        name = self.partner.name
-        mine = self._read_partner_rows()
+    def _invite(self, partner: PartnerName) -> "tuple[str, str]":
+        name = partner.name
+        mine = self._rows_of(partner)
         if not mine:
             return NOT_LISTED, f"{name} is not on INVITE PLAYERS ({len(self.rows)} rows read)"
         online = [row for row in mine if row.online]
         if len(online) > 1:
             return FAILED, f"{len(online)} online rows read as {name}"
         row = (online or mine)[0]
-        if row.button == CANCEL_INVITE:
+        out = row.button == CANCEL_INVITE
+        if out and name not in self.unanswered:
             # Its button would withdraw the invite that is out.
-            return _INVITED, "an invite to it is still out"
+            return _INVITED, f"an invite to {name} is still out"
         if not row.online or "OFFLINE" in letters(row.status):
             return OFFLINE, f"{name} is offline"
+        if (out or partner is not self.missing[0]) and not self._still_there(row, partner):
+            return NOT_LISTED, f"{name}'s row moved before its {'CANCEL ' if out else ''}INVITE"
+        if out:
+            row = self._withdraw(row, partner)
+            if row is None:
+                return _INVITED, (f"CANCEL INVITE clicked for {name}, whose invite went "
+                                  "unanswered; INVITE did not come back")
         # "In Match" is invited all the same: the status lags (Anomaly 031: In Match three
         # minutes after the member was back in its lobby), and a member still flying
         # costs this try no more than its join wait.
         self.click(INVITE_LIST, row.button_box)
+        self.unanswered.discard(name)       # this one has its own join wait first
         band = CropCoords(0.7, max(0.0, row.y - 0.03), 0.995, min(1.0, row.y + 0.03))
         sent = self._wait_until(lambda f: bool(self.ocr(shows, f, band, "CANCEL INVITE")))
-        return _INVITED, "invite sent" if sent else "INVITE clicked; CANCEL INVITE never read"
+        to = f"{name}: " if self.full > 2 else ""
+        if out:
+            to += "the invite that went unanswered withdrawn; "
+        return _INVITED, to + ("invite sent" if sent
+                               else "INVITE clicked; CANCEL INVITE never read")
 
-    def _wait_for_join(self, why: str) -> "tuple[str, str]":
+    def _withdraw(self, row: InviteRow, partner: PartnerName) -> "InviteRow | None":
+        """The invite out to `partner` taken back by its CANCEL INVITE: the row once its
+        button reads INVITE again, None if it does not within a step's time."""
+        self.click(INVITE_LIST, row.button_box)
+        back: list = []
+
+        def check(frame) -> bool:
+            now = self._row_now(frame, row, partner)
+            if now is None or now.button != INVITE:
+                return False
+            back.append(now)
+            return True
+
+        return back[-1] if self._wait_until(check) else None
+
+    def _still_there(self, row: InviteRow, partner: PartnerName) -> bool:
+        """The rows were read before the member ahead of this one was invited, and a player
+        coming online moves them: read this one's again, alone, before its button is clicked.
+        The same button too: an INVITE read where CANCEL INVITE was would send one."""
+        frame = self._grab()
+        now = None if frame is None else self._row_now(frame, row, partner)
+        return now is not None and now.button == row.button
+
+    def _row_now(self, frame, row: InviteRow, partner: PartnerName) -> "InviteRow | None":
+        """`partner`'s row off `frame`, read alone where `row` was; None if it is not there."""
+        full = self.crops[INVITE_LIST]
+        band = CropCoords(full.x1, max(0.0, row.y - 0.05), full.x2, min(1.0, row.y + 0.03))
+        now = self.ocr(read_rows, frame, {**self.crops, INVITE_LIST: band}, partner.tail,
+                       timeout=READ_ROWS_TIMEOUT_S) or []
+        return next((r for r in now if matches(r, partner) and abs(r.y - row.y) < 0.02), None)
+
+    def _wait_for_join(self, why: str, wanted: int) -> "tuple[str, str]":
+        """Until `wanted` of the team are in the party. JOINED only for the whole team."""
         start = self.clock()
 
         def joined(frame) -> bool:
-            size = self.ocr(party_size, frame, self.crops[PARTY_PANEL])
-            return size is not None and size >= 2
+            self.size = self._count(frame) or self.size
+            return self.size >= wanted
 
-        if self._wait_until(joined, timeout_s=self.join_wait_s, poll_s=JOIN_POLL_S):
-            self.joined_after = self.clock() - start
-            return JOINED, f"{why}; joined after {self.joined_after:.0f}s"
-        return NOT_JOINED, f"{why}; not joined in {self.join_wait_s:.0f}s"
+        if not self._wait_until(joined, timeout_s=self.join_wait_s, poll_s=JOIN_POLL_S):
+            short = f", the party has {self.size} of {self.full}" if self.full > 2 else ""
+            return NOT_JOINED, f"{why}; not joined in {self.join_wait_s:.0f}s{short}"
+        self.joined_after = self.clock() - start
+        if self.size < self.full:
+            return NOT_JOINED, f"{why}; the party has {self.size} of {self.full}"
+        return JOINED, f"{why}; joined after {self.joined_after:.0f}s"
 
 
 class AllowInvitesNavigation(InvitePlayersTrip):
     """The member's visit: from a solo lobby to INVITE PLAYERS, its own ALLOW PARTY
     INVITES FROM to ALL PLAYERS, and back. Set to DON'T ALLOW INVITES, it never gets
-    its leader's invite (Anomaly 031)."""
+    its leader's invite (Anomaly 031).
+
+    The quick-scan, which answers an invite, waits while an errand runs. So when the INVITED
+    dialog covers a step, the visit ends there and the quick-scan has it (Anomaly 033)."""
+
+    def _look_over(self, frame) -> None:
+        if INVITE_DIALOG in self.crops and self._shows(frame, INVITE_DIALOG, "ACCEPT"):
+            raise _InviteShown
 
     def _run(self) -> "tuple[str, str]":
         refused = self._open()
@@ -805,12 +1010,22 @@ class Team:
     member: `due()` for its visit to ALLOW PARTY INVITES FROM until that reads ALL
     PLAYERS this session, as the leader's tries are.
     A lobby whose PLAY went unread for NEW_LOBBY_GAP_S is a new one.
-    no seat (`role` None): never due, never holding."""
+    no seat (`role` None): never due, never holding.
+
+    READY shows once one member has joined, so a team of three or more (`size`) holds it
+    as well, until `count_party()`, the seats of the team in the party, reaches `size`
+    (ADR 267, ADR 275). A leader's try is then due from the party's lobby too. MAX_UNREAD headers unread in a row
+    let READY go: one wingman cannot read must not stall the session for good."""
 
     def __init__(self, role: "str | None" = None, name: str = "",
-                 retry_after_s: float = 60.0, clock=time.monotonic):
+                 retry_after_s: float = 60.0, clock=time.monotonic, size: int = 2,
+                 count_party=lambda: None):
         self.role = role
         self.name = name
+        self.size = size
+        self._count_party = count_party
+        self._short_at: "float | None" = None       # READY last held for a missing member
+        self._unread = 0                            # PARTY headers unread in a row
         self.tag = f"TEAM {name.upper()}" if name else "TEAMS"
         self.retry_after_s = retry_after_s
         self.clock = clock
@@ -837,10 +1052,42 @@ class Team:
         alone = self._alone()                       # every ask: the gaps tell the lobbies apart
         return alone or self.active() or self.due()
 
-    def holds_lobby(self) -> bool:
-        """True while wingman keeps the lobby on purpose: a try or a visit running, or a
-        seat holding PLAY until it is in its party. Asking changes nothing."""
+    def holds_ready(self) -> bool:
+        """The quick-scan's question, asked while READY is on screen: whether a team of
+        three or more is still short of a seat (ADR 267)."""
+        if self.role not in (LEADER, MEMBER) or self.size <= 2 or self.failures >= MAX_FAILURES:
+            return False
         if self.active():
+            return True
+        party = self._count_party()
+        self._unread = self._unread + 1 if party is None else 0
+        short = self._unread < MAX_UNREAD if party is None else party < self.size
+        if self._unread == MAX_UNREAD:
+            logger.warning("%s: the PARTY header did not read %d times in a row — READY is no "
+                           "longer held for a missing seat (ADR 267)", self.tag, MAX_UNREAD)
+        if short and not self._is_short():
+            logger.info("%s: READY held — the party has %s of %d (ADR 267)", self.tag,
+                        party or "an unread number", self.size)
+        self._short_at = self.clock() if short else None
+        return short
+
+    def holds_unready(self) -> bool:
+        """A seat that has readied waits for its team as the FSM has it."""
+        return False
+
+    def _is_short(self) -> bool:
+        return self._short_at is not None and self.clock() - self._short_at <= NEW_LOBBY_GAP_S
+
+    def due_in_party(self) -> bool:
+        """A leader's try, from a party's lobby whose READY was held just now (ADR 267)."""
+        return (self.role == LEADER and self._short_at is not None
+                and self.clock() - self._short_at <= READY_HELD_S and self.due())
+
+    def holds_lobby(self) -> bool:
+        """True while wingman keeps the lobby on purpose: a try or a visit running, a seat
+        holding PLAY until it is in its party, or READY until the party is whole. Asking
+        changes nothing."""
+        if self.active() or self._is_short():
             return True
         if self.role not in (LEADER, MEMBER) or self._asked is None:
             return False
@@ -867,6 +1114,8 @@ class Team:
             self.invites_allowed = True         # in a party, an invite has come through
         if outcome in (JOINED, IN_PARTY):
             self._party_at = self.clock()
+        if outcome == INVITE_SHOWN:
+            self._asked = self.clock()          # the lobby stays held while the scan answers it
         self.failures = self.failures + 1 if outcome == FAILED else 0
         self._next_try = self.clock() + self.retry_after_s
         if self.failures >= MAX_FAILURES:
@@ -876,8 +1125,12 @@ class Team:
 
     def start(self, navigation: InvitePlayersTrip, on_done) -> threading.Thread:
         """Run the try on a thread of its own; `on_done(outcome, why, navigation)` gets
-        its answer. Active first, so the PLAY hold never drops between due and run."""
+        its answer. Active first, so the PLAY hold never drops between due and run. PLAY is on
+        screen as a try starts, and that counts as the quick-scan's ask: a visit that began
+        before the first ask left the lobby unheld when it ended (Anomaly 033)."""
         self._active.set()
+        if not self._is_short():
+            self._alone()
 
         def _run():
             outcome, why = FAILED, "the try raised"
@@ -925,7 +1178,8 @@ def note_visit(tag: str, outcome: str, why: str, navigation: InvitePlayersTrip,
                save_frame=None, stamp: "str | None" = None) -> None:
     """Log the member's visit to its setting, and keep the frame it last read the
     setting on, or the last one seen."""
-    level = logging.INFO if outcome in (ALLOWED, IN_PARTY, STOPPED) else logging.WARNING
+    level = (logging.INFO if outcome in (ALLOWED, IN_PARTY, INVITE_SHOWN, STOPPED)
+             else logging.WARNING)
     logger.log(level, "%s: %s — %s (ADR 256)", tag, outcome, why)
     frame = (navigation.setting_frame if navigation.setting_frame is not None
              else navigation.last_frame)
@@ -948,17 +1202,35 @@ def build(cfg, crops, grab_frame, ocr, click, stop, live: bool, account: str):
     if seat is not None and missing:
         logger.warning("TEAMS: off — crops not calibrated: %s", ", ".join(missing))
         seat = None
-    team = Team(seat and seat.role, seat.team if seat else "", float(get("retry_after_s")))
+
+    crew = crew_names(section, seat.team, account) if seat else ()
+    if seat is not None and seat.size > 2 and not crew:
+        logger.warning("TEAM %s: teams.names does not name every seat — the party is counted by "
+                       "heads, and a guest fills a missing seat (ADR 275)", seat.team.upper())
+
+    def count_party() -> "int | None":
+        frame = grab_frame()
+        party = None if frame is None else ocr(read_party, frame, crops[PARTY_PANEL], crew,
+                                               timeout=READ_ROWS_TIMEOUT_S)
+        return None if party is None else party.seats(crew)
+
+    team = Team(seat and seat.role, seat.team if seat else "", float(get("retry_after_s")),
+                size=seat.size if seat else 2, count_party=count_party)
+    members = " and ".join(p.name for p in seat.partners) if seat else ""
     join_wait_s, step_s = float(get("join_wait_s")), float(get("step_timeout_s"))
     save_frame = save_png if bool(get("capture")) else None
+    unanswered: set = set()             # one for the session: each try is a new navigation
     if team.role == LEADER:
         logger.info("%s: %s leads — invites %s from each solo lobby, every %.0fs until it "
                     "joins, and never clicks PLAY alone (ADR 256)", team.tag, account,
-                    seat.partner.name, team.retry_after_s)
+                    members, team.retry_after_s)
     elif team.role == MEMBER:
         logger.info("%s: %s is the member — allows party invites from ALL PLAYERS, and "
                     "never clicks PLAY alone: it waits in each solo lobby for the leader's "
                     "invite (ADR 256)", team.tag, account)
+    if team.role is not None and team.size > 2:
+        logger.info("%s: a team of %d — READY is held until the PARTY panel lists them all "
+                    "(ADR 267, ADR 275)", team.tag, team.size)
 
     def start() -> threading.Thread:
         if team.role == MEMBER:
@@ -967,10 +1239,9 @@ def build(cfg, crops, grab_frame, ocr, click, stop, live: bool, account: str):
             return team.start(AllowInvitesNavigation(crops, grab_frame, ocr, click, stop, step_s),
                               lambda outcome, why, navigation: note_visit(
                                   team.tag, outcome, why, navigation, save_frame))
-        logger.info("%s: opening INVITE PLAYERS to invite %s (ADR 256)", team.tag,
-                    seat.partner.name)
-        return team.start(InviteNavigation(crops, grab_frame, ocr, click, stop, seat.partner,
-                                           join_wait_s, step_s),
+        logger.info("%s: opening INVITE PLAYERS to invite %s (ADR 256)", team.tag, members)
+        return team.start(InviteNavigation(crops, grab_frame, ocr, click, stop, seat.partners,
+                                           join_wait_s, step_s, unanswered=unanswered),
                           lambda outcome, why, navigation: note_try(
                               team.tag, outcome, why, navigation, save_frame))
 

@@ -15,6 +15,8 @@ Builds on [ADR 166](166-read-the-squadron-leaderboard-from-the-lobby.md) (a lobb
 own thread, back by the page's own arrow) and
 [ADR 196](196-an-accepted-invite-gets-its-own-squad-clock-and-one-ready-click.md) (the member
 accepts an invite and readies once). Neither is edited.
+[ADR 267](267-a-team-may-have-more-than-one-member-and-no-seat-readies-until-the-party-is-full.md) extends
+this to teams of three or more, and lets the roster name each member's machine.
 
 ## Decision
 
@@ -69,12 +71,17 @@ accepts an invite and readies once). Neither is edited.
   square are read alone, at 4×, digits only when the member's tail is digits. A row is the
   member's when it has as many squares as the member's name and reads the same tail. A plain
   name matches on its letters.
-- **D4. An invite still out is never withdrawn.** When the member's button reads CANCEL INVITE,
-  clicking it would take the invite back. The leader leaves it and waits for the join as if it
-  had just sent the invite. A member that is offline is not invited: the try ends, and the next
-  one is due 60 s later. A member read as "In Match" is invited all the same. The status lags:
-  it still said In Match three minutes after the member was back in its lobby (Anomaly 031,
-  defect 7).
+- **D4. An invite still out gets one whole join wait, and is then withdrawn and sent again.**
+  When the member's button reads CANCEL INVITE, clicking it takes the invite back. The leader
+  leaves it and waits for the join as if it had just sent the invite. If that invite has already
+  gone unanswered for a whole `join_wait_s`, the member may no longer have it. The leader then
+  clicks CANCEL INVITE, waits for the row to read INVITE and invites again. (Until 2026-12-26 no
+  invite was ever withdrawn, and team delta waited 11 minutes for a lost one:
+  [Anomaly 033](../anomaly/033-team-deltas-third-seat-lost-its-invite-and-the-leader-waited-for-it-without-end.md).)
+
+  A member that is offline is not invited: the try ends, and the next one is due 60 s later. A
+  member read as "In Match" is invited all the same. The status lags: it still said In Match three
+  minutes after the member was back in its lobby (Anomaly 031, defect 7).
 - **D5. The member waits in each solo lobby, and accepts.** The member holds PLAY in each solo
   lobby until it is in its leader's party (D9). If PLAY has gone unread for more than 120 s,
   the next PLAY is a new lobby. (10 s at first; Impulse's quick-scan reads PLAY every 12 to
@@ -112,7 +119,9 @@ accepts an invite and readies once). Neither is edited.
     does, turns the setting and goes back by the page's arrow. One that fails is due again
     60 s later, and five failures in a row end the visits for the session. A member already in
     a party needs none: an invite has come through. PLAY and the lobby are held from due to
-    the visit's end.
+    the visit's end, and for up to 120 s after it.
+  - The leader's invite can arrive during that visit. The visit then ends where it is, and the
+    quick-scan accepts the invite as D5 says (Anomaly 033).
   - The bar is found by its shape in `TEAM_ALLOW_INVITES`: black, with the grey of an arrow
     under the pointer counted in, and 7 to 8.6 times as wide as tall. Its choice is read
     between the arrows. Each arrow is a cell about as wide as the bar is tall.
@@ -149,7 +158,7 @@ accepts an invite and readies once). Neither is edited.
   4. deploys this tree to the peer (`fleet.py deploy`, which the member's session applies as
      it starts), so both seats fly the same code. `DEPLOY=0` skips it, and a failed deploy
      refuses;
-  5. starts the member there in the systemd user unit `wingman-<target>`, through the desktop
+  5. starts the member there in the systemd user unit `wingman-<target>-<time>`, through the desktop
      launcher, as that target would start by hand;
   6. prints the leader's target, which the Makefile then runs here in the foreground, ADR
      202's loop included.
@@ -189,7 +198,8 @@ accepts an invite and readies once). Neither is edited.
     has no seat (D13).
   - Charlie's leader is the first with a plain name. D11 matched a plain name anywhere in the
     sender's, so `Jordan` or `Danger7` passed for `Dan`. Now the squadron tag is dropped and the
-    whole name must match.
+    whole name must match. The same holds for a row on INVITE PLAYERS since 2026-12-26, when team
+    epsilon made Dan a member ([ADR 267](267-a-team-may-have-more-than-one-member-and-no-seat-readies-until-the-party-is-full.md)).
 - **D13. A plain `make rN` flies solo.** Operator, 2026-12-24: "normal 'make r4' should run
   without inviting others". Until then an account in the roster took its first seat whenever it
   ran: started from its icon at 01:23, acct4 led charlie and invited acct3. Now only a session
@@ -205,7 +215,8 @@ accepts an invite and readies once). Neither is edited.
   on their own fly solo. A leader whose member is not running sends a try every solo lobby that
   ends `not listed` or `offline`.
 - **A party can outlive both games.** A solo session started soon after a team's can find its
-  account still in that party, its lobby showing READY in place of PLAY. D13 does not leave it.
+  account still in that party, its lobby showing READY in place of PLAY. It leaves that party since
+  [ADR 269](269-a-solo-session-leaves-the-party-a-teams-session-left-behind.md).
 - **Each seat stops on its own (D10).** `make alpha`, `make bravo` and `make charlie` start both seats, but a z
   or Ctrl-C in the leader's terminal stops only the leader. The member stops by z in its own
   game. Until then it holds PLAY in its lobby for the leader's next invite (D9).

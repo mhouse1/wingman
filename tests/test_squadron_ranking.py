@@ -14,6 +14,7 @@ import yaml
 from wingman import squadron_ranking as sr
 from wingman.config_schema import schema_default, validate_config
 from wingman.crop_region import CropCoords
+from wingman.lobby_errands import LobbyErrands
 from wingman.squadron_ranking import (Navigation, RowRead, SquadronRanking, SquadronReading,
                                       parse_count, read_row)
 
@@ -638,11 +639,24 @@ def test_the_quick_scan_holds_its_whole_lobby_cycle_while_the_errand_runs():
     assert "lobby_stall_since = 0.0" in branch
 
 
-def test_a_due_reading_holds_play_but_not_ready():
-    guard = ANALYZER_SRC.index('elif crop == "PLAY" and self._ask(self._lobby_errand_pending,')
+def test_a_due_reading_holds_play_but_not_ready(tmp_path):
+    schedule = _session(_morning(9, 40), tmp_path / "last_read")
+    errands = LobbyErrands((schedule, None))
+    assert errands.holds("PLAY") and not errands.holds("READY")
+    guard = ANALYZER_SRC.index('elif self._ask(self._lobby_errand_pending, "lobby errand", crop):')
     branch = ANALYZER_SRC[guard:ANALYZER_SRC.index("\n                        elif", guard + 10)]
     assert "handled = True" in branch
     assert "LOBBY_PLAY_CLICK" not in branch and "play_clicked" not in branch
+    # ADR 267: a READY held for a missing seat is no squad to leave by the red X.
+    assert "self._squad_lobby_since = 0.0" in branch
+
+
+def test_the_errand_hold_is_told_which_button_shows():
+    a, asked = _FakeAnalyzer(), []
+    a.set_lobby_errand(lambda: False, lambda button: asked.append(button) or button == "READY")
+    assert a._ask(a._lobby_errand_pending, "lobby errand", "READY")
+    assert not a._ask(a._lobby_errand_pending, "lobby errand", "PLAY")
+    assert asked == ["READY", "PLAY"]
 
 
 def test_play_and_ready_are_not_clicked_once_a_navigation_runs():
@@ -655,14 +669,14 @@ def test_play_and_ready_are_not_clicked_once_a_navigation_runs():
 
 
 def test_main_holds_play_while_due_or_running():
-    assert "pending=lambda: (errands.holds_play() and" in MAIN_SRC
+    assert "pending=lambda button: (errands.holds(button) and" in MAIN_SRC
 
 
 def test_the_escape_loop_and_the_deferred_exit_wait_for_the_errand():
     loop = MAIN_SRC.index("def _lobby_escape_loop(")
     assert MAIN_SRC.index("if errands.holds_lobby():", loop) < MAIN_SRC.index(
         "ctrl.press_escape(", loop)
-    assert "or _settling or errands.active()):" in MAIN_SRC
+    assert "or _settling or errands.delays_stop(" in MAIN_SRC       # ADR 270
     safe = MAIN_SRC.index("_safe = (analyzer.game_state == GameState.GAME_LOBBY")
     assert "and not errands.active()" in MAIN_SRC[safe:safe + 300]   # the guards' safe point
 

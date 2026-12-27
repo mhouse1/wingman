@@ -4,10 +4,15 @@
 |--------|------------|-----------------|
 | Draft  | 2026-12-19 | 1.10.0          |
 
+**D1 and D4 are superseded by [ADR 268](268-one-window-starts-every-team-and-pilot-in-place-of-nine-icons.md)** (2026-12-25): one icon opens a window that starts
+every target. The launchers below, their templates and their pins are gone. D2, D3 and D5 still hold.
+
 ## Context
 
 On Veda, Wingman has five GNOME launchers: `R`, `R1`, `R2`, `R3`, and `R4`
-(R4 added 2026-12-20 with the acct4 run target). The
+(R4 added 2026-12-20 with the acct4 run target), and since 2026-12-25 one for
+each [ADR 256](256-each-teams-leader-invites-its-member-from-each-solo-lobby.md)
+team: `Alpha`, `Bravo`, `Charlie` and `Delta`. The
 operator needs to choose the account's existing `make` target from the desktop
 or dash, without opening a terminal. Only one Wingman instance may control the
 game at a time.
@@ -22,7 +27,10 @@ dash.
 
 - **D1. Ship one launcher per run target.** `R`, `R1`, `R2`, `R3`, and `R4` each have
   their own desktop-entry ID and icon and invoke the corresponding existing
-  `make` target through `scripts/wingman-desktop-launcher.sh`.
+  `make` target through `scripts/wingman-desktop-launcher.sh`. `Alpha`, `Bravo`,
+  `Charlie` and `Delta` do the same for `make alpha`, `make bravo`, `make charlie`
+  and `make delta`, which also start each member on its fleet peer. Their icons
+  show a jet for each seat and the team's letter.
 - **D2. Launch without a terminal.** Every desktop entry sets
   `Terminal=false`. Wingman keeps its existing `wingman.log` session log.
   GNOME Shell keeps the app it built for an entry while the entry's name,
@@ -73,7 +81,7 @@ dash.
 ## Files and Installation
 
 The launchers are checked in. Every file is named for its entry ID,
-`org.wingman.Wingman<TARGET>`, where `<TARGET>` is `R`, `R1`, `R2`, `R3`, or `R4`.
+`org.wingman.Wingman<TARGET>`, where `<TARGET>` is `R`, `R1`, `R2`, `R3`, `R4`, `Alpha`, `Bravo`, `Charlie`, or `Delta`.
 
 | File | Purpose |
 |------|---------|
@@ -109,8 +117,10 @@ To set up the launchers on another PC, such as Impulse:
    reinstall waits about eight seconds (D2).
 4. `R1` to `R4` run `make r1` to `make r4`, which use the account prefixes
    `ACCT1_PREFIX` to `ACCT4_PREFIX` (by default
-   `~/Games/Heroic/Prefixes/Metalstorm-acct<N>`). All five icons are always
-   installed, but each of `R1` to `R4` needs its account prefix on that PC.
+   `~/Games/Heroic/Prefixes/Metalstorm-acct<N>`). All nine icons are always
+   installed, but each of `R1` to `R4` needs its account prefix on that PC, and
+   a team's icon works only where `make <team>` does: on a PC with a fleet peer
+   for each member and the team in `teams.roster` (ADR 256 D10, ADR 267 D1).
 
 `make uninstall-launchers` removes the installed entries, icons, Desktop
 shortcuts, and dash pins. It leaves the checked-in files unchanged.
@@ -124,7 +134,10 @@ shortcuts, and dash pins. It leaves the checked-in files unchanged.
   `wingman.log` for the session. Output from before Wingman starts, such as a
   failed game launch, is in the user journal under the entry's identifier
   (`journalctl --user -t org.wingman.WingmanR2.desktop`), with the tail of
-  `/tmp/wingman-game-launch.log` when umu-run fails (D5c).
+  `/tmp/wingman-game-launch.log` when umu-run fails (D5c). A team that does not
+  start (a session running on any of its PCs, or a peer that does not answer) shows
+  nothing on screen: its reason is the `team: not started:` line there
+  (`journalctl --user -t org.wingman.WingmanAlpha.desktop`).
 - The GNOME favorites integration is specific to GNOME; the application-menu
   desktop entries follow the freedesktop format.
 
@@ -138,7 +151,8 @@ shortcuts, and dash pins. It leaves the checked-in files unchanged.
    requires the reinstall to remove the old entries before the wait. The
    files alone were not enough: see D2.
 3. **V3, desktop-entry validity (met).** `desktop-file-validate` succeeds for
-   all five installed application-menu entries (R4 installed 2026-12-20).
+   the installed application-menu entries (R4 installed 2026-12-20, the teams
+   2026-12-25).
 4. **V4, launch from the GNOME desktop without a terminal (open).** Confirm a
    live launch from each icon and that Wingman writes to `wingman.log`, and
    that the user journal shows no `org.gnome.Terminal` activation under the

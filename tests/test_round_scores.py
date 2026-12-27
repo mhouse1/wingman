@@ -76,7 +76,7 @@ def test_the_account_comes_from_the_run_id_suffix():
     ("20261030_162007", "mobius1"),           # its end screen reads MOBIUS1
     ("20261031_043634_acct2", "mobius2"),
     ("20261030_223038_acct3", "mobius3"),
-    ("20261031_043634_acct4", "mobius4"),
+    ("20261031_043634_acct4", "dan"),          # operator, 2026-12-26
     ("20261031_043634_acct9", "acct9")])      # not named yet: it keeps its tag
 def test_each_prefix_is_its_pilot_and_the_numbers_do_not_line_up(run_id, pilot):
     """Operator, 2026-10-31. The tag belongs to the prefix, so sessions from before
@@ -586,14 +586,14 @@ def test_the_schema_has_every_resource_column():
 
 def test_the_resource_panels_sit_under_the_score_panels_and_ignore_the_tags_box():
     dashboard = json.loads(Path("grafana/dashboards/score-per-round.json").read_text(encoding="utf-8"))
-    panels = [p for p in dashboard["panels"]
-              if any("resource_samples" in t["rawSql"] for t in p["targets"])]
+    panels = [p for p in dashboard["panels"] if not p["title"].startswith("Fleet:")
+              and any("resource_samples" in t["rawSql"] for t in p["targets"])]
     assert [p["title"] for p in panels] == ["Memory per sample (MB)",
                                             "Threads and open files per sample",
                                             "OCR time per sample", "Resources per session"]
     rest = panels[1:]  # Memory per sample sits under Score per round (2026-11-25)
     others = [p for p in dashboard["panels"] if p not in panels
-              and not any("run_timings" in t["rawSql"] for t in p["targets"])]
+              and p not in _timing_panels(dashboard)]
     assert min(p["gridPos"]["y"] for p in rest) == max(
         p["gridPos"]["y"] + p["gridPos"]["h"] for p in others + panels[:1])
     assert not any("tags @>" in t["rawSql"] for p in panels for t in p["targets"])
@@ -690,8 +690,9 @@ def test_the_schema_has_every_timing_column():
 
 
 def _timing_panels(dashboard):
-    return [p for p in dashboard["panels"]
-            if any("run_timings" in t["rawSql"] for t in p["targets"])]
+    """The picked host's timing panels. The Fleet ones compare every host, further up."""
+    return [p for p in dashboard["panels"] if not p["title"].startswith("Fleet:")
+            and any("run_timings" in t["rawSql"] for t in p["targets"])]
 
 
 def test_the_timing_panels_sit_under_the_resource_panels_and_follow_the_version_box():
@@ -742,6 +743,37 @@ def test_an_overlay_that_does_not_validate_is_refused(tmp_path):
     assert rs.check(config) == 2
 
 
+# -- the game's own frame rate (operator, 2026-12-27) ---------------------------------
+
+def _match_line(at, fps):
+    stamp = datetime.fromtimestamp(at, rs.TZ).strftime("%Y-%m-%d %H:%M:%S,000")
+    return (f"{stamp} [INFO] \x1b[92mGAME STATS: last match avg_fps={fps} bad_frames=0.0500 "
+            "ping_ms=30 (the game's own figures, Research 017)\x1b[0m\n")
+
+
+def test_an_older_rounds_frame_rate_comes_off_its_sessions_log(tmp_path):
+    """Rounds of 300 s, 400 s apart: one figure written before the round's end, one after it."""
+    began = datetime.fromtimestamp(_START, rs.TZ) - timedelta(seconds=60)
+    data = _stats([_mission(0), _mission(1), _mission(2)], run_id=began.strftime("%Y%m%d_%H%M%S"))
+    log = tmp_path / "wingman_20261027_120000.log"
+    log.write_text(began.strftime("%Y-%m-%d %H:%M:%S,000 [INFO] start\n")
+                   + _match_line(_START + 290, 38.1) + _match_line(_START + 720, 57.6),
+                   encoding="utf-8")
+    games = rs.with_logged_games({}, [data], [log])
+    rows = rs.rows_from_stats(data, None, games[data["run_id"]])
+    assert [r.avg_fps for r in rows] == [38.1, 57.6, None]
+    log.unlink()
+    assert rs.with_logged_games(games, [data], []) == games       # read once, and kept
+
+
+def test_a_session_without_its_log_waits_and_one_with_its_own_figures_needs_none(tmp_path):
+    old, new = _stats([_mission(0)]), _stats([_mission(0, game={"avg_fps": 41.5}), _mission(1, game=None)])
+    assert rs.with_logged_games({}, [old, new], [tmp_path / "missing.log"]) == {}
+    rows = rs.rows_from_stats(new, None, {"0": {"avg_fps": 9.0}})
+    assert [r.avg_fps for r in rows] == [41.5, None]
+    assert next(csv.reader(io.StringIO(rs.rounds_csv(rows))))[rs.COLUMNS.index("avg_fps")] == "41.5"
+
+
 # -- a manual takeover (operator, 2026-10-29) ---------------------------------------
 
 def test_a_round_with_a_manual_takeover_is_kept_with_its_count():
@@ -751,7 +783,7 @@ def test_a_round_with_a_manual_takeover_is_kept_with_its_count():
                                       _mission(1, performance=_READ, manual_takeover_count=4),
                                       _mission(2, manual_takeover_count=0)]))
     assert [(r.mission_index, r.manual_takeovers) for r in rows] == [(0, 0), (1, 4), (2, 0)]
-    assert rs.rounds_csv(rows[1:2]).rstrip().endswith(",4,veda,,,,,")     # no pair
+    assert rs.rounds_csv(rows[1:2]).rstrip().endswith(",4,veda,,,,,,")     # no pair
 
 
 def test_a_log_round_counts_its_takeovers_and_they_do_not_carry_over():

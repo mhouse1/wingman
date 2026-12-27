@@ -100,6 +100,7 @@ class SessionParts:
     nested_size_guard: object
     pointer_isolated_display: "str | None"
     outputs: tuple      # a replay's or a capture's own files: (name, callable) each
+    session_control: object = None
 
 
 class SessionShutdown:
@@ -150,6 +151,7 @@ class SessionShutdown:
         # ADR 099: on a first Backspace the hooks outlive the session, or nothing would be
         # listening for the second. The writers stop and the keys go up all the same.
         add("controller", lambda: p.ctrl.cleanup(keep_hotkeys=self._keep_hotkeys))
+        put_away("session control", p.session_control, "stop_after_shutdown")
         if p.pointer_isolated_display is not None:
             add("host pointer", self._give_the_mouse_back)
         # 2. Bounded steps.

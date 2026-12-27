@@ -4095,17 +4095,18 @@ class GameStateAnalyzer:
 
     def set_lobby_errand(self, active, pending) -> None:
         """Install ADR 166's predicates: `active()` is true while wingman is away
-        from the lobby on a navigation of its own, `pending()` while one is due.
-        A failing predicate counts as false, as the round-start suppressor's."""
+        from the lobby on a navigation of its own, `pending(button)` while one holds
+        PLAY or READY (ADR 267). A failing predicate counts as false, as the round-start
+        suppressor's."""
         self._lobby_errand_active = active
         self._lobby_errand_pending = pending
 
     @staticmethod
-    def _ask(predicate, name: str) -> bool:
+    def _ask(predicate, name: str, *args) -> bool:
         if predicate is None:
             return False
         try:
-            return bool(predicate())
+            return bool(predicate(*args))
         except Exception:
             logger.exception("Analyzer: %s predicate raised — treated as false", name)
             return False
@@ -4532,6 +4533,22 @@ class GameStateAnalyzer:
         """The COLLECT button the last popup scan found, or None (ADR 196 D9)."""
         return self._collect_crop
 
+    def find_red_x(self, frame, search_y=None) -> "CropCoords | None":
+        """The PARTY panel's red X in `frame`, in the band `search_y` (the configured one
+        when None), or None (ADR 196 D2, ADR 269)."""
+        return locate_red_x(frame, self.crops[STALL_UNREADY_CROP],
+                            search_y or self._red_x_search_y)
+
+    def _squad_not_ready(self, crop: str, text) -> None:
+        """The lobby reads WAITING, CLICK TO UNREADY: this player is ready and the squad is
+        not. GAME_WAITING, unless the squad is one to leave (ADR 269)."""
+        self._note_lobby_button("UNREADY")
+        if self._ask(self._lobby_errand_pending, "lobby errand", "UNREADY"):
+            return
+        logger.info("\033[93m📋 Lobby quick-scan: %s reads UNREADY (text='%s') → GAME_WAITING\033[0m", crop, text)
+        self._last_lobby_play_click_ts = time.time()
+        self._trigger("play_clicked")
+
     def red_x_crop(self) -> CropCoords:
         """The red X where the last stall scan read it, else the calibrated crop."""
         return self._red_x_crop or self.crops[STALL_UNREADY_CROP]
@@ -4725,11 +4742,7 @@ class GameStateAnalyzer:
                                 # UNREADY means this player already clicked READY and is waiting
                                 # for squad members. The correct transition is play_clicked →
                                 # GAME_WAITING, not cancel_detected → GAME_STARTING.
-                                logger.info(
-                                    "\033[93m📋 Lobby quick-scan: UNREADY detected — squad not ready yet → GAME_WAITING\033[0m")
-                                self._note_lobby_button("UNREADY")
-                                self._last_lobby_play_click_ts = time.time()
-                                self._trigger("play_clicked")
+                                self._squad_not_ready(crop, text)
                             else:
                                 logger.info(
                                     "\033[92m✓ Lobby quick-scan: CANCEL detected (text='%s') → GAME_STARTING\033[0m",
@@ -4818,12 +4831,7 @@ class GameStateAnalyzer:
                             # button, so it also reads the UNREADY state. Same
                             # branch as the UNREADY crop above: already ready,
                             # waiting for the squad, and never a second click.
-                            logger.info(
-                                "\033[93m📋 Lobby quick-scan: READY crop reads "
-                                "UNREADY (text='%s') — already ready, squad not "
-                                "ready yet → GAME_WAITING\033[0m", text)
-                            self._last_lobby_play_click_ts = time.time()
-                            self._trigger("play_clicked")
+                            self._squad_not_ready(crop, text)
                             handled = True
                             break
                         click_age = time.time() - self._last_lobby_play_click_ts
@@ -4852,13 +4860,14 @@ class GameStateAnalyzer:
                             # ADR 166: a navigation began after this cycle's
                             # hold check; its clicks own the screen now.
                             handled = True
-                        elif crop == "PLAY" and self._ask(self._lobby_errand_pending,
-                                                          "lobby errand pending"):
-                            # ADR 166, ADR 256: a lobby errand goes first.
+                        elif self._ask(self._lobby_errand_pending, "lobby errand", crop):
+                            # ADR 166, ADR 256: a lobby errand goes first. ADR 267: a
+                            # READY held for a missing seat is no squad that never flies.
+                            self._squad_lobby_since = 0.0
                             if time.time() - self._lobby_errand_log_ts >= 10.0:
                                 self._lobby_errand_log_ts = time.time()
-                                logger.info("Lobby quick-scan: PLAY visible — held for a "
-                                            "lobby errand (ADR 166, ADR 256)")
+                                logger.info("Lobby quick-scan: %s visible — held for a "
+                                            "lobby errand (ADR 166, ADR 256)", crop)
                             handled = True
                         elif self.join_refused_recently(JOIN_REFUSED_HOLD_S):
                             # ADR 196 D8: each PLAY or READY raises "Unable to
@@ -5084,8 +5093,7 @@ class GameStateAnalyzer:
                         for crop in stall_targets:
                             scan_crop = self.crops[crop]
                             if crop == STALL_UNREADY_CROP:
-                                scan_crop = locate_red_x(stall_frame, scan_crop,
-                                                         self._red_x_search_y)
+                                scan_crop = self.find_red_x(stall_frame)
                                 self._red_x_crop = scan_crop
                                 if scan_crop is None:
                                     logger.debug("Stall recovery: '%s' not found "

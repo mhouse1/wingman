@@ -655,6 +655,9 @@ def describe_key_source(display: "str | None", state: int = 0) -> str:
     return f"source={display!r} ({role}) mods={'+'.join(mods) if mods else 'none'}"
 
 
+_X_SOCKET_DIR = "/tmp/.X11-unix"
+
+
 def _observe_display_names() -> "list[str]":
     """Displays the hotkey listener must watch. ADR 099.
 
@@ -674,9 +677,16 @@ def _observe_display_names() -> "list[str]":
 
     Native-Wayland windows (e.g. VS Code) remain invisible to both — a
     pre-existing X11 limitation this does not change.
+
+    With nobody logged in there is no operator display (ADR 272). DISPLAY is
+    unset then, and the ":0" that stands in for it is left out when no server
+    has it, or its listener would log an error every 3 s for the whole session.
     """
-    names = [os.environ.get("DISPLAY", ":0").strip()]
+    operator = os.environ.get("DISPLAY", "").strip()
     inject = _inject_display_name()
+    if not operator and inject != ":0" and not os.path.exists(f"{_X_SOCKET_DIR}/X0"):
+        return [inject]
+    names = [operator or ":0"]
     if inject and inject not in names:
         names.append(inject)
     return names

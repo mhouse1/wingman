@@ -11,11 +11,12 @@ import logging
 import re
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
 
-from wingman import fleet, machine_card
+from wingman import fleet, machine_card, session_control
 from wingman.config_schema import ConfigError, assert_valid_config, schema_default
 from wingman.main import _terrain_service_config
 from wingman.performance import PerformanceTracker, tick_summary
@@ -105,7 +106,19 @@ def test_main_logs_the_cards_hash_and_never_the_card():
     logged = [line.strip() for line in src.splitlines()
               if "logger." in line and "machine_card" in line]
     assert logged == ["logger.info(machine_card.log_line(card))"]
-    assert "tracker.record_tick(elapsed, loop_interval_sec)" in src
+
+
+def test_every_tick_reaches_the_tracker_with_a_control_socket_or_without_one():
+    """Design 023's tick timing. The main loop hands it over through Design 024's session control."""
+    src = (REPO / "wingman" / "main.py").read_text(encoding="utf-8")
+    assert "control.record_tick(tracker, elapsed, loop_interval_sec)" in src
+    live = session_control.SessionControl(
+        {}, finish=lambda: None, carry_on=lambda: None, stop_now=lambda: None)
+    for control in (live, session_control.NoSessionControl()):
+        ticks = []
+        tracker = SimpleNamespace(record_tick=lambda *a, ticks=ticks: ticks.append(a))
+        control.record_tick(tracker, 0.4, 1.5)
+        assert ticks == [(0.4, 1.5)]
 
 
 # -- the terrain gate on data (ADR 249) -------------------------------------------------------
@@ -142,11 +155,12 @@ def _recipe(target: str) -> str:
 def test_make_r_runs_the_fleet_steps_around_each_wingman_launch():
     recipe = _recipe("r")
     start = recipe.index("scripts/fleet.py session-start || true;")
+    game = recipe.index("$(CYCLE_MAKE) --no-print-directory $(GAME_LAUNCH_DEPS)")     # ADR 273
     launch = recipe.index("-m wingman.main")
     status = recipe.index("status=$$?;", launch)
     end = recipe.index("scripts/fleet.py session-end --status $$status || true;")
     ingest = recipe.index("scripts/round-scores.py after-session")
-    assert start < launch < status < end < ingest     # the pull lands before the ingest
+    assert start < game < launch < status < end < ingest     # the pull lands before the ingest
     assert "$(MAKE)" not in recipe                     # make -n must not start wingman
 
 

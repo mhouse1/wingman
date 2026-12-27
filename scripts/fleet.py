@@ -6,7 +6,7 @@
     fleet.py backfill                 a peer, once: copy its history into the outbox
     fleet.py deploy [--host H]        VEDA: push the working tree and its data to the peers
     fleet.py apply                    a peer: check out what VEDA pushed
-    fleet.py session-start            `make r`, before each wingman launch
+    fleet.py session-start            `make r`, before each game launch (ADR 273)
     fleet.py session-end --status N   `make r`, after each wingman exit
     fleet.py learns                   exit 1 on a fleet peer, which flies VEDA's learned data
     fleet.py authorized-key           the line a peer's authorized_keys needs for the pull key
@@ -360,7 +360,8 @@ def cmd_apply(cfg) -> int:
 # -- the make r steps --------------------------------------------------------------------------
 
 def cmd_session_start(cfg) -> int:
-    """Before each wingman launch. VEDA pushes its tree, detached; a peer applies the last push."""
+    """Before each game launch (ADR 273). VEDA pushes its tree, detached; a peer applies the last
+    push, so that the game opens with the pushed code."""
     if cfg.role == "collector":
         spawn_deploy()
     elif cfg.role == "peer":

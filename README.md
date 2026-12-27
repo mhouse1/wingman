@@ -163,20 +163,32 @@ uv sync --all-groups
 make r      # launches MetalStorm (Linux) and runs Wingman; logs to wingman.log
 ```
 
-On GNOME, `make install-launchers` adds Wingman R, R1, R2, R3, and R4 launchers to
-the applications menu and desktop, and pins them to the dash. They run the
-corresponding `make r` targets; only one Wingman instance may run at a time,
-and launching another icon while one is active is refused before it can start
-another game. The launchers run without a terminal.
-Remove the launchers with `make uninstall-launchers`.
+On GNOME, `make install-launchers` adds one **Wingman** icon to the applications menu, the
+desktop and the dash. Its window starts any team here and any pilot here or on a fleet peer,
+shows what flies on each machine, and says why something cannot start
+([ADR 268](docs/adr/268-one-window-starts-every-team-and-pilot-in-place-of-nine-icons.md)). A right click on the icon starts a team directly.
+**Finish round** ends a pilot's or a team's session after the round it is flying, on every machine it
+flies on. The log, a terminal, the checks, the reports and the settings open from the same window,
+and each setting's button shows its present value
+([ADR 271](docs/adr/271-the-launcher-finishes-sessions-follows-logs-and-shows-each-setting-as-it-stands.md)).
+`make launcher` opens the same window. Each machine shows how far its code is from the
+code here, in commits or files behind or ahead, and pointing at it lists them. In a terminal,
+`make sessions` prints what each machine flies and which code it has, and `make finish` finishes the
+session here (`TEAM=alpha` for a team, `HOST=<name>` for one machine).
+Closing the window changes nothing for a session.
+Remove the icon with `make uninstall-launchers`.
 
 The game runs on its own nested display, so you can keep using the computer.
 Press Enter in the game window to fly it yourself; `ctrl+alt+z` finishes the
 round and exits. Every key is under [Runtime Hotkeys](#runtime-hotkeys).
 
-- First-time Linux setup: [Job Aid 010](docs/job-aids/010-run-metalstorm-on-linux.md)
+- A machine from a fresh install to its first round, the fleet and a team:
+  [Job Aid 015](docs/job-aids/015-provision-a-wingman-machine.md)
+- The game on Linux: [Job Aid 010](docs/job-aids/010-run-metalstorm-on-linux.md)
 - In-game keybindings: [Job Aid 011](docs/job-aids/011-wingman-keybindings.md)
-- Nested display design: [ADR 099](docs/adr/099-nested-display-lane-for-unattended-operation.md)
+- Nested display design: [ADR 099](docs/adr/099-nested-display-lane-for-unattended-operation.md), and
+  for a machine with nobody logged in,
+  [ADR 272](docs/adr/272-a-machine-with-nobody-logged-in-flies-on-a-headless-desktop.md)
 
 ---
 
@@ -332,7 +344,7 @@ per session ([Performance 008](docs/performance/008-long-session-memory-leak-and
 
 ### Fleet peers
 
-A second machine's sessions reach the same dashboard through the fleet link
+Other machines' sessions reach the same dashboard through the fleet link
 ([Design 023](docs/hldd/023-fleet-link-veda-and-impulse-hldd.md)). Each peer copies its finished
 files to an outbox, and veda pulls them over SSH with a key that can read only that outbox. The
 **Host** box picks whose rows the panels show, veda by default, and the Fleet panels compare the
@@ -351,11 +363,13 @@ make fleet-backfill  # a peer, once: copy its history to the outbox
 ```
 
 The fleet is off unless `fleet.enabled` is set in each machine's `wingman/config.local.yaml`.
-Design 023's operator setup lists the steps.
+[Job Aid 015](docs/job-aids/015-provision-a-wingman-machine.md) lists the steps to add a machine.
 
-Two machines can also fly as one party
+Machines can also fly as one party
 ([ADR 256](docs/adr/256-each-teams-leader-invites-its-member-from-each-solo-lobby.md)). A team is
-a leader account and a member account, for example `make r` on veda with `make r3` on a peer.
+a leader account and a member account, for example `make r` on veda with `make r3` on a peer. It may
+have more members, each on a peer of its own: then no seat readies until every one is in the party
+([ADR 267](docs/adr/267-a-team-may-have-more-than-one-member-and-no-seat-readies-until-the-party-is-full.md)).
 From each solo lobby the leader invites the member from the game's INVITE PLAYERS page. The
 member holds PLAY until the invite arrives and accepts it. No other invite is taken: the
 leader rejects every one, and the member accepts only the one whose dialog names its leader.
@@ -365,18 +379,18 @@ INVITES FROM to ALL PLAYERS on that page, the member on a visit of its own from 
 lobby. The roster, the accounts' in-game
 names and `teams.enabled` go in each machine's `wingman/config.local.yaml`. None ship.
 
-After a team session, `make team-report` on veda pairs the two seats' rounds and compares the
+After a team session, `make team-report` on veda pairs the seats' rounds and compares the
 seats, the sessions and each seat's flying outside a party
 ([ADR 258](docs/adr/258-each-round-records-its-team-seat-and-party-and-a-report-pairs-the-seats.md)).
 The score dashboard ranks the teams against each other
 ([ADR 259](docs/adr/259-the-dashboard-ranks-the-teams-by-the-score-of-the-rounds-they-flew-together.md)),
 and shows whether deaths, crashes, stalls or flights out of the arena have become more common
 ([ADR 265](docs/adr/265-the-dashboard-shows-what-got-worse.md)).
-`make alpha`, `make bravo` and `make charlie` each start a team from one machine. The member
-starts on the fleet peer and the leader runs in the foreground here. None starts while a session
-is running on either machine. An account can sit in more than one team: these commands tell each
+`make alpha`, `make bravo`, `make charlie`, and the three-seat `make delta` and `make epsilon` each start
+a team from one machine. Each member starts on its fleet peer and the leader runs in the foreground here. None starts
+while a session is running on any of them. An account can sit in more than one team: these commands tell each
 session its team in `WINGMAN_TEAM`. A plain `make r` to `make r4` flies solo and invites nobody,
-whatever the roster says.
+whatever the roster says. `make r4` runs on veda and impulse only.
 
 ---
 
@@ -521,6 +535,7 @@ Roadmap: [`docs/PROJECT_AI_ROADMAP.md`](docs/PROJECT_AI_ROADMAP.md) · Architect
 | [`docs/hldd/022-reinforcement-learning-over-wingmans-choices-hldd.md`](docs/hldd/022-reinforcement-learning-over-wingmans-choices-hldd.md) | Reinforcement learning over wingman's choices: Thompson sampling for the per-round trials |
 | [`docs/hldd/018-score-per-round-in-grafana-hldd.md`](docs/hldd/018-score-per-round-in-grafana-hldd.md) | The Grafana dashboard: score per round, squadron rank and trophies, wingman by jet, and the resource trail |
 | [`docs/hldd/023-fleet-link-veda-and-impulse-hldd.md`](docs/hldd/023-fleet-link-veda-and-impulse-hldd.md) | Fleet link: Impulse's sessions on VEDA's dashboard and the VEDA-or-Impulse comparison first, then a live link for squadron coordination ([Design 004](docs/hldd/004-strike-package-bravo-hldd.md), [Design 002](docs/hldd/002-alpha-strike-hldd.md)) |
+| [`docs/hldd/024-wingman-launcher-hldd.md`](docs/hldd/024-wingman-launcher-hldd.md) | Wingman launcher (built: [ADR 268](docs/adr/268-one-window-starts-every-team-and-pilot-in-place-of-nine-icons.md), [ADR 271](docs/adr/271-the-launcher-finishes-sessions-follows-logs-and-shows-each-setting-as-it-stands.md)): one small window in place of an icon for each account and team, to start sessions, see what each machine flies and finish a team from one place |
 | [`docs/hldd/009-nested-display-isolation-hldd.md`](docs/hldd/009-nested-display-isolation-hldd.md) | Nested display lane: the four `DISPLAY` consumers and the takeover-key listener |
 | [`docs/hldd/008-gpu-accelerated-realtime-wingman-hldd.md`](docs/hldd/008-gpu-accelerated-realtime-wingman-hldd.md) | **A GPU-accelerated real-time profile** — batched GPU OCR, per-frame missile detection, and what must not regress. Design only; the CPU path stays the default |
 
@@ -554,6 +569,8 @@ Roadmap: [`docs/PROJECT_AI_ROADMAP.md`](docs/PROJECT_AI_ROADMAP.md) · Architect
 | [`docs/job-aids/011-wingman-keybindings.md`](docs/job-aids/011-wingman-keybindings.md) | In-game keybinding configuration (Linux) |
 | [`docs/job-aids/013-join-mobius-squadron.md`](docs/job-aids/013-join-mobius-squadron.md) | Mobius Squadron: where the name comes from, how to join, and pasting a call sign into the game (`make clip`) |
 | [`docs/job-aids/014-add-an-account-and-keep-bindings-in-sync.md`](docs/job-aids/014-add-an-account-and-keep-bindings-in-sync.md) | Add another game account (`make r2`), and keep bindings and settings the same across accounts |
+| [`docs/job-aids/015-provision-a-wingman-machine.md`](docs/job-aids/015-provision-a-wingman-machine.md) | Provision a machine: from a fresh Ubuntu install to its first round, the fleet and a seat in a team |
+| [`docs/job-aids/016-copy-an-accounts-login-to-another-machine.md`](docs/job-aids/016-copy-an-accounts-login-to-another-machine.md) | Copy an account's login to another machine (`make share-login`), so nobody types it there |
 | [`docs/adr/049-linux-migration-game-and-automation-layer.md`](docs/adr/049-linux-migration-game-and-automation-layer.md) | Linux migration decisions and implementation summary |
 | [`docs/adr/050-wayland-screen-capture.md`](docs/adr/050-wayland-screen-capture.md) | PipeWire screen capture on GNOME Wayland |
 | [`docs/adr/053-linux-one-command-launch.md`](docs/adr/053-linux-one-command-launch.md) | Full Linux input stack: window detection, XTest, XRecord |

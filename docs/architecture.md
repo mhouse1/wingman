@@ -1054,6 +1054,13 @@ Observing the nested display means wingman also sees its own injected keys.
 unreliable and was never the guard. Manual takeover is a safety property, not a
 convenience.
 
+The nested display is itself a window, and the desktop that hosts it has to draw
+it: on a desktop with no monitor the game runs at one frame a second. Wingman
+refuses such a desktop. A machine that nobody logs in to sets
+`nested.headless_desktop`, and the window opens on a headless GNOME Shell with a
+virtual monitor that wingman starts itself ([ADR 272]). There is no operator
+display then, so only the nested one is observed.
+
 The lane is switched by `nested.enabled` in `config.yaml`, not by a separate run
 target, so the Makefile and wingman cannot disagree about which lane is active.
 With the game alone on its own display, the focus guard ([ADR 098]) always
@@ -1275,6 +1282,7 @@ otherwise.
 | `lobby_manual.py` | `LobbyManual`: Enter outside a battle hands the operator the game until Enter again ([SAF-001.5]) |
 | `focus_guard.py` | no injection without game focus ([ADR 098]) |
 | `pointer_isolation.py` | the host pointer detached during a click ([ADR 156]) |
+| `headless_desktop.py` | the desktop that hosts the nested window with nobody logged in ([ADR 272]) |
 | `nested_size_guard.py`, `present_copy_guard.py` | the nested window's size; full-rate drawing (off) |
 | `cue.py` | the operator's sound cues |
 
@@ -1503,6 +1511,7 @@ for the structure described here.
 [ADR 263]: adr/263-in-half-the-rounds-wingman-flies-low-through-a-control-point-until-it-is-captured.md
 [ADR 264]: adr/264-a-sudden-fall-in-speed-waits-for-a-second-reading.md
 [ADR 266]: adr/266-wingman-turns-back-from-the-arenas-edge-and-flies-to-the-centre-when-nothing-guides-it.md
+[ADR 272]: adr/272-a-machine-with-nobody-logged-in-flies-on-a-headless-desktop.md
 [ADR 230]: adr/230-the-pull-out-check-runs-on-every-new-picture-in-shadow.md
 [Design 001]: hldd/001-terrain-avoidance-hldd.md
 [Design 005]: hldd/005-target-tracking-hldd.md

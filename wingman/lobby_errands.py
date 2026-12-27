@@ -3,9 +3,16 @@
 An errand is something wingman does in the lobby between rounds, holding the PLAY
 click meanwhile: ADR 166's squadron leaderboard reading and the invite of an
 ADR 256 team. Each answers `due()`, `active()`, `holds_play()` and `holds_lobby()`,
-and comes with the function that starts it. Only one runs at a time.
+and comes with the function that starts it. Only one runs at a time. They start from the
+solo lobby, where PLAY shows; `due_in_party()` is an errand due in a party's lobby and
+`holds_ready()` one that holds READY there, a team of three or more still short of a seat
+(ADR 267). `holds_unready()` keeps a lobby that reads WAITING, CLICK TO UNREADY from being
+taken for matchmaking: a party left over from a team's session (ADR 269).
 
-`build` makes both for a session, with what they navigate by: the capture's frames,
+`delays_stop()` is what the operator's deferred stop waits for here: an errand that is running, and
+ADR 270's way out of the matchmaking queue.
+
+`build` makes them for a session, with what they navigate by: the capture's frames,
 the OCR pool's readers, the controller's clicks, and the stop that ends them.
 """
 
@@ -13,22 +20,29 @@ from __future__ import annotations
 
 import time
 
-from . import squadron_ranking, team_rounds, teams
+from . import leave_queue, old_party, squadron_ranking, team_rounds, teams
 from .config_schema import schema_default
 from .cue import play_cue
 from .round_performance import save_frame as save_round_frame
 from .squadron_ranking import Navigation as SquadronNavigation, SquadronRanking
+from .state import GameState
 from .team_wait import TeamWaitAlarm
 
 
 class LobbyErrands:
     """`entries` pairs each errand with what starts it, first come first started.
     `wait_alarm` is a team seat's (ADR 262), None without a seat. `operator_holds`
-    says whether lobby manual is on (SAF-001.5)."""
+    says whether lobby manual is on (SAF-001.5). `queue_exit` is ADR 270's, None in a run
+    with no game behind it; `to_lobby` tells the FSM that the queue was left.
+    `stopping` is true once wingman must leave the lobby alone: a stop, or the operator."""
 
     def __init__(self, *entries, clock=time.time, wait_alarm=None,
-                 operator_holds=lambda: False):
+                 operator_holds=lambda: False, queue_exit=None, to_lobby=lambda: None,
+                 stopping=lambda: False):
         self._entries = entries
+        self._stopping = stopping
+        self._queue_exit = queue_exit
+        self._to_lobby = to_lobby
         self._clock = clock
         self._held_until = 0.0
         self._wait_alarm = wait_alarm
@@ -39,13 +53,47 @@ class LobbyErrands:
         deferred stop wait for it."""
         return any(errand.active() for errand, _start in self._entries)
 
-    def due(self) -> bool:
-        return not self.active() and any(errand.due() for errand, _start in self._entries)
+    def leaves_play(self) -> bool:
+        """GAME_WAITING must not click a PLAY it finds: it is the operator's (SAF-001.5), or a
+        pending stop has just left the queue that the click would join again (ADR 270)."""
+        return self._stopping()
+
+    def delays_stop(self, state) -> bool:
+        """The deferred stop's own question, asked on each tick on which it could close the
+        game: an errand is running, or the account is still queued for a match (ADR 270)."""
+        if self.active():
+            return True
+        if self._queue_exit is None:
+            return False
+        if self._queue_exit.holds(state):
+            return True
+        if self._queue_exit.left_a_queue and state != GameState.GAME_LOBBY:
+            self._to_lobby()
+        return False
+
+    def due(self, solo: bool = True) -> bool:
+        """One may start: from the solo lobby, or, not `solo`, from a party's."""
+        return not self.active() and any(self._due(errand, solo)
+                                         for errand, _start in self._entries)
+
+    @staticmethod
+    def _due(errand, solo: bool) -> bool:
+        return errand.due() if solo else errand.due_in_party()
 
     def holds_play(self) -> bool:
         """The quick-scan's PLAY hold. Every errand is asked, not only up to the
         first that holds: the member's wait counts the asks (ADR 256)."""
         return any([errand.holds_play() for errand, _start in self._entries])
+
+    def holds(self, button: "str | None") -> bool:
+        """Whether the lobby's button on screen, PLAY, READY or UNREADY, is left alone for
+        now. The last two answers read the screen: ask them off the main loop."""
+        if button == "PLAY":
+            return self.holds_play()
+        if button == "UNREADY":
+            return any(errand.holds_unready() for errand, _start in self._entries)
+        return button == "READY" and any(
+            errand.holds_ready() for errand, _start in self._entries)
 
     def holds_lobby(self) -> bool:
         """The lobby is kept on purpose, by wingman or by the operator: the 45 s ESC
@@ -70,12 +118,12 @@ class LobbyErrands:
         if self._wait_alarm is not None:
             self._wait_alarm.tick(state)
 
-    def start_due(self) -> None:
+    def start_due(self, solo: bool = True) -> None:
         """Start the first errand that is due, unless one is running."""
         if self.active():
             return
         for errand, start in self._entries:
-            if errand.due():
+            if self._due(errand, solo):
                 start()
                 return
 
@@ -144,9 +192,9 @@ def _wait_alarm(cfg, team, alarms) -> "TeamWaitAlarm | None":
 
 def build(cfg, analyzer, cap, ctrl, exit_requested, stats, live: bool,
           logger, alarms: "list | None" = None) -> LobbyErrands:
-    """The session's errands, each with what starts it: ADR 166's squadron
-    leaderboard and ADR 256's team invite. Both navigate on threads of their
-    own, with the OCR pool's readers, and both leave once wingman must, or once the
+    """The session's errands, each with what starts it: ADR 269's old party, ADR 166's
+    squadron leaderboard and ADR 256's team invite. Each navigates on a thread of its
+    own, with the OCR pool's readers, and leaves once wingman must, or once the
     operator takes the lobby (SAF-001.5). `stats`, the MissionStatsTracker, books the
     leaderboard's readings and, in a live run, each round's seat and party (ADR 258).
     `alarms` is the run file's list (ADR 262)."""
@@ -180,6 +228,10 @@ def build(cfg, analyzer, cap, ctrl, exit_requested, stats, live: bool,
         team_rounds.record(analyzer, stats, teams.session_seat(cfg, live, account, quiet=True))
     team, start_team = teams.build(cfg, analyzer.crops, cap.grab_from_thread, ocr, click,
                                    stop, live, account)
-    return LobbyErrands((squadron, start_squadron), (team, start_team),
+    leftover, leave_it = old_party.build(cfg, analyzer.crops, cap.grab_from_thread, ocr, click,
+                                         stop, analyzer.find_red_x, live, account)
+    return LobbyErrands((leftover, leave_it), (squadron, start_squadron), (team, start_team),
                         wait_alarm=_wait_alarm(cfg, team, [] if alarms is None else alarms),
-                        operator_holds=ctrl.lobby_manual_active)
+                        operator_holds=ctrl.lobby_manual_active,
+                        queue_exit=leave_queue.build(analyzer, cap, ctrl, click, live),
+                        to_lobby=lambda: analyzer.trigger_event("manual_reset"), stopping=stop)

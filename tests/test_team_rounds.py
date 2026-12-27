@@ -119,7 +119,7 @@ def _tracker(tmp_path, seat):
 def test_a_party_that_outlived_a_restart_is_recorded_without_a_join(tmp_path):
     """2026-12-23 20:56: the leader's first lobby already showed READY, and it never logged
     `joined`. The round's own button says it was the party's."""
-    tracker, click = _tracker(tmp_path, teams.Seat("bravo", "leader", None))
+    tracker, click = _tracker(tmp_path, teams.Seat("bravo", "leader"))
     click("READY", None)
     tracker.on_fsm_transition("battle", "GAME_STARTING", "GAME_BATTLE", 1100.0)
     tracker.on_event("died_armed_terrain", 1150.0)
@@ -135,9 +135,21 @@ def test_a_party_that_outlived_a_restart_is_recorded_without_a_join(tmp_path):
 
 def test_a_seat_with_no_round_is_still_on_file(tmp_path):
     """A member that waited in its lobby all session: the report must name its session."""
-    tracker, _click = _tracker(tmp_path, teams.Seat("alpha", "member", None))
+    tracker, _click = _tracker(tmp_path, teams.Seat("alpha", "member"))
     assert tracker.finalize(run_id="20261223_214729_acct3")["tags"] == {
         "team": "alpha", "seat": "member"}
+
+
+def test_a_seat_in_a_team_of_three_says_how_many_there_are(tmp_path):
+    """ADR 267: its round is whole only with all three on file."""
+    tracker, click = _tracker(tmp_path, teams.Seat("delta", "member", size=3))
+    click("READY", None)
+    tracker.on_fsm_transition("battle", "GAME_STARTING", "GAME_BATTLE", 1100.0)
+    tracker.on_fsm_transition("click_to_detected", "GAME_BATTLE", "GAME_END_B", 1300.0)
+    data = tracker.finalize(run_id="20261225_120000_acct2")
+    assert data["tags"] == {"team": "delta", "seat": "member", "seats": "3"}
+    assert data["missions"][0]["tags"] == {**data["tags"], "party": "yes"}
+    assert tr.session_tags(data, {}, "veda") == data["tags"]
 
 
 # -- the rounds flown before the tags -----------------------------------------------
@@ -207,6 +219,21 @@ def test_each_round_pairs_once_and_with_the_closest():
                                     _seat("member", 102.0, team="bravo"), _seat("leader", 102.0)])
 def test_what_does_not_pair(member):
     assert tr.pair_rounds([_seat("leader", 100.0), member], WITHIN) == []
+
+
+def _delta_seat(seat, start, flyer, party="yes"):
+    return tr.SeatRound((flyer, start), "delta", seat, party, start, flyer, 3)
+
+
+def test_each_members_round_joins_the_leaders_in_a_team_of_three():
+    """ADR 267. One to one is per member: the second must not be left over."""
+    rounds = [_delta_seat("leader", 100.0, "a"), _delta_seat("member", 104.0, "c"),
+              _delta_seat("member", 102.0, "b"),
+              _delta_seat("leader", 500.0, "a"), _delta_seat("member", 501.0, "b"),
+              _delta_seat("member", 503.0, "c", party="no")]
+    together = tr.pair_rounds(rounds, WITHIN)
+    assert [[r.flyer for r in t] for t in together] == [["a", "b", "c"], ["a", "b"]]
+    assert [tr.whole(t) for t in together] == [True, False]
 
 
 def test_a_round_no_click_started_still_pairs():
@@ -325,6 +352,66 @@ def test_the_shipped_thresholds_are_the_declared_ones():
         assert shipped[key] == schema_default(f"teams.{key}")
 
 
+# -- a team of three (ADR 267) ------------------------------------------------------
+
+def delta():
+    """A session of delta: bravo's first four rounds, with a third seat on a third machine."""
+    third = [(at + 2.0, *rest) for at, *rest in MEMBER_1[:4]]
+    files = [("veda", stats("20261225_120000_acct1", "leader", LEADER_1[:4], "YF-23 BLACK WIDOW",
+                            1798074624.6, 1798076000.0, team="delta")),
+             ("impulse", stats("20261225_120010_acct2", "member", MEMBER_1[:4],
+                               "SU-33 SEA FLANKER", 1798074633.0, 1798076000.0, team="delta")),
+             ("third", stats("20261225_120020_acct3", "member", third, "J-20", 1798074640.0,
+                             1798076000.0, team="delta"))]
+    for _host, data in files:
+        for tags in (data["tags"], *(m["tags"] for m in data["missions"])):
+            tags["seats"] = "3"
+    return files
+
+
+def test_the_report_has_a_column_and_a_row_for_each_member():
+    text = reported(delta())
+    assert "4 rounds paired; 0 seat rounds not paired" in text
+    assert ("| Leader's jet      | Score | K/D/A | Member mobius2's jet | Score | K/D/A "
+            "| Member mobius3's jet | Score | K/D/A | Team | Note |") in text
+    first = next(line for line in text.splitlines() if line.startswith("| 1 "))
+    assert "| +4.1 s" in first and "| +6.1 s" in first and "| 2325 |" in first    # 805 + 760 twice
+    rows = {line.split("|")[1].strip(): line.split("|")[3].strip() for line in text.splitlines()
+            if line.startswith(("| Leader ", "| Member mobius", "| Team total"))}
+    assert rows["Leader"] == "670" and rows["Member mobius2"] == rows["Member mobius3"] == "311"
+    assert rows["Team total"] == "1292"
+    assert ("unread scores 0 (leader), 0 (member mobius2) and 0 (member mobius3); rounds with a "
+            "manual takeover 0, 0 and 0.") in text
+    assert "never shared a host, account or jet" in text
+    assert "| member mobius3, J-20" in text
+
+
+def test_a_round_short_of_a_seat_is_left_out_and_says_which():
+    files = delta()
+    del files[2][1]["missions"][1]
+    files[2][1]["missions"][1]["outcome"] = "lobby_exit"            # its third round
+    (chain,) = report.team_sessions(loaded(files), 900.0)
+    p = report.pair_session(chain, WITHIN)
+    assert len(p.pairs) == 2
+    why = [(report.seat_name(r.session), reason) for r, reason in p.left_out]
+    assert why[0][0] == "leader" and "member mobius3's session" in why[0][1]
+    assert why[1] == ("member mobius2", why[0][1])
+    assert why[2] == ("leader", "the member mobius3's round did not reach the end screen "
+                                "(outcome lobby_exit)")
+
+
+def test_a_member_with_nothing_on_file_is_named_as_the_other_member():
+    text = reported(delta()[:2])
+    assert "0 rounds paired; 8 seat rounds not paired" in text
+    assert text.count("no finished session of the other member covers it") == 8
+
+
+def test_the_ingest_pairs_a_round_of_three_only_with_every_seat():
+    rows = _ingested(delta())
+    assert len(rows) == 12 and len({r.pair for r in rows}) == 4 and all(r.pair for r in rows)
+    assert all(r.pair is None for r in _ingested(delta()[:2]))      # the third not pulled yet
+
+
 # -- the intervals ------------------------------------------------------------------
 
 def test_an_interval_needs_four_sessions_to_be_a_95_percent_one():
@@ -389,7 +476,7 @@ def test_rounds_flown_before_the_tags_take_them_from_the_backfill():
 def test_a_round_without_a_partner_loads_with_no_pair():
     rows = _ingested(bravo()[:1])
     assert [r.pair for r in rows] == [None] * 7
-    assert rs.rounds_csv(rows[:1]).rstrip().endswith(",veda,,0,,,")
+    assert rs.rounds_csv(rows[:1]).rstrip().endswith(",veda,,0,,,,")
 
 
 def test_the_schema_adds_the_pair_column():

@@ -61,8 +61,8 @@
           "type": "grafana-postgresql-datasource",
           "uid": "wingman-pg"
         },
-        "query": "SELECT host FROM rounds\nGROUP BY 1\nORDER BY 1",
-        "definition": "SELECT host FROM rounds\nGROUP BY 1\nORDER BY 1",
+        "query": "SELECT host FROM rounds\nUNION\nSELECT host FROM session_cards\nORDER BY 1",
+        "definition": "SELECT host FROM rounds\nUNION\nSELECT host FROM session_cards\nORDER BY 1",
         "refresh": 1,
         "sort": 0,
         "multi": false,
@@ -73,7 +73,7 @@
           "value": "veda"
         },
         "options": [],
-        "description": "The machine whose rounds, samples and timings the panels show (Design 023). veda by default, so a peer's rows never change VEDA's figures; All shows every host. The Fleet panels always show every host. The change markers show only at veda, because each host took each change at its own time."
+        "description": "The machine whose rounds, samples and timings the panels show (Design 023): every host with a session on record, so a new one is listed before its first round. veda by default, so a peer's rows never change VEDA's figures; All shows every host. The Fleet panels always show every host. The change markers show only at veda, because each host took each change at its own time."
       },
       {
         "name": "granularity",
@@ -165,8 +165,8 @@
           "type": "grafana-postgresql-datasource",
           "uid": "wingman-pg"
         },
-        "query": "SELECT coalesce(tags->>'account', 'no account') FROM rounds\nWHERE host LIKE ${host:sqlstring}\nGROUP BY 1\nORDER BY 1",
-        "definition": "SELECT coalesce(tags->>'account', 'no account') FROM rounds\nWHERE host LIKE ${host:sqlstring}\nGROUP BY 1\nORDER BY 1",
+        "query": "SELECT coalesce(tags->>'account', 'no account') FROM rounds\nWHERE host LIKE ${host:sqlstring}\nUNION\nSELECT 'no account' WHERE NOT EXISTS (SELECT 1 FROM rounds WHERE host LIKE ${host:sqlstring})\nORDER BY 1",
+        "definition": "SELECT coalesce(tags->>'account', 'no account') FROM rounds\nWHERE host LIKE ${host:sqlstring}\nUNION\nSELECT 'no account' WHERE NOT EXISTS (SELECT 1 FROM rounds WHERE host LIKE ${host:sqlstring})\nORDER BY 1",
         "refresh": 1,
         "sort": 0,
         "multi": true,
@@ -190,8 +190,8 @@
           "type": "grafana-postgresql-datasource",
           "uid": "wingman-pg"
         },
-        "query": "SELECT coalesce(jet, 'not recorded')\nFROM rounds LEFT JOIN jet_names ON spelling = tags->>'jet'\nWHERE coalesce(tags->>'account', 'no account') IN (${account:sqlstring})\n  AND host LIKE ${host:sqlstring}\nGROUP BY 1\nORDER BY count(*) DESC, 1",
-        "definition": "SELECT coalesce(jet, 'not recorded')\nFROM rounds LEFT JOIN jet_names ON spelling = tags->>'jet'\nWHERE coalesce(tags->>'account', 'no account') IN (${account:sqlstring})\n  AND host LIKE ${host:sqlstring}\nGROUP BY 1\nORDER BY count(*) DESC, 1",
+        "query": "SELECT jet FROM (\nSELECT coalesce(jet, 'not recorded') AS jet, count(*) AS n\nFROM rounds LEFT JOIN jet_names ON spelling = tags->>'jet'\nWHERE coalesce(tags->>'account', 'no account') IN (${account:sqlstring})\n  AND host LIKE ${host:sqlstring}\nGROUP BY 1\nUNION ALL\nSELECT 'not recorded', 0 WHERE NOT EXISTS (SELECT 1 FROM rounds WHERE host LIKE ${host:sqlstring})\n) jets\nORDER BY n DESC, 1",
+        "definition": "SELECT jet FROM (\nSELECT coalesce(jet, 'not recorded') AS jet, count(*) AS n\nFROM rounds LEFT JOIN jet_names ON spelling = tags->>'jet'\nWHERE coalesce(tags->>'account', 'no account') IN (${account:sqlstring})\n  AND host LIKE ${host:sqlstring}\nGROUP BY 1\nUNION ALL\nSELECT 'not recorded', 0 WHERE NOT EXISTS (SELECT 1 FROM rounds WHERE host LIKE ${host:sqlstring})\n) jets\nORDER BY n DESC, 1",
         "refresh": 1,
         "sort": 0,
         "multi": true,
@@ -215,8 +215,8 @@
           "type": "grafana-postgresql-datasource",
           "uid": "wingman-pg"
         },
-        "query": "SELECT wingman_version FROM run_timings\nWHERE wingman_version IS NOT NULL AND host LIKE ${host:sqlstring}\nGROUP BY wingman_version\nORDER BY CASE WHEN wingman_version ~ '^[0-9]+(\\.[0-9]+)*$'\n     THEN string_to_array(wingman_version, '.')::int[] END DESC NULLS LAST",
-        "definition": "SELECT wingman_version FROM run_timings\nWHERE wingman_version IS NOT NULL AND host LIKE ${host:sqlstring}\nGROUP BY wingman_version\nORDER BY CASE WHEN wingman_version ~ '^[0-9]+(\\.[0-9]+)*$'\n     THEN string_to_array(wingman_version, '.')::int[] END DESC NULLS LAST",
+        "query": "SELECT wingman_version FROM (\nSELECT wingman_version FROM run_timings\nWHERE wingman_version IS NOT NULL AND host LIKE ${host:sqlstring}\nGROUP BY wingman_version\nUNION ALL\nSELECT 'none yet' WHERE NOT EXISTS (SELECT 1 FROM run_timings\nWHERE wingman_version IS NOT NULL AND host LIKE ${host:sqlstring})\n) versions\nORDER BY CASE WHEN wingman_version ~ '^[0-9]+(\\.[0-9]+)*$'\n     THEN string_to_array(wingman_version, '.')::int[] END DESC NULLS LAST",
+        "definition": "SELECT wingman_version FROM (\nSELECT wingman_version FROM run_timings\nWHERE wingman_version IS NOT NULL AND host LIKE ${host:sqlstring}\nGROUP BY wingman_version\nUNION ALL\nSELECT 'none yet' WHERE NOT EXISTS (SELECT 1 FROM run_timings\nWHERE wingman_version IS NOT NULL AND host LIKE ${host:sqlstring})\n) versions\nORDER BY CASE WHEN wingman_version ~ '^[0-9]+(\\.[0-9]+)*$'\n     THEN string_to_array(wingman_version, '.')::int[] END DESC NULLS LAST",
         "refresh": 1,
         "sort": 0,
         "multi": true,
@@ -393,7 +393,53 @@
           "unit": "none",
           "decimals": 0
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "veda"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "yellow"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "impulse"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^(?!(veda|impulse)$)/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              }
+            ]
+          }
+        ]
       },
       "options": {
         "legend": {
@@ -418,7 +464,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "wingman-pg"
       },
-      "description": "ADR 259: each team over every round its two seats flew together, the highest team score first. It covers all rounds on record: the time range and the tags box do not change it. Team score is both seats' scores added up, a round. The verdict compares each team with the top one by resampling whole sessions, and says higher or lower only from four sessions a team; * marks an interval from fewer, which is only the range of the session means. The team score includes the jets each team flew. Jet-adjusted takes the jets out, in points of VEDA's average airframe, two seats' worth, and is empty when VEDA has flown one of the jets for under 5 rounds outside a team. Left out: rounds with an unread score or a manual takeover. K/D/A is both seats', a round. Every team has its leader on VEDA and its member on the peer.",
+      "description": "ADR 259: each team over every round its seats flew together, the highest score a seat first. It covers all rounds on record: the time range and the tags box do not change it. Team score is every seat's score added up, a round, and Per seat is that divided by the team's seats, so that a team of three does not lead for its third seat (ADR 267). The verdict compares each team's score a seat with the top one's by resampling whole sessions, and says higher or lower only from four sessions a team; * marks an interval from fewer, which is only the range of the session means. The team score includes the jets each team flew. Jet-adjusted takes the jets out, in points of VEDA's average airframe, every seat's added up, and is empty when VEDA has flown one of the jets for under 5 rounds outside a team. Left out: rounds with an unread score or a manual takeover. Member is a member's mean. K/D/A is every seat's, a round. Every team has its leader on VEDA and each member on a peer of its own.",
       "gridPos": {
         "x": 0,
         "y": 13,
@@ -435,7 +481,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "table",
-          "rawSql": "SELECT team AS \"Team\",\n       score_verdict AS \"Verdict\",\n       round(score) AS \"Team score\",\n       CASE WHEN score_low IS NOT NULL THEN round(score_low) || ' to ' || round(score_high)\n              || CASE WHEN score_firm THEN '' ELSE ' *' END\n            WHEN score IS NOT NULL THEN 'none, 1 session' END AS \"95% interval\",\n       round(leader) AS \"Leader\",\n       round(member) AS \"Member\",\n       round(kills::numeric, 1) || '/' || round(deaths::numeric, 1) || '/' || round(assists::numeric, 1) AS \"K/D/A\",\n       rounds AS \"Rounds\",\n       sessions AS \"Sessions\",\n       left_out AS \"Left out\",\n       round(adjusted) AS \"Jet-adjusted\",\n       CASE WHEN adjusted_low IS NOT NULL THEN round(adjusted_low) || ' to ' || round(adjusted_high)\n              || CASE WHEN adjusted_firm THEN '' ELSE ' *' END\n            WHEN adjusted IS NOT NULL THEN 'none, 1 session' END AS \"Adjusted interval\",\n       adjusted_verdict AS \"Jet-adjusted verdict\",\n       jets AS \"Jets, leader and member\"\nFROM team_standings\nORDER BY score DESC NULLS LAST, team"
+          "rawSql": "SELECT team AS \"Team\",\n       score_verdict AS \"Verdict\",\n       round(seat_score) AS \"Per seat\",\n       round(score) AS \"Team score\",\n       CASE WHEN score_low IS NOT NULL THEN round(score_low) || ' to ' || round(score_high)\n              || CASE WHEN score_firm THEN '' ELSE ' *' END\n            WHEN score IS NOT NULL THEN 'none, 1 session' END AS \"95% interval\",\n       round(leader) AS \"Leader\",\n       round(member) AS \"Member\",\n       round(kills::numeric, 1) || '/' || round(deaths::numeric, 1) || '/' || round(assists::numeric, 1) AS \"K/D/A\",\n       rounds AS \"Rounds\",\n       sessions AS \"Sessions\",\n       left_out AS \"Left out\",\n       round(adjusted) AS \"Jet-adjusted\",\n       CASE WHEN adjusted_low IS NOT NULL THEN round(adjusted_low) || ' to ' || round(adjusted_high)\n              || CASE WHEN adjusted_firm THEN '' ELSE ' *' END\n            WHEN adjusted IS NOT NULL THEN 'none, 1 session' END AS \"Adjusted interval\",\n       adjusted_verdict AS \"Jet-adjusted verdict\",\n       jets AS \"Jets, leader and members\"\nFROM team_standings\nORDER BY seat_score DESC NULLS LAST, team"
         }
       ],
       "fieldConfig": {
@@ -464,6 +510,18 @@
               {
                 "id": "custom.width",
                 "value": 230
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Per seat"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 75
               }
             ]
           },
@@ -611,7 +669,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "wingman-pg"
       },
-      "description": "Each team's score, both seats added up, as the mean of its last $window rounds flown together (the Moving average box). A team's first rounds average fewer. The axis counts each team's own rounds, not time, because the teams take turns on the same two machines, so a team that has flown more has a longer line. Rounds are counted and averaged before the time range cuts them. Unread rounds and rounds with a manual takeover are left out. The tags box must match both seats. The jets are not taken out: see the table above (ADR 259).",
+      "description": "Each team's score, every seat added up, as the mean of its last $window rounds flown together (the Moving average box). A team's first rounds average fewer. The axis counts each team's own rounds, not time, because the teams take turns on the same machines, so a team that has flown more has a longer line. Rounds are counted and averaged before the time range cuts them. Unread rounds and rounds with a manual takeover are left out. The tags box must match every seat. A team of three adds up three scores: the table above compares the teams a seat. The jets are not taken out: see that table too (ADR 259).",
       "gridPos": {
         "x": 0,
         "y": 19,
@@ -727,6 +785,36 @@
                 }
               }
             ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "delta"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d28e05"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "epsilon"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#c65fd0"
+                }
+              }
+            ]
           }
         ]
       },
@@ -747,6 +835,388 @@
       }
     },
     {
+      "id": 34,
+      "title": "Fleet: how each system performs",
+      "type": "table",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "wingman-pg"
+      },
+      "description": "One row per machine over the time range, VEDA first (Design 023). Narrow the range to days every machine flew before comparing them. Rounds: wingman's own. Jet-adjusted score: their mean with the jets taken out, as in the chart above, but from the first round; with under a few hundred rounds it is mostly noise. Game FPS: the mean of the game's own frame rate for each of those rounds. Tick p95: the main loop's 95th-percentile tick in the middle session. Late ticks: the share over the loop's 1.5 s. Both come only from sessions that flew a round. OCR read: the mean time of one read, over every crop. Warning to flares: the mean time from a missile warning to the flare press. CPU mean and hottest: the processor's temperature in the 5-minute samples, red from 95 degrees, because laptop processors slow themselves near 100. Load: the mean load average as a share of the processor's threads; over 100% work is waiting for a turn. Memory peak: the most of the machine's memory in use. Power profile and CPU are the latest session's. A blank figure is not on record yet. The Host box and the tags box do not apply.",
+      "gridPos": {
+        "x": 0,
+        "y": 28,
+        "w": 24,
+        "h": 6
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "wingman-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "WITH cards AS (\n    SELECT host, run_id, started_at, card, tick FROM session_cards\n    WHERE $__timeFilter(started_at)\n), latest AS (\n    SELECT DISTINCT ON (host) host, started_at, card FROM cards\n    ORDER BY host, started_at DESC\n), flown AS (\n    SELECT host, run_id, count(*) AS rounds, sum(avg_fps) AS fps, count(avg_fps) AS timed\n    FROM rounds\n    WHERE manual_takeovers = 0 AND $__timeFilter(ended_at)\n    GROUP BY 1, 2\n), counts AS (\n    SELECT host, sum(rounds) AS rounds, sum(fps) / nullif(sum(timed), 0) AS fps\n    FROM flown GROUP BY 1\n), scores AS (\n    SELECT host, avg(adjusted) AS adjusted FROM jet_adjusted_rounds\n    WHERE $__timeFilter(ended_at)\n    GROUP BY 1\n), ticks AS (\n    SELECT host,\n           percentile_cont(0.5) WITHIN GROUP (ORDER BY (tick->>'p95_s')::float) AS p95,\n           100.0 * sum((tick->>'overruns')::int) / nullif(sum((tick->>'n')::int), 0) AS late\n    FROM cards JOIN flown USING (host, run_id)\n    WHERE tick IS NOT NULL\n    GROUP BY 1\n), timings AS (\n    SELECT host,\n           sum(mean * n) FILTER (WHERE figure <> 'reaction')\n             / nullif(sum(n) FILTER (WHERE figure <> 'reaction'), 0) AS ocr,\n           sum(mean * n) FILTER (WHERE figure = 'reaction')\n             / nullif(sum(n) FILTER (WHERE figure = 'reaction'), 0) AS reaction\n    FROM run_timings\n    WHERE $__timeFilter(started_at)\n    GROUP BY 1\n), samples AS (\n    SELECT host, avg(load1) AS load, max(sys_used_mb) AS used_mb,\n           avg(cpu_temp_c) AS temp, max(cpu_temp_c) AS hottest\n    FROM resource_samples\n    WHERE $__timeFilter(at)\n    GROUP BY 1\n)\nSELECT l.host AS \"Host\",\n       l.started_at AS \"Latest session\",\n       coalesce(c.rounds, 0) AS \"Rounds\",\n       round(s.adjusted) AS \"Jet-adjusted score\",\n       round(c.fps::numeric, 1) AS \"Game FPS\",\n       round(t.p95::numeric, 2) AS \"Tick p95\",\n       round(t.late::numeric, 1) AS \"Late ticks\",\n       round(m.ocr::numeric, 2) AS \"OCR read\",\n       round(m.reaction::numeric, 2) AS \"Warning to flares\",\n       round(r.temp::numeric) AS \"CPU mean\",\n       round(r.hottest::numeric) AS \"CPU hottest\",\n       round((100 * r.load / nullif((l.card->>'threads')::float, 0))::numeric) AS \"Load\",\n       round((100 * r.used_mb / nullif((l.card->>'mem_gb')::float * 1024, 0))::numeric) AS \"Memory peak\",\n       l.card->>'power_profile' AS \"Power profile\",\n       l.card->>'cpu_model' AS \"CPU\"\nFROM latest l\nLEFT JOIN counts c USING (host)\nLEFT JOIN scores s USING (host)\nLEFT JOIN ticks t USING (host)\nLEFT JOIN timings m USING (host)\nLEFT JOIN samples r USING (host)\nORDER BY l.host = 'veda' DESC, l.host"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Host"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 125
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Latest session"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "time:YYYY-MM-DD HH:mm"
+              },
+              {
+                "id": "custom.width",
+                "value": 165
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Rounds"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 75
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Jet-adjusted score"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 160
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Game FPS"
+            },
+            "properties": [
+              {
+                "id": "decimals",
+                "value": 1
+              },
+              {
+                "id": "custom.width",
+                "value": 95
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Tick p95"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "suffix: s"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              },
+              {
+                "id": "custom.width",
+                "value": 85
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Late ticks"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              },
+              {
+                "id": "custom.width",
+                "value": 85
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "OCR read"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "suffix: s"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              },
+              {
+                "id": "custom.width",
+                "value": 85
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Warning to flares"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "suffix: s"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              },
+              {
+                "id": "custom.width",
+                "value": 130
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "CPU mean"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "celsius"
+              },
+              {
+                "id": "custom.width",
+                "value": 90
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "CPU hottest"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "celsius"
+              },
+              {
+                "id": "custom.width",
+                "value": 100
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "text",
+                      "value": null
+                    },
+                    {
+                      "color": "red",
+                      "value": 95
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Load"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
+              },
+              {
+                "id": "custom.width",
+                "value": 75
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Memory peak"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
+              },
+              {
+                "id": "custom.width",
+                "value": 110
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Power profile"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 110
+              }
+            ]
+          }
+        ]
+      },
+      "options": {}
+    },
+    {
+      "id": 37,
+      "title": "Fleet: game FPS per round by host",
+      "type": "timeseries",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "wingman-pg"
+      },
+      "description": "The game's own mean frame rate for each match, one point per round at its end, one colour per host (Research 017). The game saves it as the match ends and wingman reads it from the account's prefix. A machine whose desktop has stopped drawing shows here first: 1 to 2 FPS (Research 021, Anomaly 034). Wingman's own rounds; a round whose figure was not read has no point. Follows the tags box. The Host box does not apply.",
+      "gridPos": {
+        "x": 0,
+        "y": 34,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "wingman-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "SELECT ended_at AS time, host AS metric, avg_fps AS value\nFROM rounds\nWHERE $__timeFilter(ended_at) AND avg_fps IS NOT NULL AND manual_takeovers = 0\n  AND tags @> ${tags:sqlstring}::jsonb\nORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "points",
+            "pointSize": 5,
+            "showPoints": "always"
+          },
+          "unit": "suffix: FPS",
+          "min": 0,
+          "decimals": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "veda"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "yellow"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "impulse"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^(?!(veda|impulse)$)/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
       "id": 29,
       "title": "Fleet: regression watch, the last 3 days against the 14 before",
       "type": "table",
@@ -757,7 +1227,7 @@
       "description": "ADR 265: what got worse. Each figure is a round's, over wingman's own rounds. The last 3 days of the host's flying are compared with the 14 before, jet for jet: Before is what the same jets did then. Worse or better is said only when the 95% interval of the change, resampling whole sessions, leaves out zero, so about 1 figure in 20 is flagged by chance. Too rare to say: under 5 seen and under 5 expected. The change is not put down to anything: look for a change marker on the charts below, or a change in the machine, the lobbies or the parties. It is worked out at each load, so the time range and the boxes at the top do not change it. What got worse comes first; scroll for the rest.",
       "gridPos": {
         "x": 0,
-        "y": 28,
+        "y": 42,
         "w": 24,
         "h": 8
       },
@@ -887,7 +1357,7 @@
       "description": "The game's own count of deaths, from the PERFORMANCE panel. The mean over wingman's own rounds in each $granularity, by host; a period with under 5 rounds on record is not drawn. ADR 265.",
       "gridPos": {
         "x": 0,
-        "y": 36,
+        "y": 50,
         "w": 6,
         "h": 8
       },
@@ -946,6 +1416,21 @@
                 }
               }
             ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^(?!(veda|impulse)$)/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              }
+            ]
           }
         ]
       },
@@ -971,7 +1456,7 @@
       "description": "Deaths the kill card named nobody for: mostly flying into the ground, and sometimes a card that was missed. The mean over wingman's own rounds in each $granularity, by host; a period with under 5 rounds on record is not drawn. ADR 265.",
       "gridPos": {
         "x": 6,
-        "y": 36,
+        "y": 50,
         "w": 6,
         "h": 8
       },
@@ -1030,6 +1515,21 @@
                 }
               }
             ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^(?!(veda|impulse)$)/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              }
+            ]
           }
         ]
       },
@@ -1055,7 +1555,7 @@
       "description": "Spells under 300 KPH, on two separate readings or more (ADR 264). Compare a host with itself only: one that reads the speed more often finds more of them. On record from 2026-12-17 on veda. The mean over wingman's own rounds in each $granularity, by host; a period with under 5 rounds on record is not drawn. ADR 265.",
       "gridPos": {
         "x": 12,
-        "y": 36,
+        "y": 50,
         "w": 6,
         "h": 8
       },
@@ -1114,6 +1614,21 @@
                 }
               }
             ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^(?!(veda|impulse)$)/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              }
+            ]
           }
         ]
       },
@@ -1139,7 +1654,7 @@
       "description": "Times the game showed RETURN TO BATTLE, confirmed by reading it. The mean over wingman's own rounds in each $granularity, by host; a period with under 5 rounds on record is not drawn. ADR 265.",
       "gridPos": {
         "x": 18,
-        "y": 36,
+        "y": 50,
         "w": 6,
         "h": 8
       },
@@ -1198,6 +1713,21 @@
                 }
               }
             ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^(?!(veda|impulse)$)/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              }
+            ]
           }
         ]
       },
@@ -1223,7 +1753,7 @@
       "description": "Every read round at the time it ended. Wingman's own rounds are dots, one colour per account (no account, a round rebuilt from a log that names none), with the mean of their last $window read rounds over all accounts (blue line); rounds with a manual takeover are orange, with their own moving average. The operator expects the takeover rounds to score higher, and the two lines to close as wingman improves (2026-10-29). Hover a dot for its account, jet and K/D/A; the time in that tooltip is the nearest round's, not always the dot's. Where dots crowd, narrow the time range first.",
       "gridPos": {
         "x": 0,
-        "y": 44,
+        "y": 58,
         "w": 24,
         "h": 9
       },
@@ -1478,7 +2008,7 @@
       "description": "Wingman's own rounds by the jet on record (ADR 167 and 168), the jet with the most read rounds on the left. Each bar runs from the jet's lowest score to its highest, and the tick marks its mean. Hover a bar for its figures and its count of read rounds: a jet with few rounds can have a short bar for that reason alone. Rounds with no jet recorded and rounds with a manual takeover are left out. OCR's spellings of one jet, such as F-106 and F106 DELTA DART, count as one jet under its most common spelling (jet_names in grafana/schema.sql).",
       "gridPos": {
         "x": 0,
-        "y": 62,
+        "y": 76,
         "w": 24,
         "h": 9
       },
@@ -1614,7 +2144,7 @@
       "description": "Mobius Squadron's place on the game's squadron leaderboard at each reading. Wingman reads it in the lobby between rounds (ADR 166). A lower number is a better place. It is the squadron's own figure, so it does not depend on the account that read it, and the tags box does not apply. The axis runs from the worst place at the foot to the best at the top, so the line climbs as the squadron climbs and lines up with the trophies beside it. Grafana has no reversed axis, so the chart plots the rank negated: the axis labels carry a minus sign, and the tooltip shows the real place.",
       "gridPos": {
         "x": 0,
-        "y": 71,
+        "y": 85,
         "w": 12,
         "h": 9
       },
@@ -1663,7 +2193,7 @@
       "description": "Mobius Squadron's trophy count at each reading: the whole squadron's, every member included, not wingman's alone. It does not depend on the account that read it, and the tags box does not apply (ADR 166).",
       "gridPos": {
         "x": 12,
-        "y": 71,
+        "y": 85,
         "w": 12,
         "h": 9
       },
@@ -1711,7 +2241,7 @@
       "description": "Wingman's own read rounds for the accounts and jets picked in the Account and Jet boxes at the top, to follow one jet on one account over time. A dot is a round at the time it ended, in its account's colour; hover it for the account and jet. The legend lists only the line: with many accounts and jets it would crowd out the chart. The blue line is the mean of the last $window rounds of the whole selection, so pick one account and one jet to see that jet's own trend. Rounds with a manual takeover are left out. The tags box applies too. A jet with a few dozen rounds moves a lot on each new one: score per round has a standard deviation near 200.",
       "gridPos": {
         "x": 0,
-        "y": 80,
+        "y": 94,
         "w": 24,
         "h": 9
       },
@@ -1896,7 +2426,7 @@
       "description": "Wingman's own rounds by the jet on the lobby as PLAY was clicked (ADR 167), the best mean score first. Kills, deaths and assists are per round. \u00b1 95% is the margin on the mean: trust a gap between two jets only when their ranges do not overlap. A jet with under 10 read rounds comes after the rest, because so few prove little. A jet can fly on several accounts; narrow to one with the tags box. Rounds flown before 2026-10-31 have no jet recorded. OCR's spellings of one jet, such as F-106 and F106 DELTA DART, count as one jet under its most common spelling (jet_names in grafana/schema.sql).",
       "gridPos": {
         "x": 0,
-        "y": 89,
+        "y": 103,
         "w": 24,
         "h": 8
       },
@@ -1960,7 +2490,7 @@
       "description": "The chosen aggregate over every read round that ended in each period (America/New_York). An unread round adds nothing; Rounds per period counts it.",
       "gridPos": {
         "x": 0,
-        "y": 97,
+        "y": 111,
         "w": 12,
         "h": 9
       },
@@ -2001,7 +2531,7 @@
       "description": "Rounds read and not read in each period; together, the rounds flown.",
       "gridPos": {
         "x": 12,
-        "y": 97,
+        "y": 111,
         "w": 12,
         "h": 9
       },
@@ -2046,7 +2576,7 @@
       "description": "One row per $granularity: rounds flown and read, and the sum, mean, median, minimum and maximum of $metric over the read rounds.",
       "gridPos": {
         "x": 0,
-        "y": 106,
+        "y": 120,
         "w": 16,
         "h": 10
       },
@@ -2080,7 +2610,7 @@
       "description": "Each tag key and value among the rounds in range, with its count of rounds. Filter with the tags box, for example {\"account\": \"mobius0\"}.",
       "gridPos": {
         "x": 16,
-        "y": 106,
+        "y": 120,
         "w": 8,
         "h": 10
       },
@@ -2111,10 +2641,10 @@
         "type": "grafana-postgresql-datasource",
         "uid": "wingman-pg"
       },
-      "description": "The main loop's 95th-percentile tick, one point per session at its start, one colour per host (Design 023). The loop aims at loop_interval_sec; a machine that cannot keep it shows here first. From each run file's tick summary, through the session_cards table.",
+      "description": "The main loop's 95th-percentile tick, one point per session at its start, one colour per host (Design 023). The loop aims at loop_interval_sec; a machine that cannot keep it shows here first. From each run file's tick summary, through the session_cards table. Only sessions in which wingman flew a round of its own: ticks in the lobby are quick on any machine.",
       "gridPos": {
         "x": 0,
-        "y": 116,
+        "y": 130,
         "w": 12,
         "h": 8
       },
@@ -2128,7 +2658,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "time_series",
-          "rawSql": "SELECT started_at AS time, host AS metric,\n       (tick->>'p95_s')::float AS value\nFROM session_cards\nWHERE $__timeFilter(started_at) AND tick IS NOT NULL\nORDER BY 1"
+          "rawSql": "SELECT started_at AS time, host AS metric,\n       (tick->>'p95_s')::float AS value\nFROM session_cards\nWHERE $__timeFilter(started_at) AND tick IS NOT NULL\n  AND (run_id, host) IN (SELECT run_id, host FROM rounds WHERE manual_takeovers = 0)\nORDER BY 1"
         }
       ],
       "fieldConfig": {
@@ -2141,7 +2671,53 @@
           "unit": "s",
           "min": 0
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "veda"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "yellow"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "impulse"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^(?!(veda|impulse)$)/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              }
+            ]
+          }
+        ]
       },
       "options": {
         "legend": {
@@ -2166,7 +2742,7 @@
       "description": "The CPU package temperature as each session ended, one point per session, one colour per host (Design 023). A hot or throttled machine flies as a slower one. From each run file's machine card.",
       "gridPos": {
         "x": 12,
-        "y": 116,
+        "y": 130,
         "w": 12,
         "h": 8
       },
@@ -2193,7 +2769,249 @@
           "unit": "celsius",
           "min": 0
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "veda"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "yellow"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "impulse"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^(?!(veda|impulse)$)/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 35,
+      "title": "Fleet: OCR read time per session by host",
+      "type": "timeseries",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "wingman-pg"
+      },
+      "description": "The mean time of one OCR read over every crop, one point per session at its start, one colour per host (Design 023). Wingman sees the game through these reads, so a slow machine flies on older pictures. From each run file's timings, through the run_timings table; a session that read nothing in a battle has no point. The Host and Version boxes do not apply.",
+      "gridPos": {
+        "x": 0,
+        "y": 138,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "wingman-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "SELECT started_at AS time, host AS metric,\n       sum(mean * n) / sum(n) AS value\nFROM run_timings\nWHERE $__timeFilter(started_at) AND figure <> 'reaction'\nGROUP BY run_id, started_at, host\nORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "points",
+            "pointSize": 6,
+            "showPoints": "always"
+          },
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "veda"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "yellow"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "impulse"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^(?!(veda|impulse)$)/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 36,
+      "title": "Fleet: missile warning to flares per session by host",
+      "type": "timeseries",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "wingman-pg"
+      },
+      "description": "The mean time from the incoming-missile warning on screen to the flare press, one point per session at its start, one colour per host (Design 023). From each run file's timings, through the run_timings table; a session with no warning has no point. The Host and Version boxes do not apply.",
+      "gridPos": {
+        "x": 12,
+        "y": 138,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "wingman-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "SELECT started_at AS time, host AS metric, mean AS value\nFROM run_timings\nWHERE $__timeFilter(started_at) AND figure = 'reaction'\nORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "points",
+            "pointSize": 6,
+            "showPoints": "always"
+          },
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "veda"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "yellow"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "impulse"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^(?!(veda|impulse)$)/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              }
+            ]
+          }
+        ]
       },
       "options": {
         "legend": {
@@ -2218,7 +3036,7 @@
       "description": "Wingman's own rounds from the hours in which two or more hosts flew, by jet and host (Design 023). Flying in the same hours shares the time of day and the queue, and comparing within a jet keeps the lobby jet out of the difference. Trust a gap only when the ranges do not overlap: score per round spreads by about 200. The tags box applies; the Host box does not.",
       "gridPos": {
         "x": 0,
-        "y": 124,
+        "y": 146,
         "w": 24,
         "h": 9
       },
@@ -2254,7 +3072,7 @@
       "description": "Each host's latest session in range against VEDA's (Design 023): the code's tree, the config's hash less the keys that differ per machine, and the trial shares; then its terrain maps, power and OS. Two hosts compare fairly only when all three read same. The card stays in this database; logs carry only its hash.",
       "gridPos": {
         "x": 0,
-        "y": 133,
+        "y": 155,
         "w": 24,
         "h": 7
       },
@@ -2396,10 +3214,10 @@
         "type": "grafana-postgresql-datasource",
         "uid": "wingman-pg"
       },
-      "description": "The score of each round a team's two seats flew together, a dot for each seat (ADR 258). A round is paired when both seats started it from a party's lobby within teams.pair_within_s of each other. Unread rounds and rounds with a manual takeover are left out. The seats differ in host, account and jet, so a gap between them is not the seat's alone: `make team-report` gives the intervals. The Host box does not apply.",
+      "description": "The score of each round a team's seats flew together, a dot for each seat (ADR 258). A round is paired when every seat started it from a party's lobby within teams.pair_within_s of each other. Unread rounds and rounds with a manual takeover are left out. The seats differ in host, account and jet, so a gap between them is not the seat's alone: `make team-report` gives the intervals. The Host box does not apply.",
       "gridPos": {
         "x": 0,
-        "y": 140,
+        "y": 162,
         "w": 12,
         "h": 10
       },
@@ -2413,7 +3231,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "time_series",
-          "rawSql": "SELECT ended_at AS time,\n       (tags->>'team') || ' ' || (tags->>'seat') AS metric,\n       score AS value\nFROM rounds\nWHERE pair IS NOT NULL AND score IS NOT NULL AND manual_takeovers = 0\n  AND $__timeFilter(ended_at)\n  AND tags @> ${tags:sqlstring}::jsonb\nORDER BY 1"
+          "rawSql": "SELECT ended_at AS time,\n       (tags->>'team') || ' ' || (tags->>'seat')\n         || CASE WHEN tags->>'seats' IS NOT NULL AND tags->>'seat' = 'member'\n                 THEN ' ' || (tags->>'account') ELSE '' END AS metric,\n       score AS value\nFROM rounds\nWHERE pair IS NOT NULL AND score IS NOT NULL AND manual_takeovers = 0\n  AND $__timeFilter(ended_at)\n  AND tags @> ${tags:sqlstring}::jsonb\nORDER BY 1"
         }
       ],
       "fieldConfig": {
@@ -2445,10 +3263,10 @@
         "type": "grafana-postgresql-datasource",
         "uid": "wingman-pg"
       },
-      "description": "Each round a team's two seats flew together, newest first: the leader's figures, the member's and the team's score (ADR 258). An empty score was not read. A round either seat's operator took over is left out. The tags box must match both seats, for example {\"team\": \"alpha\"}. The Host box does not apply: a round has two hosts.",
+      "description": "Each round a team's seats flew together, newest first: the leader's figures, the member's and the team's score (ADR 258). A team of three has a row for each member, with the same leader and team score. An empty score was not read. A round a seat's operator took over is left out. The tags box must match both seats of a row, for example {\"team\": \"alpha\"}. The Host box does not apply: a round has a host for each seat.",
       "gridPos": {
         "x": 12,
-        "y": 140,
+        "y": 162,
         "w": 12,
         "h": 10
       },
@@ -2462,7 +3280,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "table",
-          "rawSql": "WITH r AS (\n    SELECT pair, started_at, tags, score,\n           kills || '/' || deaths || '/' || assists AS kda,\n           coalesce(jet, 'not recorded') AS jet\n    FROM rounds LEFT JOIN jet_names ON spelling = tags->>'jet'\n    WHERE pair IS NOT NULL AND manual_takeovers = 0 AND $__timeFilter(ended_at)\n      AND tags @> ${tags:sqlstring}::jsonb\n)\nSELECT l.started_at AS \"Start\",\n       l.tags->>'team' AS \"Team\",\n       l.jet AS \"Leader's jet\",\n       l.score AS \"Leader\",\n       l.kda AS \"Leader K/D/A\",\n       m.jet AS \"Member's jet\",\n       m.score AS \"Member\",\n       m.kda AS \"Member K/D/A\",\n       l.score + m.score AS \"Team score\"\nFROM r l\nJOIN r m ON m.pair = l.pair AND m.tags->>'seat' = 'member'\nWHERE l.tags->>'seat' = 'leader'\nORDER BY l.started_at DESC"
+          "rawSql": "WITH r AS (\n    SELECT pair, started_at, tags, score,\n           kills || '/' || deaths || '/' || assists AS kda,\n           coalesce(jet, 'not recorded') AS jet\n    FROM rounds LEFT JOIN jet_names ON spelling = tags->>'jet'\n    WHERE pair IS NOT NULL AND manual_takeovers = 0 AND $__timeFilter(ended_at)\n      AND tags @> ${tags:sqlstring}::jsonb\n)\nSELECT l.started_at AS \"Start\",\n       l.tags->>'team' AS \"Team\",\n       l.jet AS \"Leader's jet\",\n       l.score AS \"Leader\",\n       l.kda AS \"Leader K/D/A\",\n       m.jet AS \"Member's jet\",\n       m.score AS \"Member\",\n       m.kda AS \"Member K/D/A\",\n       t.team_score AS \"Team score\"\nFROM r l\nJOIN r m ON m.pair = l.pair AND m.tags->>'seat' = 'member'\nJOIN team_rounds t ON t.pair = l.pair\nWHERE l.tags->>'seat' = 'leader'\nORDER BY l.started_at DESC, m.tags->>'account'"
         }
       ],
       "fieldConfig": {
@@ -2484,7 +3302,7 @@
       "description": "System used is the whole machine's memory in use (MemTotal less MemAvailable, as free counts it): it climbing while the lines under it stay flat means something else on the machine grew. Wingman's resident memory, the game's (summed over its processes, so read it as a trend, not a footprint), and VS Code's anonymous memory, which closing it gives back to the machine: 0 means the session ran without it (ADR 244), no line means the sample predates 2026-12-19. Glibc's split of wingman's heap: malloc live is memory wingman is using, malloc retained is memory it freed that the allocator kept. Live climbing means something holds objects; retained climbing means fragmentation. Click a name in the legend to show that line alone; the axis then fits it. From the RESOURCE line wingman logs every 5 minutes (wingman/resource_monitor.py, Performance 008), read from the session logs by the ingest. The figures are the machine's, not an account's, so the tags box does not apply.",
       "gridPos": {
         "x": 0,
-        "y": 53,
+        "y": 67,
         "w": 24,
         "h": 9
       },
@@ -2640,7 +3458,7 @@
       "description": "Wingman's live Python threads and open file descriptors. Threads climbing means daemon threads are not reaped; open files climbing means leaked X Display connections. From the RESOURCE line wingman logs every 5 minutes (wingman/resource_monitor.py, Performance 008), read from the session logs by the ingest. The figures are the machine's, not an account's, so the tags box does not apply.",
       "gridPos": {
         "x": 0,
-        "y": 150,
+        "y": 172,
         "w": 12,
         "h": 8
       },
@@ -2727,7 +3545,7 @@
       "description": "The median and 95th percentile of wingman's OCR reads in the 5 minutes before each sample. Rising with memory is how the leak degraded perception (Performance 008); the tick budget is 1.5 s. From the RESOURCE line wingman logs every 5 minutes (wingman/resource_monitor.py, Performance 008), read from the session logs by the ingest. The figures are the machine's, not an account's, so the tags box does not apply.",
       "gridPos": {
         "x": 12,
-        "y": 150,
+        "y": 172,
         "w": 12,
         "h": 8
       },
@@ -2813,7 +3631,7 @@
       "description": "One row per session with at least two samples (the summary needs two; a session wingman restarted within 5 minutes has one), any of them in the time range, newest first, figures in MB. Wingman and Game are each process's memory at the last sample; both start near 680 and 500 MB. The rates match the RESOURCE SUMMARY wingman logs at the end of a session: from the first sample after the 10-minute warm-up (the OCR readers load in the first 5 minutes) to the last, so they are blank for a session under 10 minutes. Orange is above the 50 MB/h the summary calls growth, red above its 1,000 MB/h severity bar. Trim released is what malloc_trim gave back when the session went to STANDBY. The verdict is the summary's own; a session that was killed has none. From the RESOURCE line wingman logs every 5 minutes (wingman/resource_monitor.py, Performance 008), read from the session logs by the ingest. The figures are the machine's, not an account's, so the tags box does not apply.",
       "gridPos": {
         "x": 0,
-        "y": 158,
+        "y": 180,
         "w": 24,
         "h": 10
       },
@@ -2910,7 +3728,7 @@
       "description": "Each session's mean OCR read time for each crop, one point per session at its start. The 1.5 s tick bounds them all; incoming is the one a missile warning waits on. From PerformanceTracker's run file of each session (docs/performance/current and release, run_*.json), loaded by the ingest; the figures the runtime trend HTML charted (tests/runtime_performance_tracking.py). The Version box narrows them to the versions picked. The figures are the machine's, not an account's, so the tags box does not apply.",
       "gridPos": {
         "x": 0,
-        "y": 168,
+        "y": 190,
         "w": 12,
         "h": 9
       },
@@ -2964,7 +3782,7 @@
       "description": "Each session's time from the incoming-missile warning on screen to the flare press: its mean and 95th percentile, one point per session at its start. From PerformanceTracker's run file of each session (docs/performance/current and release, run_*.json), loaded by the ingest; the figures the runtime trend HTML charted (tests/runtime_performance_tracking.py). The Version box narrows them to the versions picked. The figures are the machine's, not an account's, so the tags box does not apply.",
       "gridPos": {
         "x": 12,
-        "y": 168,
+        "y": 190,
         "w": 12,
         "h": 9
       },
@@ -3049,7 +3867,7 @@
       "description": "One row per wingman version with a session in the time range, newest first: the runtime trend HTML's figures. Each crop's time and warning to flares are means over every read or warning of the version's sessions, weighted by count, as the HTML weighted them. Warning to flares p95 is the median of the sessions' own 95th percentiles, since percentiles do not add up. Widen the time range to bring older versions in. From PerformanceTracker's run file of each session (docs/performance/current and release, run_*.json), loaded by the ingest; the figures the runtime trend HTML charted (tests/runtime_performance_tracking.py). The Version box narrows them to the versions picked. The figures are the machine's, not an account's, so the tags box does not apply.",
       "gridPos": {
         "x": 0,
-        "y": 177,
+        "y": 199,
         "w": 24,
         "h": 10
       },

@@ -378,6 +378,21 @@ def test_the_same_display_is_not_observed_twice():
         il.set_injection_display(None)
 
 
+@pytest.mark.parametrize("server, expected", [(False, [":3"]), (True, [":0", ":3"])])
+def test_a_desktop_nobody_is_logged_in_to_is_not_observed(tmp_path, monkeypatch, server, expected):
+    """ADR 272: DISPLAY is unset, and a listener on a missing :0 fails every 3 s."""
+    from wingman import input_linux as il
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.setattr(il, "_X_SOCKET_DIR", str(tmp_path))
+    if server:
+        (tmp_path / "X0").touch()
+    il.set_injection_display(":3")
+    try:
+        assert il._observe_display_names() == expected
+    finally:
+        il.set_injection_display(None)
+
+
 def test_listener_loop_takes_its_display_rather_than_reading_the_environment():
     """Each listener must be pinned to its own display. Reading DISPLAY inside
     the loop would collapse every listener onto the operator's display and

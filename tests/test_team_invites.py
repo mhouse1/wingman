@@ -303,6 +303,19 @@ def test_the_member_reads_its_leaders_name_off_the_real_dialog(reader):
     assert ta.is_sender(inviter, PartnerName.parse("🄼🄾🄱🄸🅄🅂1")) is False      # not bravo's
 
 
+@pytest.mark.slow
+def test_the_visit_knows_the_real_dialog_and_no_page_of_its_own_for_it(reader):
+    """Anomaly 033: what ends a member's visit. INVITE PLAYERS and the lobbies are not it."""
+    crops = yaml.safe_load(Path("wingman/config.yaml").read_text(encoding="utf-8"))["crops"]
+    (x1, y1), (x2, y2) = crops[ta.INVITE_DIALOG]["coords"]
+    crop = CropCoords(x1, y1, x2, y2)
+    assert ta.shows(reader, _fixture(), crop, "ACCEPT")
+    pages = [p for p in sorted(FIXTURE.parent.glob("*.png")) if p != FIXTURE]
+    assert len(pages) >= 6
+    for page in pages:
+        assert not ta.shows(reader, cv2.imread(str(page)), crop, "ACCEPT"), page.name
+
+
 # -- main ------------------------------------------------------------------------------------------
 
 def test_main_asks_the_policy_at_each_invite_and_rejects_what_it_refuses():

@@ -22,7 +22,7 @@
       "_eject_stop_reason": 1,
       "_exit_event": 2,
       "_exit_script_hotkey": 1,
-      "_finish_round_event": 3,
+      "_finish_round_event": 1,
       "_finish_round_hotkey": 1,
       "_handle_maneuver_key_press": 1,
       "_last_acs_key_ts": 3,

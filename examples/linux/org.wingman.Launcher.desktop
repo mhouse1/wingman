@@ -1,0 +1,34 @@
+[Desktop Entry]
+Type=Application
+Name=Wingman
+GenericName=Wingman launcher
+Comment=Start a team or a pilot, and see what flies on each machine.
+Exec=wingman-launcher.sh
+TryExec=wingman-launcher.sh
+Path=.
+Icon=org.wingman.Launcher
+Terminal=false
+Categories=Game;
+StartupNotify=true
+StartupWMClass=org.wingman.Launcher
+Actions=alpha;bravo;charlie;delta;epsilon;
+
+[Desktop Action alpha]
+Name=Start Team Alpha
+Exec=wingman-launcher.sh --start alpha
+
+[Desktop Action bravo]
+Name=Start Team Bravo
+Exec=wingman-launcher.sh --start bravo
+
+[Desktop Action charlie]
+Name=Start Team Charlie
+Exec=wingman-launcher.sh --start charlie
+
+[Desktop Action delta]
+Name=Start Team Delta
+Exec=wingman-launcher.sh --start delta
+
+[Desktop Action epsilon]
+Name=Start Team Epsilon
+Exec=wingman-launcher.sh --start epsilon

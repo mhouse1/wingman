@@ -3,9 +3,9 @@ set -uo pipefail
 
 target=${1:-}
 case $target in
-  r | r1 | r2 | r3 | r4) ;;
+  r | r1 | r2 | r3 | r4 | alpha | bravo | charlie | delta | epsilon) ;;
   *)
-    echo "Usage: wingman-desktop-launcher.sh {r|r1|r2|r3|r4}" >&2
+    echo "Usage: wingman-desktop-launcher.sh {r|r1|r2|r3|r4|alpha|bravo|charlie|delta|epsilon}" >&2
     exit 2
     ;;
 esac

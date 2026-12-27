@@ -1,7 +1,8 @@
-"""ADR 256: teams, two wingmen in one party. A team's leader invites its member
+"""ADR 256: teams of wingmen in one party. A team's leader invites its member
 from INVITE PLAYERS; the member waits in its lobby for that invite. Team alpha is
 `make r` (acct1) and `make r3` (acct3), team bravo `make r1` (main) and `make r2`
-(acct2), as the operator set them on 2026-12-23."""
+(acct2), as the operator set them on 2026-12-23. A team of three or more (ADR 267) is in
+tests/test_teams_of_three.py."""
 
 import inspect
 import logging
@@ -50,11 +51,14 @@ def test_a_row_matches_by_its_squares_and_tail_or_by_its_plain_name():
     assert not matches(row, PartnerName.parse("🄼🄾🄱🄸🅄🅂2"))
     assert not matches(row, PartnerName.parse("🄼🄾🄱3"))            # three squares, not six
     assert not matches(row, PartnerName.parse("3"))                   # a plain name
-    plain = row._replace(boxed=0, name="ISAFPLAINPILOT")
+    plain = row._replace(boxed=0, name="PLAINPILOT")
     assert matches(plain, PartnerName.parse("PlainPilot"))
     assert not matches(plain, PartnerName.parse("🄼🄾🄱🄸🅄🅂3"))
     # A player whose plain name reads as an account's is not that account.
-    assert not matches(row._replace(boxed=0, name="ISAFMOBIUS3"), PartnerName.parse("🄼🄾🄱🄸🅄🅂3"))
+    assert not matches(row._replace(boxed=0, name="MOBIUS3"), PartnerName.parse("🄼🄾🄱🄸🅄🅂3"))
+    # Team epsilon invites "Dan": nobody whose name only holds his (D12's rule for a sender).
+    for other in ("JORDAN", "DANGER7", "DANTEJR", ""):
+        assert not matches(row._replace(boxed=0, name=other), PartnerName.parse("[ISAF] Dan"))
 
 
 # -- a boxed name, by its shape ------------------------------------------------------
@@ -141,7 +145,7 @@ def test_the_party_header_gives_the_party_size_and_invite_to_party_does_not():
 def _crops():
     crops = yaml.safe_load(Path("wingman/config.yaml").read_text(encoding="utf-8"))["crops"]
     return {name: CropCoords(*crops[name]["coords"][0], *crops[name]["coords"][1])
-            for name in ta.CROPS}
+            for name in (*ta.CROPS, ta.INVITE_DIALOG)}
 
 
 def test_the_rows_are_read_by_their_buttons_with_status_section_and_name():
@@ -163,9 +167,26 @@ def test_the_rows_are_read_by_their_buttons_with_status_section_and_name():
              at("INVITE SQUADRON", 116, 420, 380, 455)]             # the left panel's
     rows = ta.read_rows(_Reader(words, [("2", 0, 0, 30, 60)]), frame, crops, "3")
     assert [(r.online, r.button, r.boxed, r.name) for r in rows] == [
-        (True, ta.INVITE, 6, "2"), (False, ta.INVITE, 0, "ISAFPLAINPILOT")]
+        (True, ta.INVITE, 6, "2"), (False, ta.INVITE, 0, "PLAINPILOT")]
     assert rows[0].status == "In Match 0/0 Closed" and rows[1].status == "Offline"
     assert rows[0].button_box.x1 == pytest.approx(1691 / 1920)
+
+
+@pytest.mark.parametrize("pieces, name", [
+    ([("[ISAF]", 774, 836), ("Dan", 846, 900)], "DAN"),
+    ([("Dan", 846, 900), ("[ISAF]", 774, 836)], "DAN"),              # in whichever order found
+    ([("[ISAF Dan", 774, 900)], "DAN"), ([("ISAF] Dan", 774, 900)], "DAN"),
+    ([("[ISAF]", 774, 836), ("KC_", 846, 880), ("Kingdom", 882, 960)], "KCKINGDOM"),
+    ([("Dan", 774, 830)], "DAN"),                                    # a friend in no squadron
+])
+def test_a_plain_rows_name_is_read_without_its_squadron_tag(pieces, name):
+    crops = _crops()
+    left, top = int(crops[ta.INVITE_LIST].x1 * 1920), int(crops[ta.INVITE_LIST].y1 * 1200)
+    words = [(text, x1 - left, 120 - top, x2 - left, 146 - top) for text, x1, x2 in pieces]
+    words.append(("INVITE", 1691 - left, 121 - top, 1811 - left, 157 - top))
+    frame = np.full((1200, 1920, 3), 60, np.uint8)
+    (row,) = ta.read_rows(_Reader(words, []), frame, crops, "3")
+    assert (row.boxed, row.name) == (0, name)
 
 
 # -- one of the leader's tries -------------------------------------------------------
@@ -181,17 +202,23 @@ _PREVIOUS = CropCoords(0.024, 0.1375, 0.043, 0.165)
 class _Game:
     """The lobby and INVITE PLAYERS as a try sees them: frames are the screen's name,
     OCR answers from the game's state and clicks move it on. ALLOW PARTY INVITES FROM
-    shows `choices[choice]`; its arrows step through them, round or to an end."""
+    shows `choices[choice]`; its arrows step through them, round or to an end. The leader's
+    invite covers the screen at the `invite_at`th grab, until it is answered."""
 
     def __init__(self, rows=(_ONLINE,), party=1, opens=True, back_works=True,
                  joins_after=2, confirms=True, screen="lobby", play_in_party=False,
-                 choices=(ta.ALL_PLAYERS, _DONT), choice=0, wraps=True, setting_reads=True):
+                 choices=(ta.ALL_PLAYERS, _DONT), choice=0, wraps=True, setting_reads=True,
+                 joins_to=2, here=(), invite_at=None, withdraws=True):
         self.screen, self.party, self.rows = screen, party, list(rows)
+        self.started_with = party           # heads there from the start; the rest are members
+        self.invite_at, self.grabs = invite_at, 0
+        self.withdraws = withdraws          # CANCEL INVITE takes the invite back
         self.play_in_party = play_in_party
         self.opens, self.back_works, self.confirms = opens, back_works, confirms
         self.joins_after, self.join_polls, self.invited = joins_after, 0, False
         self.choices, self.choice, self.wraps = list(choices), choice, wraps
         self.setting_reads = setting_reads
+        self.joins_to, self.here = joins_to, list(here)     # the party once joined; its members
         self.clicks = []
         self.timeouts = []
         self.stop = False
@@ -201,6 +228,9 @@ class _Game:
         return self.choices[self.choice]
 
     def grab(self):
+        self.grabs += 1
+        if self.invite_at is not None and self.grabs >= self.invite_at:
+            self.screen = "invited"
         return self.screen
 
     def ocr(self, fn, frame, *args, timeout=None):
@@ -211,6 +241,7 @@ class _Game:
             return {"PLAY": frame == "lobby" and (self.party == 1 or self.play_in_party),
                     "READY": frame == "lobby" and self.party > 1 and not self.play_in_party,
                     "INVITE PLAYERS": frame == "invite",
+                    "ACCEPT": frame == "invited",
                     "CANCEL INVITE": frame == "invite" and self.invited and self.confirms}[word]
         if fn is ta.party_size:
             if frame != "lobby":
@@ -218,8 +249,15 @@ class _Game:
             if self.invited and self.joins_after is not None:
                 self.join_polls += 1
                 if self.join_polls > self.joins_after:
-                    self.party = 2
+                    self.party = self.joins_to
             return self.party
+        if fn is ta.read_party:
+            size = self.ocr(ta.party_size, frame, *args)
+            partners = args[1]
+            there = max(self.started_with, 1 + len(self.here))      # and the heads since: members
+            joined = [p for p in partners if p not in self.here][:max(0, (size or 0) - there)]
+            return ta.PartyReading(size, tuple(p for p in partners
+                                               if p in self.here or p in joined))
         if fn is ta.word_box:
             return CropCoords(0.849, 0.155, 0.915, 0.175) if frame == "lobby" else None
         if fn is ta.read_rows:
@@ -235,10 +273,12 @@ class _Game:
 
     def click(self, name, coords=None):
         self.clicks.append(name)
+        if self.screen == "invited":
+            return                              # the dialog takes the click
         if name == ta.PARTY_PANEL and self.opens:
             self.screen = "invite"
         elif name == ta.INVITE_LIST:
-            self.invited = True
+            self.invited = not (self.invited and self.withdraws)
         elif name == ta.BACK and self.back_works:
             self.screen = "lobby"
         elif name == ta.SETTING:
@@ -259,11 +299,11 @@ class _Clock:
         self.t += seconds
 
 
-def _try(game, join_wait_s=30.0):
+def _try(game, join_wait_s=30.0, partners=(_PARTNER,), unanswered=None):
     clock = _Clock()
     navigation = InviteNavigation(_crops(), game.grab, game.ocr, game.click, lambda: game.stop,
-                                  _PARTNER, join_wait_s, step_timeout_s=4.0,
-                                  sleep_fn=clock.sleep, clock=clock)
+                                  partners, join_wait_s, step_timeout_s=4.0,
+                                  sleep_fn=clock.sleep, clock=clock, unanswered=unanswered)
     return navigation.run(), navigation
 
 
@@ -337,6 +377,64 @@ def test_an_invite_still_out_is_not_withdrawn_and_is_waited_for():
     (outcome, why), _nav = _try(game)
     assert outcome == ta.JOINED and "still out" in why
     assert ta.INVITE_LIST not in game.clicks
+
+
+def test_an_invite_a_whole_wait_left_unanswered_is_withdrawn_and_sent_again():
+    """Team delta, 2026-12-26 (Anomaly 033): the member lost the invite of 04:23:41, its row
+    read CANCEL INVITE from then on, and every later try waited for that invite."""
+    game, unanswered = _Game(joins_after=None), set()
+    (outcome, _why), _nav = _try(game, unanswered=unanswered)
+    assert outcome == ta.NOT_JOINED and unanswered == {_PARTNER.name}
+    game.clicks.clear()
+    game.joins_after = 2                                # the member gets the next one
+    (outcome, why), _nav = _try(game, unanswered=unanswered)
+    assert outcome == ta.JOINED, why
+    assert game.clicks == [ta.PARTY_PANEL, ta.INVITE_LIST, ta.INVITE_LIST, ta.BACK]
+    assert "the invite that went unanswered withdrawn; invite sent" in why
+    assert unanswered == set()                          # the new one has its own wait
+
+
+def test_an_invite_out_from_a_try_that_was_stopped_is_waited_for_first():
+    """The operator took the lobby during the wait: the member has not had its time."""
+    game, unanswered = _Game(joins_after=None), set()
+    clock = _Clock()
+
+    def sleep(seconds):
+        clock.sleep(seconds)
+        game.stop = clock.t > 10.0
+    navigation = InviteNavigation(_crops(), game.grab, game.ocr, game.click, lambda: game.stop,
+                                  (_PARTNER,), 30.0, 4.0, sleep, clock, unanswered=unanswered)
+    assert navigation.run()[0] == ta.STOPPED and game.invited
+    assert unanswered == set()
+
+
+def test_an_unanswered_invite_to_a_member_now_offline_is_left_alone():
+    game = _Game(rows=[_ONLINE._replace(status="Offline")])
+    game.invited = True
+    (outcome, _why), _nav = _try(game, unanswered={_PARTNER.name})
+    assert outcome == ta.OFFLINE and ta.INVITE_LIST not in game.clicks
+
+
+def test_a_cancel_invite_that_does_not_take_is_said_and_never_clicked_twice():
+    game, unanswered = _Game(joins_after=None, withdraws=False), {_PARTNER.name}
+    game.invited = True
+    (outcome, why), _nav = _try(game, unanswered=unanswered)
+    assert outcome == ta.NOT_JOINED and "INVITE did not come back" in why
+    assert game.clicks.count(ta.INVITE_LIST) == 1
+    assert unanswered == {_PARTNER.name}                # the next try has another go
+
+
+def test_one_session_s_tries_share_what_went_unanswered():
+    """Each try is a navigation of its own, so the session keeps the names."""
+    game = _Game(joins_after=None)
+    with patch.dict(os.environ, {"WINGMAN_TEAM": "alpha"}):
+        _team, start = ta.build(
+            {"teams": _teams(capture=False, join_wait_s=0.01, step_timeout_s=1.0)}, _crops(),
+            game.grab, game.ocr, game.click, lambda: False, True, "acct1")
+    start().join(timeout=20)
+    assert game.clicks.count(ta.INVITE_LIST) == 1
+    start().join(timeout=20)
+    assert game.clicks.count(ta.INVITE_LIST) == 3       # CANCEL INVITE, then INVITE
 
 
 def test_a_partner_not_listed_is_read_three_frames_and_left():
@@ -462,6 +560,41 @@ def test_a_setting_that_does_not_read_is_never_clicked():
     (outcome, why), _nav = _visit(game)
     assert (outcome, why) == (ta.FAILED, "ALLOW PARTY INVITES FROM not read")
     assert game.clicks == [ta.PARTY_PANEL, ta.BACK]
+
+
+@pytest.mark.parametrize("invite_at, clicks", [
+    (1, []),                                            # before the visit's first look
+    (2, [ta.PARTY_PANEL]),                              # as INVITE PLAYERS was to open
+    (3, [ta.PARTY_PANEL]),                              # on the page, before its setting reads
+    (4, [ta.PARTY_PANEL])])                             # after the setting, before the way back
+def test_an_invite_during_the_visit_ends_it_for_the_quick_scan(invite_at, clicks):
+    """2026-12-26 04:23:44 (Anomaly 033): the dialog covered the third machine's visit for
+    35 s. The quick-scan, which accepts it, waits while a visit runs, and an ESC took it."""
+    game = _Game(choice=1, invite_at=invite_at)
+    clock = _Clock()
+    navigation = ta.AllowInvitesNavigation(_crops(), game.grab, game.ocr, game.click,
+                                           lambda: False, 4.0, clock.sleep, clock)
+    outcome, why = navigation.run()
+    assert outcome == ta.INVITE_SHOWN and "the lobby scan answers it" in why
+    assert clock.t < 1.0 and game.screen == "invited"
+    assert [c for c in game.clicks if c != ta.SETTING] == clicks
+
+
+def test_a_visit_without_the_dialog_s_crop_reads_as_before():
+    game = _Game(invite_at=2)
+    crops = _crops()
+    del crops[ta.INVITE_DIALOG]
+    clock = _Clock()
+    outcome, why = ta.AllowInvitesNavigation(crops, game.grab, game.ocr, game.click,
+                                             lambda: False, 4.0, clock.sleep, clock).run()
+    assert outcome == ta.FAILED and "NOT back in the lobby" in why
+    assert ta.INVITE_DIALOG not in ta.CROPS             # the team flies without it
+
+
+def test_the_leader_s_try_does_not_look_for_an_invite():
+    """It accepts none (D11), and the quick-scan rejects one once the try is over."""
+    (outcome, why), _nav = _try(_Game(invite_at=2))
+    assert outcome == ta.FAILED and "INVITE PLAYERS did not open" in why
 
 
 def test_the_visit_starts_only_from_the_solo_lobby_and_ends_at_a_stop():
@@ -590,6 +723,45 @@ def test_the_member_holds_play_and_the_lobby_through_its_visit_and_after_it():
     assert alpha.holds_play() and alpha.holds_lobby()  # still alone: the leader's invite next
 
 
+@pytest.mark.parametrize("outcome", [ta.INVITE_SHOWN, ta.ALLOWED, ta.FAILED])
+def test_a_visit_that_began_before_the_first_ask_leaves_the_lobby_held(outcome):
+    """2026-12-26 (Anomaly 033): main started the visit off the first PLAY, before the
+    quick-scan had asked. At its end nothing held the lobby, and the escape loop's ESC
+    closed the leader's invite a second later (04:24:20)."""
+    clock = _Clock()
+    delta = Team(ta.MEMBER, "delta", clock=clock, size=3)
+    assert not delta.holds_lobby()                      # no ask yet
+    delta.start(_Answer(outcome), lambda *a: None).join(timeout=5)
+    clock.t += 45.0
+    assert delta.holds_lobby() and delta.holds_play()
+
+
+def test_an_invite_shown_keeps_the_lobby_while_it_is_answered_and_is_no_failed_visit():
+    clock = _Clock()
+
+    class _Slow(_Answer):
+        def run(self):
+            clock.t += ta.NEW_LOBBY_GAP_S - 1           # the hold from the start, nearly over
+            return super().run()
+
+    alpha = Team(ta.MEMBER, "alpha", retry_after_s=60.0, clock=clock)
+    alpha.failures = 2
+    alpha.start(_Slow(ta.INVITE_SHOWN), lambda *a: None).join(timeout=5)
+    clock.t += 59.0
+    assert alpha.holds_lobby() and alpha.failures == 0 and not alpha.due()
+    clock.t += 1.0
+    assert alpha.due()                                  # its setting has not read yet
+
+
+def test_a_leader_s_try_from_the_partys_lobby_is_no_ask_about_play(caplog):
+    clock = _Clock()
+    delta = Team(ta.LEADER, "delta", clock=clock, size=3, count_party=lambda: 2)
+    assert delta.holds_ready()
+    with caplog.at_level(logging.INFO, logger="wingman.teams"):
+        delta.start(_Answer(ta.NOT_JOINED), lambda *a: None).join(timeout=5)
+    assert "PLAY held" not in caplog.text
+
+
 @pytest.mark.parametrize("role", [ta.LEADER, ta.MEMBER])
 def test_a_seat_alone_never_clicks_play_however_long_its_partner_takes(role, caplog):
     """Operator, 2026-12-23: "do not click play if in team mode until team member joins".
@@ -668,8 +840,10 @@ def test_no_seat_never_holds():
 # -- the lobby's errands, as one -----------------------------------------------------
 
 class _Errand:
-    def __init__(self, due=False, active=False, holds=False, lobby=False):
+    def __init__(self, due=False, active=False, holds=False, lobby=False, ready=False,
+                 due_in_party=False):
         self._due, self._active, self._holds, self._lobby = due, active, holds, lobby
+        self._ready, self._due_in_party = ready, due_in_party
         self.asked = 0
         self.started = 0
 
@@ -685,6 +859,15 @@ class _Errand:
 
     def holds_lobby(self):
         return self._lobby
+
+    def holds_ready(self):
+        return self._ready
+
+    def due_in_party(self):
+        return self._due_in_party
+
+    def holds_unready(self):
+        return False
 
     def start(self):
         self.started += 1
@@ -765,10 +948,10 @@ def test_the_session_is_named_by_its_account_and_make_r1s_is_main(environ, accou
 
 
 @pytest.mark.parametrize("account, team, seat", [
-    ("acct1", "alpha", Seat("alpha", ta.LEADER, PartnerName.parse("🄼🄾🄱🄸🅄🅂3"))),   # make r
-    ("acct3", "alpha", Seat("alpha", ta.MEMBER, None)),                              # make r3
-    ("main", "bravo", Seat("bravo", ta.LEADER, PartnerName.parse("🄼🄾🄱🄸🅄🅂2"))),    # make r1
-    ("acct2", "bravo", Seat("bravo", ta.MEMBER, None)),                              # make r2
+    ("acct1", "alpha", Seat("alpha", ta.LEADER, (PartnerName.parse("🄼🄾🄱🄸🅄🅂3"),))),   # make r
+    ("acct3", "alpha", Seat("alpha", ta.MEMBER)),                                       # make r3
+    ("main", "bravo", Seat("bravo", ta.LEADER, (PartnerName.parse("🄼🄾🄱🄸🅄🅂2"),))),    # make r1
+    ("acct2", "bravo", Seat("bravo", ta.MEMBER)),                                       # make r2
     ("acct4", "alpha", None)])                                                       # make r4
 def test_each_account_takes_its_seat_in_the_roster(account, team, seat):
     assert ta.find_seat(_teams(), account, team) == seat
@@ -796,9 +979,9 @@ def test_the_session_is_told_its_team_by_wingman_team(environ, name):
 
 
 @pytest.mark.parametrize("account, wingman_team, seat", [
-    ("acct4", "charlie", Seat("charlie", ta.LEADER, PartnerName.parse("🄼🄾🄱🄸🅄🅂3"))),
-    ("acct3", "charlie", Seat("charlie", ta.MEMBER, None)),
-    ("acct3", "alpha", Seat("alpha", ta.MEMBER, None)),
+    ("acct4", "charlie", Seat("charlie", ta.LEADER, (PartnerName.parse("🄼🄾🄱🄸🅄🅂3"),))),
+    ("acct3", "charlie", Seat("charlie", ta.MEMBER)),
+    ("acct3", "alpha", Seat("alpha", ta.MEMBER)),
     ("acct4", None, None), ("acct3", None, None),           # a plain `make rN`: solo (D13)
     ("acct1", None, None), ("acct1", "", None)])
 def test_a_session_takes_the_seat_of_the_team_it_was_started_for_and_no_other(
@@ -935,12 +1118,15 @@ def test_the_shipped_config_seats_nobody_and_declares_each_default_once():
     assert validate_config(cfg) == []
 
 
-def test_a_roster_entry_needs_both_seats_and_nothing_else():
+def test_a_roster_entry_needs_its_leader_and_takes_one_member_or_several():
     def problems(teams):
         return [p for p in validate_config({"teams": teams}) if p.startswith("teams")]
     assert problems(_teams()) == []
-    assert problems({"roster": {"alpha": {"leader": "acct1"}}}) == [
-        "teams.roster.alpha.member: required key is missing"]
+    assert problems({"roster": {"alpha": {"member": "acct3"}}}) == [
+        "teams.roster.alpha.leader: required key is missing"]
+    assert problems({"roster": {"delta": {"leader": "acct1", "members": {
+        "acct2": "peer", "acct3": "other"}}}}) == []                 # ADR 267
+    assert problems({"roster": {"delta": {"leader": "acct1", "members": ["acct2"]}}}) != []
     assert problems({"roster": {"alpha": {"leader": "acct1", "member": "acct3",
                                           "partner": "x"}}})[0].startswith(
         "teams.roster.alpha.partner: unknown key")
@@ -949,7 +1135,7 @@ def test_a_roster_entry_needs_both_seats_and_nothing_else():
 
 def test_main_runs_both_errands_through_one_and_asks_teams_about_invites():
     assert "errands = lobby_errands.build(" in MAIN_SRC
-    assert "errands.start_due()" in MAIN_SRC
+    assert "errands.start_due(solo)" in MAIN_SRC
     assert "squadron.active()" not in MAIN_SRC.split("def main(")[1]
     # D11: which invites each seat takes (tests/test_team_invites.py).
     assert ("invite_policy = teams.invite_policy(cfg, not replay_mode and not capture_mode)"

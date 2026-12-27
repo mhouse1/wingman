@@ -805,7 +805,7 @@ class TestLobbyEntryKeepsARecentClick:
         src = Path("wingman/main.py").read_text(encoding="utf-8")
         body = src[src.index("def _click_ready_after_invite"):]
         body = body[:body.index("threading.Thread(target=_click_ready_after_invite")]
-        play = body.index('elif ready == "PLAY":')
+        play = body.index('elif ready == "PLAY" or errands.holds(ready):')
         assert play < body.index("analyzer.claim_lobby_click()")
         assert "click_crop" not in body[play:body.index("elif ready and not", play)]
 
