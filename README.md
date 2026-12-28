@@ -386,11 +386,11 @@ The score dashboard ranks the teams against each other
 ([ADR 259](docs/adr/259-the-dashboard-ranks-the-teams-by-the-score-of-the-rounds-they-flew-together.md)),
 and shows whether deaths, crashes, stalls or flights out of the arena have become more common
 ([ADR 265](docs/adr/265-the-dashboard-shows-what-got-worse.md)).
-`make alpha`, `make bravo`, `make charlie`, and the three-seat `make delta` and `make epsilon` each start
-a team from one machine. Each member starts on its fleet peer and the leader runs in the foreground here. None starts
+`make alpha`, `make bravo`, `make charlie`, and the three-seat `make delta`, `make epsilon` and `make foxtrot`
+each start a team from one machine. Each member starts on its fleet peer and the leader runs in the foreground here. None starts
 while a session is running on any of them. An account can sit in more than one team: these commands tell each
 session its team in `WINGMAN_TEAM`. A plain `make r` to `make r4` flies solo and invites nobody,
-whatever the roster says. `make r4` runs on veda and impulse only.
+whatever the roster says.
 
 ---
 

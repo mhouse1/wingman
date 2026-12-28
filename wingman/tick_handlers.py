@@ -35,7 +35,7 @@ from .special_weapon import (
     MissileAlert,
     SpecialWeaponPresser,
     hold_alongside,
-    pursuit_in_range,
+    pursuit_fires,
     resolve_profile,
     special_hold_plan,
 )
@@ -1293,11 +1293,12 @@ class AmmoEventsHandler:
 
     def _start_special_hold(self, trigger: str, sw: dict, ability: str) -> bool:
         """Hold `q` for a hold trigger, until the release its plan names (ADR 203 fuel
-        empty, ADR 207 its length, ADR 234 the incoming warning gone) or hold_max_s.
+        empty, ADR 207 its length, ADR 234 the incoming warning gone, ADR 276 a shot's
+        flight over) or hold_max_s.
         The controller also lets go on takeover, leaving battle, exit or the writers'
         stop. True when the hold started."""
         until, max_s, cap_reason = special_hold_plan(
-            trigger, sw, self._analyzer, self._special_weapon_cfg, self._missile_alert)
+            trigger, sw, self._analyzer, self._special_weapon_cfg, self._missile_alert, self._ctrl)
         extra = {"cap_reason": cap_reason} if cap_reason else {}
         if hold_alongside(trigger):
             extra["alongside"] = hold_alongside(trigger)
@@ -1337,8 +1338,10 @@ class AmmoEventsHandler:
         icon is lit; `hold_while_incoming` (ADR 234) holds `q` from an INCOMING
         alert until its warning has gone; `hold_while_steering` (ADR 239) holds it
         only while wingman holds a flight control key; `pursuit_in_range` (ADR 243)
-        taps it while a pursuit's target reads under `max_range_km`. No profile, or no
-        icon, gets no press. Returns True when `q` went out."""
+        taps it while a pursuit's target reads under `max_range_km`; `hold_until_shot`
+        (ADR 276) holds it from a pursuit's target in view until a missile fired at it
+        has had its time to fly. No profile, or no icon, gets no press. Returns True when
+        `q` went out."""
         sw = self._special_weapon_profile()
         if not sw:
             return False
@@ -1400,8 +1403,8 @@ class AmmoEventsHandler:
             except Exception as exc:
                 log_suppressed(logger, "flight_keys_held", exc)
                 fired = False
-        elif trigger == "pursuit_in_range":   # ADR 243
-            fired, detail = pursuit_in_range(sw, self._ctrl)
+        elif trigger in ("pursuit_in_range", "hold_until_shot"):   # ADR 243, ADR 276
+            fired, detail = pursuit_fires(trigger, sw, self._ctrl, self._analyzer)
         else:
             fired = True
         if trigger == "charged":

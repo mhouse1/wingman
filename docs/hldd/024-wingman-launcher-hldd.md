@@ -65,6 +65,9 @@ systems etc. create an hldd in wingman for implementing this".
 
 **A new look on 2026-12-26**: see [The look](#the-look).
 
+**The jet on 2026-12-27** (operator: "update it so the launcher reports which jet it is currently flying
+as"): each flying row names it. See [The window](#the-window).
+
 ![Mock-up of the window: a flying team with a Finish round button, three teams with their seats, one of them with the reason it cannot start, and five buttons for a single pilot on a chosen machine](024-wingman-launcher/mock-up-of-the-window.png)
 
 *The first mock-up, of 2026-12-25, kept for the record. The window as built is under [The look](#the-look).*
@@ -88,7 +91,7 @@ systems etc. create an hldd in wingman for implementing this".
 
 | Piece | What it gives the launcher |
 |---|---|
-| `make r` to `make r4`, `make alpha` to `make epsilon` | The targets to start. The launcher adds none |
+| `make r` to `make r4`, `make alpha` to `make foxtrot` | The targets to start. The launcher adds none |
 | `scripts/team.py` | The checks before a team starts, the push to each peer, and the start of a member there in a systemd unit |
 | `fleet.pull.hosts` and the operator's ssh login ([Design 023](023-fleet-link-veda-and-impulse-hldd.md)) | The list of machines and the way to reach them |
 | `teams.roster` | The teams, their seats and the machine each member flies on |
@@ -165,7 +168,7 @@ It has four groups. The machine is chosen once, for the pilots, the tools and St
 
 | Group | Each row or button | Actions |
 |---|---|---|
-| **Flying now** | A team, or a pilot on a machine: its round, its state, and any seat that differs from the rest | Finish round or Carry on, Log, and Details for a team |
+| **Flying now** | A team, or a pilot on a machine: its jet, its round, its state, and any seat that differs from the rest | Finish round or Carry on, Log, and Details for a team |
 | **Teams** | Each team in `teams.roster` and where its seats fly, or the first reason it cannot start | Start, or Details with every machine's reasons |
 | **One pilot** | R to R4, on the chosen machine | Start |
 | **Tools** | Watch, Pictures, Checks, Reports and Settings, for the chosen machine, with Stop now under them | Each opens or runs one thing. What needs this desktop is off for a peer |
@@ -177,9 +180,18 @@ It has four groups. The machine is chosen once, for the pilots, the tools and St
 - **An account flies on one machine at a time.** The game signs an account out of one device when it signs
   in on another. The window knows what every machine flies, so it refuses R3 here while R3 flies on Impulse,
   and says so.
-- **R4 is available on VEDA and Impulse only** (operator, 2026-12-26). On any other machine its button is off
-  and reads "not here". `session-ctl.py`, a team's roster and `make r4` refuse it too. The rule is `ONLY_ON`
-  in `wingman/machine_state.py`, and `r4-host` in the Makefile holds the same hosts.
+- **Every pilot is available on every machine** (operator, 2026-12-28; R4 was on VEDA and Impulse only).
+  `ONLY_ON` in `wingman/machine_state.py` can keep one to named machines. Its button is then off elsewhere and
+  reads "not here", and `session-ctl.py` and a team's roster refuse it too. A plain `make rN` does not ask.
+- **The jet stands before the round**: "YF-23 BLACK WIDOW · round 8 · Battle", for each seat of a team too, and
+  in `make sessions`. It is the name that the round is tagged with, read off the lobby as PLAY or READY is
+  clicked ([ADR 167](../adr/167-read-each-rounds-jet-from-the-lobby.md)), and again in the wait for a match
+  ([ADR 168](../adr/168-read-the-jet-again-through-the-wait-for-a-match.md)).
+  - **The lobby shows none.** The name on record there is the last round's, and the operator may have picked
+    another jet since.
+  - **"jet not read"** in a battle means that the read failed, or that the session began in the middle of a
+    round.
+  - A session that started with older code does not tell its jet, and its row says nothing about it.
 - **On a peer** the same window shows that machine alone, because a peer lists no hosts and holds no
   credentials (Design 023).
 
@@ -206,7 +218,8 @@ theme".
 - **No pilot shares a colour with a tool or an action.** Theme.qml's orange and rose are too near each other to
   be two pilots, so rose went to a row of tools.
 - **A button keeps its place.** What changes stands on the left, and what is pressed by habit on the right.
-  Everything fits without scrolling at 1040 by 780. Under 900 wide the two columns stand below each other.
+  Everything fits without scrolling at 1040 by 860, with six teams. Under 900 wide the two columns stand below
+  each other.
 - **A pilot that cannot start keeps its colour**, as an outline. The one that flies says so.
 - **Busy is no warning.** A team whose machine flies something else shows a pause mark. The amber triangle is
   for a fault.
@@ -280,8 +293,8 @@ answer.
   stop and turns off the relaunch that would follow.
 - **The key and the socket share one method**, so the two cannot drift apart. The key's log line says where
   a stop came from, and the socket's says the same.
-- **The snapshot** holds the account, the team and seat, the game state, the round and the cycle's length,
-  whether a finish is pending, whether the operator holds the game, the start time and the tree's hash.
+- **The snapshot** holds the account, the team and seat, the jet, the game state, the round and the cycle's
+  length, whether a finish is pending, whether the operator holds the game, the start time and the tree's hash.
   Design 023's Phase 3 heartbeat carries most of the same fields: one function builds both.
 - **It never slows a tick.** The main loop leaves a snapshot behind once a tick. A daemon thread answers from
   it, stops on a `threading.Event`, and is a step of the shutdown
@@ -428,8 +441,8 @@ Phase 1 needs no change to a flying session, so it can ship first. The ADR writt
 ## Validation
 
 - **Model tests, no display:** each state in the table gives its buttons. A roster with a new team gives a
-  new row. An account that flies elsewhere is refused. Live snapshots show rounds and offer finish or
-  carry-on. No text ever holds an address.
+  new row. An account that flies elsewhere is refused. Live snapshots show the jet and rounds, and offer
+  finish or carry-on. No text ever holds an address.
 - **Control tests:** repeated finish requests are idempotent; carry-on clears a pending finish; a startup
   finish note is consumed once; the socket accepts only fixed requests and checks the caller's user id.
   A malformed request changes nothing, and the thread stops within 1 s of shutdown.

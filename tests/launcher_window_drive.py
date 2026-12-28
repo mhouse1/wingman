@@ -24,12 +24,13 @@ def stand_in(command, *rest):
         say({"here": "veda", "hosts": HOSTS, "pilots": ["r", "r1", "r2", "r3", "r4"], "teams": [
             {"name": name, "problem": None, "seats": [{"target": "r", "host": "veda"},
                                                       {"target": "r3", "host": "impulse"}]}
-            for name in ("alpha", "bravo", "charlie", "delta", "epsilon")]})
+            for name in ("alpha", "bravo", "charlie", "delta", "epsilon", "foxtrot")]})
     elif command == "watch":
         say({"host": "impulse", "state": "free"})
         for n in range(1, 1000):
             say({"host": "veda", "state": "flying", "target": "r4", "team": None, "since": 1.0,
-                 "session": {"phase": "active", "round": n, "state": "GAME_BATTLE"}})
+                 "session": {"phase": "active", "round": n, "state": "GAME_BATTLE",
+                             "jet": "F/A-18F SUPER HORNET"}})
             time.sleep(0.2)
     elif command == "log":
         for n in range(2300):

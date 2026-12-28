@@ -110,8 +110,9 @@ def request(command: str, *, timeout: float = 2.0, allow_pending: bool = False) 
 
 
 def start_live_session(*, live_run, cycle, ctrl, analyzer, tracker, exit_requested,
-                       tree_hash=None):
-    """Start control for a live session; replay and capture runs have no desktop endpoint."""
+                       jet, tree_hash=None):
+    """Start control for a live session; replay and capture runs have no desktop endpoint.
+    `jet` returns the name of the jet on record, or None."""
     if not live_run:
         return NoSessionControl()
     from . import machine_state
@@ -139,6 +140,7 @@ def start_live_session(*, live_run, cycle, ctrl, analyzer, tracker, exit_request
             "target": target,
             "team": os.environ.get("WINGMAN_TEAM") or None,
             "seat": account,
+            "jet": jet(),
             "state": getattr(state, "name", str(state)),
             "round": cycle.finished + (1 if cycle._in_round else 0),
             "rounds_completed": cycle.finished,

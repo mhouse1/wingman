@@ -221,5 +221,5 @@ def test_the_chart_counts_each_teams_rounds_before_the_time_range_cuts_them():
     assert "leader_tags @> ${tags:sqlstring}::jsonb AND member_tags @>" in sql
     colours = {o["matcher"]["options"]: o["properties"][0]["value"].get("fixedColor")
                for o in panel["fieldConfig"]["overrides"] if o["matcher"]["options"] != "Round"}
-    assert set(colours) == {"alpha", "bravo", "charlie", "delta", "epsilon"}
-    assert len(set(colours.values())) == 5
+    assert set(colours) == {"alpha", "bravo", "charlie", "delta", "epsilon", "foxtrot"}
+    assert len(set(colours.values())) == 6

@@ -1,5 +1,5 @@
-"""ADR 256: `make alpha`, `make bravo`, `make charlie`, `make delta` and `make epsilon`, a
-team's seats from one command.
+"""ADR 256: `make alpha`, `make bravo`, `make charlie`, `make delta`, `make epsilon` and `make
+foxtrot`, a team's seats from one command.
 
     team.py start TEAM [--host H] [--no-deploy]
 

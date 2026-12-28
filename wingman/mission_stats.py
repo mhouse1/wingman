@@ -752,9 +752,9 @@ class MissionStatsTracker:
 
     @property
     def jet(self) -> "str | None":
-        """The jet on record (ADR 168). Off the main loop: it takes the lock."""
-        with self._lock:
-            return self._jet
+        """The jet on record (ADR 168). One reference, replaced whole, so it is read without
+        the lock: the main loop asks each tick, for the launcher (Design 024)."""
+        return self._jet
 
     def _start_mission(self, ts: float) -> None:
         self._in_mission = True

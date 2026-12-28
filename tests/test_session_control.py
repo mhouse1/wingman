@@ -4,6 +4,9 @@ import json
 import os
 import socket
 import stat
+import threading
+from pathlib import Path
+from types import SimpleNamespace
 
 from wingman import session_control as sc
 from wingman.session_end import EXIT_REQUESTED, STOP_NOW
@@ -40,6 +43,28 @@ def test_socket_status_and_fixed_commands_are_private_and_stoppable(tmp_path, mo
     finally:
         service.stop()
     assert not sc.socket_path().exists()
+
+
+def test_the_status_names_the_jet_on_record_as_it_changes(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    record = SimpleNamespace(jet=None)
+    control = sc.start_live_session(
+        live_run=True, cycle=SimpleNamespace(finished=0, rounds=30, _in_round=False),
+        ctrl=SimpleNamespace(finish_round_requested=lambda: False, operator_holds=lambda: None),
+        analyzer=SimpleNamespace(game_state="GAME_LOBBY"), tracker=SimpleNamespace(run_id="x"),
+        exit_requested=threading.Event(), jet=lambda: record.jet)
+    try:
+        assert sc.request("status")["status"]["jet"] is None
+        record.jet = "YF-23 BLACK WIDOW"
+        control.publish_current()                    # the main loop does, once a tick
+        assert sc.request("status")["status"]["jet"] == "YF-23 BLACK WIDOW"
+    finally:
+        control.stop()
+
+
+def test_main_gives_the_launcher_the_jet_the_round_is_tagged_with():
+    source = (Path(__file__).resolve().parent.parent / "wingman" / "main.py").read_text()
+    assert "jet=lambda: stats_tracker.jet)" in source
 
 
 def test_malformed_request_does_not_call_an_action(tmp_path, monkeypatch):

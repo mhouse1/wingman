@@ -3,8 +3,10 @@
 import importlib.util
 import json
 import os
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -168,6 +170,101 @@ def test_the_terminal_on_a_peer_opens_in_its_checkout(fl, monkeypatch, tmp_path)
     assert shell.stdout.strip() == str(tmp_path / "dev" / "wingman")
 
 
+def test_a_peers_log_is_followed_from_its_checkout(fl, tmp_path, monkeypatch, capfd):
+    """An ssh login starts in the home folder, where uv finds no project and no script (2026-12-28)."""
+    tools, checkout = tmp_path / "bin", tmp_path / "dev" / "wingman"
+    tools.mkdir()
+    for name, body in (("ssh", 'cd "$HOME" && exec bash -s'), ("uv", 'echo "$PWD: $*"')):
+        (tools / name).write_text(f"#!/bin/bash\n{body}\n")
+        (tools / name).chmod(0o755)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", f"{tools}:/usr/bin:/bin")
+
+    assert ctl.cmd_log(fl, "impulse") == 1             # no checkout there: nothing is run
+    assert "session-ctl.py log" not in capfd.readouterr().out
+    checkout.mkdir(parents=True)
+    assert ctl.cmd_log(fl, "impulse") == 0
+    assert capfd.readouterr().out.splitlines() == [
+        f"{checkout}: run --active --no-sync python scripts/session-ctl.py log"]
+
+
+FOLLOW = """import importlib.util, sys
+s = importlib.util.spec_from_file_location('c', 'scripts/session-ctl.py')
+c = importlib.util.module_from_spec(s); s.loader.exec_module(c)
+class Fl: peers = []
+sys.exit(c._follow_log(c.Path(sys.argv[1]), Fl))
+"""
+
+
+@pytest.fixture
+def follower(tmp_path):
+    """A follower of a log of one line, already printed, and that log."""
+    log = tmp_path / "wingman.log"
+    log.write_text("[INFO] first\n")
+    proc = subprocess.Popen([sys.executable, "-c", FOLLOW, str(log)], cwd=REPO, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.stdout.readline() == "[INFO] first\n"
+    yield proc, log
+    proc.kill()
+    proc.communicate()
+
+
+def test_a_follower_keeps_up_with_a_busy_log_and_a_new_file(follower):
+    """It read five lines a second, and a flying session writes about thirty (2026-12-28)."""
+    proc, log = follower
+    started = time.monotonic()
+    with log.open("a") as stream:
+        stream.write("[DEBUG] tick\n" * 100 + "[INFO] second\n[INFO] thi")
+        stream.flush()
+        assert proc.stdout.readline() == "[INFO] second\n"
+        stream.write("rd\n")                            # a line written in two halves is one line
+    assert proc.stdout.readline() == "[INFO] third\n"
+    log.rename(log.with_suffix(".old"))
+    log.write_text("[INFO] fourth\n")
+    assert proc.stdout.readline() == "[INFO] fourth\n"
+    assert time.monotonic() - started < 10             # 20 s at five lines a second
+
+
+@pytest.mark.parametrize("busy", [False, True], ids=["quiet log", "busy log"])
+def test_a_follower_ends_when_nobody_reads_it(follower, busy):
+    """All a peer's follower learns when the launcher closes its log window."""
+    proc, log = follower
+    proc.stdout.close()
+    if busy:
+        with log.open("a") as stream:
+            stream.write("[INFO] more\n" * 50)
+    assert proc.wait(timeout=10) == 0
+    assert proc.stderr.read() == ""
+
+
+def test_a_follower_ends_on_sigterm(follower):
+    """uv and the process group each send one, and a second inside the first hung a follower."""
+    proc, _log = follower
+    for _ in range(5):
+        proc.send_signal(signal.SIGTERM)
+    assert proc.wait(timeout=10) == 0
+
+
+def test_a_peers_lines_are_passed_on_as_they_arrive(tmp_path):
+    """Lines that came together stayed in a buffer until the peer wrote again (2026-12-28)."""
+    (tmp_path / "ssh").write_text("#!/bin/bash\nprintf 'one\\ntwo\\nthree\\n'; exec sleep 15\n")
+    (tmp_path / "ssh").chmod(0o755)
+    code = FOLLOW.replace("c._follow_log(c.Path(sys.argv[1]), Fl)",
+                          "c._stream_peer(Fl, c.fleet.PullHost('impulse', 'nowhere', None), '')")
+    proc = subprocess.Popen([sys.executable, "-c", code], cwd=REPO, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            env={**os.environ, "PATH": f"{tmp_path}:/usr/bin:/bin"})
+    started = time.monotonic()
+    try:
+        assert [proc.stdout.readline() for _ in range(3)] == ["one\n", "two\n", "three\n"]
+        assert time.monotonic() - started < 10         # not when the peer's sleep ends
+        proc.stdout.close()                            # the window has gone, without a signal
+        proc.wait(timeout=10)
+    finally:
+        proc.kill()
+        proc.communicate()
+
+
 @pytest.mark.parametrize("tool", ctl.launcher_model.TOOLS, ids=lambda t: t.action)
 def test_every_tool_button_runs_a_command_this_script_takes(tool):
     """The Terminal button ran `action terminal`, which is no action (2026-12-25)."""
@@ -276,7 +373,7 @@ def test_sshs_trouble_is_told_without_the_address(fl, stderr, why):
     ({"veda": FREE, "impulse": {"state": "no-answer", "why": "ssh failed"}}, "r3", "impulse",
      "impulse does not answer"),
     ({"veda": FREE, "impulse": FREE}, "r4", "impulse", None),
-    ({"veda": FREE, "third": FREE}, "r4", "third", "R4 flies on veda and impulse only"),
+    ({"veda": FREE, "third": FREE}, "r4", "third", None),
     ({"veda": FREE, "impulse": FREE}, "r4", "veda", None),
     ({"veda": FREE, "impulse": FREE}, "alpha", "veda", None),
 ])
@@ -286,6 +383,12 @@ def test_a_start_is_refused_here_as_the_window_refuses_it(fl, states, target, ho
         return
     with pytest.raises(ValueError, match=says):
         ctl.refuse_start(fl, target, host, states)
+
+
+def test_a_start_is_refused_where_its_pilot_is_not_kept(fl, monkeypatch):
+    monkeypatch.setitem(ctl.machine_state.ONLY_ON, "r4", ("veda", "impulse"))
+    with pytest.raises(ValueError, match="R4 flies on veda and impulse only"):
+        ctl.refuse_start(fl, "r4", "third", {"veda": FREE, "third": FREE})
 
 
 def test_a_local_start_runs_the_launcher_in_a_unit_and_follows_it(fl, monkeypatch, capsys):

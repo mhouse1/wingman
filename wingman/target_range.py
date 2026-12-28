@@ -41,6 +41,7 @@ import numpy as np
 
 from .gun_damage import read_damage
 from .suppressed import log_suppressed
+from .target_health import read_health
 
 logger = logging.getLogger(__name__)
 
@@ -171,6 +172,13 @@ class RangeReading:
     crop: "np.ndarray | None" = field(default=None, repr=False, compare=False)
 
 
+@dataclass(frozen=True)
+class HealthReading:
+    health: float               # 0 to 1, the bar under the nameplate (ADR 277)
+    cluster: "tuple[float, float]"
+    ts: float                   # monotonic time of the picture
+
+
 # Junk reads' crops land here (`_save_crop`), at most this many per session.
 _CROP_DIR = Path("test_screenshots/unknown_anomalies")
 _CROPS_PER_SESSION = 20
@@ -276,6 +284,7 @@ class TargetRangeReader:
         self._damage_pending = None     # frame
         self.damage_log = None
         self._latest: "RangeReading | None" = None
+        self._health: "HealthReading | None" = None
         self._rejected: "RangeReading | None" = None
         self._thread: "threading.Thread | None" = None
         self._last_submitted_ts: "float | None" = None
@@ -368,7 +377,16 @@ class TargetRangeReader:
         is at most `max_age_s` old and was read
         on a nameplate within `max_shift_px` of `cluster` (so a reading of
         the previous target does not open the gun on the next), else None."""
-        r = self._latest
+        return self._fresh(self._latest, cluster, max_age_s, max_shift_px, now)
+
+    def latest_health(self, cluster: "tuple[float, float] | None", max_age_s: float,
+                      now: "float | None" = None) -> "float | None":
+        """The health last read off this nameplate's bar (ADR 277), as `latest`."""
+        r = self._fresh(self._health, cluster, max_age_s, _SAME_PLATE_PX, now)
+        return None if r is None else r.health
+
+    @staticmethod
+    def _fresh(r, cluster, max_age_s: float, max_shift_px: float, now: "float | None"):
         if r is None or cluster is None:
             return None
         now = time.monotonic() if now is None else now
@@ -428,6 +446,7 @@ class TargetRangeReader:
             if job is None:
                 continue
             frame, cluster, ts = job
+            self._read_health(frame, cluster, ts)
             try:
                 r = self.read(frame, cluster, ts, reader=reader)
             except Exception as exc:
@@ -454,6 +473,16 @@ class TargetRangeReader:
                 # 14-17%), as long junk ("845084kk.06"): red scenery in the
                 # crop is the guess these pictures are to test.
                 self._save_crop(r, miss=True)
+
+    def _read_health(self, frame, cluster, ts: float) -> None:
+        """ADR 277: keep the health on the nameplate's bar; a covered bar keeps the last."""
+        try:
+            health = read_health(frame, cluster)
+        except Exception as exc:
+            log_suppressed(logger, "target_health_read", exc)
+            return
+        if health is not None:
+            self._health = HealthReading(health, cluster, ts)
 
     def _save_crop(self, r: RangeReading, miss: bool = False) -> None:
         if r.crop is None:

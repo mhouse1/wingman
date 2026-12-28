@@ -21,6 +21,7 @@ THIRD = "operator@third-peer-address.example"
 # ADR 267: a team of three, a seat a machine.
 DELTA = {"delta": {"leader": "acct1", "members": {"acct2": "impulse", "acct3": "third"}}}
 EPSILON = {"epsilon": {"leader": "main", "members": {"acct4": "impulse", "acct3": "third"}}}
+FOXTROT = {"foxtrot": {"leader": "acct1", "members": {"acct4": "impulse", "acct2": "third"}}}
 TWO_PEERS = [{"name": "impulse", "address": ADDRESS, "checkout": "dev/wingman"},
              {"name": "third", "address": THIRD, "checkout": "dev/wingman"}]
 
@@ -100,27 +101,32 @@ def test_epsilons_seats_are_r1_here_r4_on_impulse_and_r3_on_the_third_machine():
         ("r4", "impulse"), ("r3", "third")]
 
 
-def test_no_team_seats_r4_on_the_third_machine():
-    """Operator, 2026-12-26: R4 on VEDA only, and later that day on impulse for epsilon."""
+def test_foxtrots_seats_are_r_here_r4_on_impulse_and_r2_on_the_third_machine():
+    """Operator, 2026-12-28: "implement team foxtrot with R on veda, R4 on impulse, R2 on" the
+    third machine."""
+    cfg = _cfg(roster=FOXTROT, hosts=TWO_PEERS)
+    seats = team.seats(cfg, "foxtrot")
+    assert team.ACCOUNT_TARGETS[seats.leader] == "r"
+    assert [(m.target, m.host.name) for m in team.crew(cfg, seats, None)] == [
+        ("r4", "impulse"), ("r2", "third")]
+
+
+def test_a_team_seats_r4_on_the_third_machine_unless_it_is_kept_elsewhere(monkeypatch):
+    """Operator, 2026-12-28: R4 flies there too. It was on VEDA and impulse only."""
     cfg = _cfg(roster={"epsilon": {"leader": "main", "members": {"acct4": "third",
                                                                 "acct3": "impulse"}}},
                hosts=TWO_PEERS)
+    crew = team.crew(cfg, team.seats(cfg, "epsilon"), None)
+    assert ("r4", "third") in [(m.target, m.host.name) for m in crew]
+    monkeypatch.setitem(team.machine_state.ONLY_ON, "r4", ("veda", "impulse"))
     with pytest.raises(team.TeamError, match="on third, but R4 flies on veda and impulse only"):
         team.crew(cfg, team.seats(cfg, "epsilon"), None)
 
 
-@pytest.mark.parametrize("host, flies", [("veda", True), ("impulse", True), ("third", False),
-                                         ("impulse2", False), ("", False)])
-def test_make_r4_refuses_another_machine_before_it_stops_a_game(tmp_path, host, flies):
-    fake = tmp_path / "hostname"
-    fake.write_text(f"#!/bin/sh\necho {host}\n")
-    fake.chmod(0o755)
-    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"}
-    ran = subprocess.run(["make", "r4-host"], cwd=REPO, env=env, capture_output=True, text=True)
-    assert (ran.returncode == 0) is flies is (team.machine_state.not_on("r4", host) is None)
-    refused = f"R4 flies on veda and impulse only, and this is '{host}'"
-    assert (refused in ran.stdout) is not flies
-    assert "\nr4: r4-host ensure-virtual-desktop r\n" in (REPO / "Makefile").read_text()
+def test_the_makefile_keeps_r4_to_no_machine():
+    """ONLY_ON's other half, until 2026-12-28. A rule in one place alone would not hold."""
+    assert team.machine_state.ONLY_ON == {}
+    assert "\nr4: ensure-virtual-desktop r\n" in (REPO / "Makefile").read_text()
 
 
 @pytest.mark.parametrize("cfg, team_name, says", [
@@ -626,20 +632,20 @@ def test_a_peer_that_never_answers_is_refused_after_two_minutes(tmp_path, capsys
 
 # -- the make targets --------------------------------------------------------------------------
 
-def test_make_alpha_to_epsilon_hand_the_printed_leader_to_make():
+def test_make_alpha_to_foxtrot_hand_the_printed_leader_to_make():
     text = (REPO / "Makefile").read_text()
-    recipe = text.split("\nalpha bravo charlie delta epsilon:\n", 1)[1].split("\n\n", 1)[0]
+    recipe = text.split("\nalpha bravo charlie delta epsilon foxtrot:\n", 1)[1].split("\n\n", 1)[0]
     assert "scripts/team.py start $@" in recipe
     assert "$(if $(filter 0,$(DEPLOY)),--no-deploy,)" in recipe
     assert "$(if $(HOST),--host $(HOST),)" in recipe
     assert "|| exit $$?" in recipe                      # a refusal runs no leader
     assert "exec $(CYCLE_MAKE) --no-print-directory $$leader WINGMAN_TEAM=$@ " in recipe
     assert "$(MAKE)" not in recipe                      # make -n must start nothing
-    assert re.search(r"^\.PHONY: .*\balpha bravo charlie delta epsilon\b", text, re.M)
+    assert re.search(r"^\.PHONY: .*\balpha bravo charlie delta epsilon foxtrot\b", text, re.M)
 
 
 @pytest.mark.skipif(shutil.which("make") is None, reason="make not installed")
-@pytest.mark.parametrize("name", ["alpha", "delta", "epsilon"])
+@pytest.mark.parametrize("name", ["alpha", "delta", "epsilon", "foxtrot"])
 def test_make_n_of_a_team_starts_nothing(name):
     proc = subprocess.run(["make", "-n", name], capture_output=True, text=True, timeout=60,
                           cwd=REPO)

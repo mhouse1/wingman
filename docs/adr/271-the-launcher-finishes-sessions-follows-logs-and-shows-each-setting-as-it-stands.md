@@ -23,9 +23,9 @@ consequences: the window can now finish a session, and it shows the rounds.
   needs this desktop is off for a peer.
 - **D5. A setting shows its present value on its button**: the rounds, and On or Off for the invites and the HUD
   picture. The value is read from that machine's own files. It is what the machine's next session will use.
-- **D6. R4 flies on VEDA and Impulse only** (operator). It was VEDA only until team epsilon seated it on
-  Impulse, later the same day. The window, `session-ctl.py`, a team's roster and `make r4` all refuse it
-  elsewhere. `make g4` does not: it starts the game alone.
+- **D6. R4 flies on every machine** (operator, 2026-12-28), as the other pilots do. It was VEDA only, then
+  also Impulse from later on 2026-12-26, for team epsilon. The window, `session-ctl.py` and a team's roster
+  still refuse a pilot that `ONLY_ON` (`wingman/machine_state.py`) keeps elsewhere. It names none now.
 - **D7. A colour says what a button is**, in the palette of the operator's anacondaapp. No pilot shares a colour
   with a tool or an action, and a word or an icon always says the same as the colour.
 - **D8. A button keeps its place.** What changes stands on the left, and the buttons on the right.
@@ -48,7 +48,8 @@ consequences: the window can now finish a session, and it shows the rounds.
 - A setting's button can differ from what a session already in the air uses.
 - A machine that is ahead has work that a start from the window replaces. `git` there keeps it as
   `refs/fleet/previous` until the next start that brings other code.
-- R4's machines are written twice, in `ONLY_ON` (`wingman/machine_state.py`) and in the Makefile's `r4-host`.
+- A pilot kept to named machines again would need a check in the Makefile too, as `make rN` does not read
+  `ONLY_ON`.
 - The window runs the code it was opened with. After a change to the launcher, close it and open it again.
 
 ## Validation

@@ -22,6 +22,7 @@ SESSION = ["python", "-m", "wingman.main", "--log-file", "wingman.log"]
     (SESSION, {}, ("flying", "r1", None)),                       # make r1 clears the tag
     (["make", "-C", "/x", "alpha"], {}, ("starting", None, "alpha")),
     (["make", "-C", "/x", "epsilon"], {}, ("starting", None, "epsilon")),
+    (["make", "-C", "/x", "foxtrot"], {}, ("starting", None, "foxtrot")),
     (["make", "--no-print-directory", "r", "WINGMAN_TEAM=alpha"], {}, ("starting", "r", "alpha")),
     (["/usr/bin/make", "r3"], {"WINGMAN_TEAM": "charlie"}, ("starting", "r3", "charlie")),
     # Not a session: a gate's replay, a dry run, another target, the recipe's own shell.

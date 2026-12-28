@@ -36,7 +36,7 @@ from .gun_damage import GunDamageLog
 from .lead_ring import LeadRingWatch, RingAimTrial, crosshair
 from .rocket_lead import RocketLead
 from .aimed_ability import AimedAbility, AimView
-from .special_weapon import resolve_profile
+from .special_weapon import ShotGate, resolve_profile
 from .pursuit_hold import HOLD as _HOLD_ARM, PursuitHoldTrial
 from .round_trial import RoundTrial
 from .pursuit_goal import GoalInputs, PursuitGoalRecord, goal as _pursuit_goal
@@ -1241,7 +1241,8 @@ class Controller:
                                            self._rocket_crosshair_pct)
         self._ability_view: "AimView | None" = None
         self._ability_view_was = False
-        self._ability_presses = 0
+        # ADR 277: how many missiles `f` may let go while `q` is held until a shot.
+        self.shot_gate = ShotGate()
         # SWITCH_WEAPON is a toggle, so a rack is switched away from only after this many
         # consecutive ammo==0 reads (ADR 144 D4); at engage_interval_s (~0.3 s), 3 is about
         # one second. Named guess. ADR 246: also for a far target on a short-range weapon.
@@ -3947,7 +3948,6 @@ class Controller:
                     "(diamond_px=%.0f score=%.2f), icon READY\033[0m",
                     ability, view.px, view.diamond.score)
         self.activate_special_weapon()
-        self._ability_presses += 1
         try:
             self._analyzer.note_special_weapon_press()
         except Exception as exc:
@@ -4179,7 +4179,7 @@ class Controller:
             logger.info("Controller: FIRE_ACTIVE_WEAPON is %s for the selected weapon "
                         "(ADR 180)", "tapped" if fire == "tap" else
                         "held on the lead diamond, not tapped")
-        if fire != "tap":
+        if fire != "tap" or not self.shot_gate.may_fire(time.monotonic()):   # ADR 277
             return
         self._execute_key_press(FIRE_ACTIVE_WEAPON, hold_seconds=hold_seconds, block=block,
                                  action_name='fire_active_weapon', ignore_cancel=ignore_cancel)

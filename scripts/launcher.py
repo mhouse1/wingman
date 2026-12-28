@@ -43,7 +43,7 @@ ACTIONS = {"finish": ("Finish round", "finish", "Finishing…"),
            "carry-on": ("Carry on", "back", "Carrying on…"), "stop-now": ("Stop now", "stop", "")}
 PRESSED_S = 6                        # by then the watch has told what the press did
 NO_PLAN = {"here": "this machine", "hosts": [], "teams": [], "pilots": []}
-MAIN_SIZE, TEXT_SIZE, DIALOG_WIDTH = (1040, 780), (1100, 760), 560
+MAIN_SIZE, TEXT_SIZE, DIALOG_WIDTH = (1040, 860), (1100, 760), 560
 ONE_COLUMN = "max-width: 900px"      # a narrower window puts the two columns below each other
 LOG_LINES = 2000
 

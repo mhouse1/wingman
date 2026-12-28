@@ -40,7 +40,7 @@ _NEVER_IN_A_REPLAY = {
         "flare_roll", "flares_wait_for_special_grey"},
     "a jet's own weapon or feature: no jet is on record and no picture shows a known glyph": {
         "activate_auxiliary_feature", "activate_special_weapon", "flight_keys_held",
-        "hold_special_weapon", "special_hold_active"},
+        "hold_special_weapon", "shot_gate", "special_hold_active"},
     "the terrain service and its golden paths: live only": {
         "clear_golden_follow", "golden_follow_arm", "note_hold_target_withheld",
         "pursuit_holds_target", "resupply_run_active", "ring_descent_reach_m",

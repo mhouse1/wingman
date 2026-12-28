@@ -220,13 +220,23 @@ def machine_reason(host: str, state: dict) -> str:
     return f"{host} {verb} {what(state)}"
 
 
+def _jet_text(session: dict) -> str:
+    """The jet a session flies. It is read as PLAY or READY is clicked, so in the lobby the one on
+    record is the last round's, and the operator may have picked another since. A session with
+    older code does not tell its jet."""
+    state = session.get("state") or ""
+    if "jet" not in session or state == "GAME_LOBBY":
+        return ""
+    return session["jet"] or ("jet not read" if "BATTLE" in state else "")
+
+
 def _session_text(reading: dict) -> str:
     session = reading.get("session")
     if not session:
         return "No control socket; press z in that game's window"
     if session.get("phase") == "waiting":
         return "between sessions"
-    pieces = []
+    pieces = [jet] if (jet := _jet_text(session)) else []
     if session.get("round"):
         pieces.append(f"round {session['round']}")
     if session.get("state"):

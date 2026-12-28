@@ -27,8 +27,7 @@ copy the main prefix. Do not copy it; see [Why not copy the main prefix](#why-no
 | `make g3`, `make r3`    | MOBIUS3 | `Metalstorm-acct3`                       | `acct3` |
 | `make g4`, `make r4`    | Dan     | `Metalstorm-acct4`                       | `acct4` |
 
-`make r4` runs on VEDA and Impulse only and refuses any other machine (operator, 2026-12-26).
-To change that, edit `ONLY_ON` in `wingman/machine_state.py` and `r4-host` in the Makefile.
+Every pilot flies on any machine that has its login (operator, 2026-12-28).
 
 The target's number is the pilot's call-sign number (operator, 2026-10-31), except Dan's, so
 `r` flies acct1 and `r1` flies the main prefix. The dashboard names a session's

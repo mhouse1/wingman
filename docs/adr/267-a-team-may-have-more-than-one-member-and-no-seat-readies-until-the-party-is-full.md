@@ -9,10 +9,13 @@ Operator, 2026-12-25: "now we need to add a 3rd system […] and delta team whic
 
 Operator, 2026-12-26: "implement team Epsilon made up of r1 on veda, r4 on impulse, r3 on" the third system.
 
+Operator, 2026-12-28: "implement team foxtrot with R on veda, R4 on impulse, R2 on" the third system.
+
 | Team | Leader, on VEDA | Member on Impulse | Member on the third machine |
 |------|-----------------|-------------------|-----------------------------|
 | delta | `make r` (acct1) | `make r2` (acct2) | `make r3` (acct3) |
 | epsilon | `make r1` (main) | `make r4` (acct4, Dan) | `make r3` (acct3) |
+| foxtrot | `make r` (acct1) | `make r4` (acct4, Dan) | `make r2` (acct2) |
 
 Extends [ADR 256](256-each-teams-leader-invites-its-member-from-each-solo-lobby.md) (how a party forms),
 [ADR 258](258-each-round-records-its-team-seat-and-party-and-a-report-pairs-the-seats.md) (which rounds
@@ -40,7 +43,7 @@ standings). For a team of two their decisions stand, and nothing it does in the 
 - **D5. READY held on purpose is a kept lobby.** The liveness guard, the startup watchdog and the 45 s ESC
   leave it alone, the squad clock that leaves a party with no battle starts over, and
   [ADR 262](262-a-teams-seat-that-waits-alone-for-15-minutes-raises-an-alarm.md)'s alarm counts it.
-- **D6. `make delta` and `make epsilon` check every machine before they start any.** Each peer must be free and must seat the
+- **D6. `make delta`, `make epsilon` and `make foxtrot` check every machine before they start any.** Each peer must be free and must seat the
   same accounts as the machine that starts the team: a member that knows of two seats would ready too
   early, and one that knows another leader would reject the invite. Every machine, the leader's too, must
   have a Proton build it can run and its account's game folder, where its own `make` looks for them.

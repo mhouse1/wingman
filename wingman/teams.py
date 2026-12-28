@@ -4,9 +4,9 @@ A team is a leader and its members, each named by its WINGMAN_ACCOUNT: acct1 for
 `make r`, acct2 to acct4 for `make r2` to `make r4`, and `main` for `make r1`,
 which sets none. The roster (`teams.roster`) and each account's in-game name
 (`teams.names`) are the operator's, in config.local.yaml. An account may sit in more
-than one team: `make alpha`, `make bravo`, `make charlie`, `make delta` and `make epsilon`
-name theirs to every seat in WINGMAN_TEAM (D12). A session started without it, a plain
-`make rN`, flies solo (D13).
+than one team: `make alpha`, `make bravo`, `make charlie`, `make delta`, `make epsilon`
+and `make foxtrot` name theirs to every seat in WINGMAN_TEAM (D12). A session started
+without it, a plain `make rN`, flies solo (D13).
 
 The leader invites the member between rounds. From a solo lobby (PLAY on screen,
 PARTY (1/5)) it clicks INVITE TO PARTY in the lobby's PARTY panel, finds the

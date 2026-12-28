@@ -885,19 +885,12 @@ r3: WINGMAN_ENV += WINGMAN_ACCOUNT=acct3
 r3: ensure-virtual-desktop r
 r4: WINE_PREFIX := $(ACCT4_PREFIX)
 r4: WINGMAN_ENV += WINGMAN_ACCOUNT=acct4
-r4: r4-host ensure-virtual-desktop r
-
-# R4 is available on VEDA and Impulse only (operator, 2026-12-26): ONLY_ON in
-# wingman/machine_state.py, which the launcher and the teams read. First, so a refusal
-# stops no running game.
-r4-host:
-	@case "$$(hostname)" in veda|impulse) ;; *) \
-		echo "ERROR: R4 flies on veda and impulse only, and this is '$$(hostname)'"; exit 1 ;; \
-	esac
+r4: ensure-virtual-desktop r
 
 # ADR 256: a team's seats from one command: `make alpha` (r and r3), `make
-# bravo` (r1 and r2), `make charlie` (r4 and r3), `make delta` (r, r2 and r3) or `make
-# epsilon` (r1, r4 and r3), the last two one seat a machine (ADR 267), the leader's
+# bravo` (r1 and r2), `make charlie` (r4 and r3), `make delta` (r, r2 and r3), `make
+# epsilon` (r1, r4 and r3) or `make foxtrot` (r, r4 and r2), the last three one seat a
+# machine (ADR 267), the leader's
 # target first, as teams.roster in
 # wingman/config.local.yaml seats them. scripts/team.py checks every machine and
 # refuses while a session runs on any; deploys this tree to each member's
@@ -910,7 +903,7 @@ r4-host:
 # HOST= names the peer of a team of two whose roster names none; `make alpha
 # v` records the leader's session. CYCLE_MAKE, not $(MAKE): under `make -n
 # alpha` neither team.py nor the leader runs (see r above).
-alpha bravo charlie delta epsilon:
+alpha bravo charlie delta epsilon foxtrot:
 	@leader=$$($(PYTHON_RUN) scripts/team.py start $@ $(if $(HOST),--host $(HOST),) $(if $(filter 0,$(DEPLOY)),--no-deploy,)) || exit $$?; \
 	exec $(CYCLE_MAKE) --no-print-directory $$leader WINGMAN_TEAM=$@ $(filter v,$(MAKECMDGOALS))
 
@@ -953,7 +946,7 @@ nested-status:
 nested-stop:
 	@$(PYTHON_RUN) scripts/nested-display.py stop
 
-.PHONY: g1 g2 g3 g4 r1 r2 r3 r4 r4-host alpha bravo charlie delta epsilon ensure-virtual-desktop sync-settings-1 sync-settings-2 sync-settings-3 sync-settings-4 sync-account-settings share-settings share-login export-keybindings deploy-keybindingsstop-game nested-setup nested-focus nested-status nested-stop
+.PHONY: g1 g2 g3 g4 r1 r2 r3 r4 alpha bravo charlie delta epsilon foxtrot ensure-virtual-desktop sync-settings-1 sync-settings-2 sync-settings-3 sync-settings-4 sync-account-settings share-settings share-login export-keybindings deploy-keybindingsstop-game nested-setup nested-focus nested-status nested-stop
 
 # Launch MetalStorm via umu-run + GE-Proton (no Heroic UI click needed).
 # Always kills any stale instance and relaunches fresh so the window comes to front.

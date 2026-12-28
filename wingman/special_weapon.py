@@ -31,6 +31,7 @@ import time
 import numpy as np
 
 from .keybindings import FLIGHT_CONTROL_KEYS
+from .shot_hold import ShotHold
 from .suppressed import log_suppressed
 
 logger = logging.getLogger(__name__)
@@ -44,15 +45,17 @@ _OUTSIDE_BAND = (1.22, 1.45)
 
 TRIGGERS = ("incoming", "low_flares", "low_fuel", "gun_heat", "ready", "lead_aligned",
             "charged", "hold_to_empty", "hold_for", "hold_while_incoming",
-            "hold_while_steering", "pursuit_in_range")
+            "hold_while_steering", "pursuit_in_range", "hold_until_shot")
 # pursuit_in_range (ADR 243): a tap, only while a pursuit's tracked target reads under
 # the row's `max_range_km` on its nameplate.
 # Triggers that hold `q` down rather than tap it: hold_to_empty until the fuel reads
 # empty (ADR 203), hold_for for the row's `hold_s` seconds (ADR 207),
 # hold_while_incoming until the incoming warning has gone (ADR 234),
-# hold_while_steering while wingman holds a flight control key (ADR 239).
+# hold_while_steering while wingman holds a flight control key (ADR 239),
+# hold_until_shot from a pursuit's target in view until a missile has gone and had its
+# time to fly (ADR 276).
 HOLD_TRIGGERS = ("hold_to_empty", "hold_for", "hold_while_incoming",
-                 "hold_while_steering")
+                 "hold_while_steering", "hold_until_shot")
 # Triggers the pursuit answers on its own pictures (aimed_ability.py), several
 # times a second, not the battle tick: the ability has to be aimed first (ADR 186).
 AIMED_TRIGGERS = ("lead_aligned",)
@@ -598,7 +601,7 @@ class MissileAlert:
 
 
 def special_hold_plan(trigger: str, sw: dict, analyzer, cfg: "dict | None",
-                      alert: "MissileAlert | None" = None):
+                      alert: "MissileAlert | None" = None, ctrl=None):
     """How long a hold trigger holds `q`: (until, max_s, cap_reason).
 
     `until()` names a reason to let go or None; `max_s` is the cap; `cap_reason`
@@ -609,8 +612,10 @@ def special_hold_plan(trigger: str, sw: dict, analyzer, cfg: "dict | None",
     - hold_while_incoming (ADR 234): until the incoming warning has gone (operator,
       2026-12-11: "held down until incoming missile is no longer detected");
     - hold_while_steering (ADR 239): nothing here; the hold presses `q` alongside
-      the flight control keys (`hold_alongside`), and ends when the last goes up.
-    The untimed holds stop at hold_max_s."""
+      the flight control keys (`hold_alongside`), and ends when the last goes up;
+    - hold_until_shot (ADR 276): `ShotHold`, which waits hold_max_s for the shot itself,
+      so the cap here leaves the countdown after a late shot room.
+    The other untimed holds stop at hold_max_s."""
     if trigger == "hold_for":
         hold_s = float(sw["hold_s"])
         return (lambda: None), hold_s, f"held for {hold_s:g} s"
@@ -619,6 +624,8 @@ def special_hold_plan(trigger: str, sw: dict, analyzer, cfg: "dict | None",
         return (lambda: None), max_s, None
     if trigger == "hold_while_incoming":
         return (alert or MissileAlert(analyzer, cfg)).until(), max_s, None
+    if trigger == "hold_until_shot":
+        return _until_shot(sw, analyzer, cfg, ctrl, max_s), 2 * max_s, None
     watch = FuelEmptyWatch(float(sw.get("fuel_at") or 0))
 
     def _until():
@@ -626,6 +633,41 @@ def special_hold_plan(trigger: str, sw: dict, analyzer, cfg: "dict | None",
         return f"fuel {pct}%" if watch.observe(pct, ts) else None
 
     return _until, max_s, None
+
+
+class ShotGate:
+    """The controller's side of the limit: the running `ShotHold`, asked before `f` is
+    tapped. With none, or one that is over, every tap goes out."""
+
+    def __init__(self):
+        self._hold = None
+
+    def watch(self, hold: "ShotHold") -> None:
+        self._hold = hold
+
+    def may_fire(self, now: float) -> bool:
+        hold = self._hold
+        return hold is None or hold.may_fire(now)
+
+
+def _until_shot(sw: dict, analyzer, cfg: "dict | None", ctrl, wait_max_s: float):
+    """ADR 276: `ShotHold` over the pursuit's target and the missile count, as the
+    hold's release check. The controller's `shot_gate` asks it before each `f` (ADR 277)."""
+    hold = ShotHold(time.monotonic(), s_per_km=float(sw["s_per_km"]), wait_max_s=wait_max_s,
+                    shots=sw.get("shots"), shots_half=sw.get("shots_half"),
+                    target_memory_s=float(_setting(cfg or {}, "shot_target_memory_s")),
+                    unread_km=float(_setting(cfg or {}, "shot_unread_km")))
+
+    def _until():
+        # The read number first: a read landing between the two is taken as not seen yet.
+        seq = analyzer.get_ammo_missiles_read_seq()
+        return hold.observe(time.monotonic(), tracked=tracked_nameplate(ctrl) is not None,
+                            km=pursuit_target_km(ctrl), missiles=analyzer.get_ammo_missiles(),
+                            health=pursuit_target_health(ctrl), read_seq=seq)
+
+    ctrl.shot_gate.watch(hold)
+
+    return _until
 
 
 def hold_alongside(trigger: str) -> "tuple[str, ...] | None":
@@ -681,8 +723,10 @@ class SpecialWeaponPresser:
                 self._presses = 0
         else:
             self._pending = fired
-            if not fired and self.trigger in AIMED_TRIGGERS:
-                # The aim came off: the next time it is on is a new attempt.
+            if self.trigger == "hold_until_shot" or (
+                    not fired and self.trigger in AIMED_TRIGGERS):
+                # The aim came off: the next time it is on is a new attempt. A hold until a
+                # shot is one each time: its own end, not the icon, says it is over (ADR 276).
                 self._presses = 0
         if not self._pending:
             return False
@@ -702,18 +746,36 @@ class SpecialWeaponPresser:
         return True
 
 
+def tracked_nameplate(ctrl) -> "tuple[float, float] | None":
+    """Where the target a pursuit is tracking now has its nameplate; None with no
+    pursuit or no target in view."""
+    return ctrl._gun_cluster if ctrl._pursuing.is_set() else None
+
+
+def _target_reader(ctrl):
+    """(reader, nameplate, oldest reading allowed) for the target a pursuit is tracking
+    now, or None."""
+    cluster, reader = tracked_nameplate(ctrl), ctrl._target_range
+    if cluster is None or reader is None:
+        return None
+    return reader, cluster, ctrl._gun_range_max_age_s
+
+
+def pursuit_target_health(ctrl) -> "float | None":
+    """ADR 277: the health of the target a pursuit is tracking now, 0 to 1, off the bar
+    under its nameplate; None as `pursuit_target_km`."""
+    target = _target_reader(ctrl)
+    return None if target is None else target[0].latest_health(*target[1:])
+
+
 def pursuit_target_km(ctrl) -> "float | None":
     """ADR 243: the range of the target a pursuit is tracking now, off its nameplate
     (target_range.py, the gun's 2 km gate's reading), at most `gun_range_max_age_s`
     old. None with no pursuit, no target in view, or no fresh reading of its
     nameplate. Reads the controller's pursuit state; outside the class for the size
     ratchet (ADR 229)."""
-    if not ctrl._pursuing.is_set() or ctrl._target_range is None:
-        return None
-    cluster = ctrl._gun_cluster
-    if cluster is None:
-        return None
-    reading = ctrl._target_range.latest(cluster, ctrl._gun_range_max_age_s)
+    target = _target_reader(ctrl)
+    reading = None if target is None else target[0].latest(*target[1:])
     return reading.km if reading is not None else None
 
 
@@ -730,3 +792,21 @@ def pursuit_in_range(sw: dict, ctrl) -> "tuple[bool, str]":
     if limit is None or km is None or km >= float(limit):
         return False, ""
     return True, " at %.1f km" % km
+
+
+def pursuit_fires(trigger: str, sw: dict, ctrl, analyzer) -> "tuple[bool, str]":
+    """The triggers a pursuit's target sets off: (fire, log detail).
+
+    hold_until_shot (ADR 276): a target tracked and a missile left to fire at it, at any
+    range, read or not. pursuit_in_range: ADR 243's."""
+    if trigger != "hold_until_shot":
+        return pursuit_in_range(sw, ctrl)
+    try:
+        if (sw.get("s_per_km") is None or tracked_nameplate(ctrl) is None
+                or not analyzer.get_ammo_missiles()):
+            return False, ""
+        km = pursuit_target_km(ctrl)
+    except Exception as exc:
+        log_suppressed(logger, "hold_until_shot", exc)
+        return False, ""
+    return True, " at an unread range" if km is None else " at %.1f km" % km

@@ -164,12 +164,12 @@ def _record_machine_card(cfg, tracker, overlay, nested_size) -> "str | None":
 
 
 def _start_session_control(live_run, cfg, overlay, nested_display, nested_size, cycle, ctrl,
-                           analyzer, tracker, exit_requested):
+                           analyzer, tracker, exit_requested, stats_tracker):
     tree_hash = (_record_machine_card(cfg, tracker, overlay,
                                       nested_display and nested_size) if live_run else None)
     return session_control.start_live_session(
         live_run=live_run, cycle=cycle, ctrl=ctrl, analyzer=analyzer, tracker=tracker,
-        exit_requested=exit_requested, tree_hash=tree_hash)
+        exit_requested=exit_requested, tree_hash=tree_hash, jet=lambda: stats_tracker.jet)
 
 
 def _learned_share(section, tag: str, share: float) -> float:
@@ -2289,7 +2289,7 @@ def main():
         cfg, live=not replay_mode and not capture_mode)
     control = _start_session_control(
         _live_run, cfg, _overlay if _live_run else None, nested_display, _nested.get("size"),
-        cycle, ctrl, analyzer, tracker, exit_requested)
+        cycle, ctrl, analyzer, tracker, exit_requested, stats_tracker)
 
     # CR-018-14: every FSM transition from here on, for the state-change pass in
     # the loop. Created last before the loop, as the first comparison used to run

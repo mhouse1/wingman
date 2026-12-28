@@ -45,7 +45,7 @@
       "_gun_cluster": 1,
       "_gun_range_max_age_s": 1,
       "_pursuing": 1,
-      "_target_range": 2
+      "_target_range": 1
     },
     "weapon_range.py": {
       "_analyzer": 1,

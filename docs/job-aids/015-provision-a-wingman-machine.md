@@ -11,7 +11,7 @@ after Part A for a machine that flies alone, after Part B for one whose rounds r
 |---|---|---|
 | [A](#part-a--a-machine-that-flies) | The machine flies | A round flown with `make rN` ends in a stats file |
 | [B](#part-b--join-the-fleet) | Its rounds are on VEDA's dashboard, and it flies VEDA's code | `make fleet-check` on VEDA passes for it |
-| [C](#part-c--take-a-seat-in-a-team) | It flies in a party with the other machines | `make alpha` to `make epsilon` starts it |
+| [C](#part-c--take-a-seat-in-a-team) | It flies in a party with the other machines | `make alpha` to `make foxtrot` starts it |
 | [D](#part-d--fly-with-nobody-logged-in) | It flies with nobody logged in, after a restart too | A start from VEDA flies while the machine shows its login screen |
 
 **To type no game login on the new machine,** do A1 and A2, then B1 and B3, and come back to A3. The
@@ -283,6 +283,7 @@ teams:
   roster:
     delta: {leader: acct1, members: {acct2: <peer>, acct3: <other peer>}}
     epsilon: {leader: main, members: {acct4: <peer>, acct3: <other peer>}}
+    foxtrot: {leader: acct1, members: {acct4: <peer>, acct2: <other peer>}}
 ```
 
 - `members` gives each member's account and the fleet name of the machine it flies on

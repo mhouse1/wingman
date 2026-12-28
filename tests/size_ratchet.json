@@ -57,12 +57,12 @@
     "analyzer.py:GameStateAnalyzer.detect_map_boundary": 80
   },
   "classes": {
-    "controller.py:Controller": 6752,
+    "controller.py:Controller": 6751,
     "analyzer.py:GameStateAnalyzer": 3031,
     "tick_handlers.py:BehaviorTreeHandler": 833,
     "hud.py:HudRenderer": 762,
     "terrain_service.py:TerrainService": 437,
-    "mission_stats.py:MissionStatsTracker": 419,
+    "mission_stats.py:MissionStatsTracker": 418,
     "replay.py:LivePathCaptureEngine": 414,
     "tick_handlers.py:AmmoEventsHandler": 382,
     "performance.py:PerformanceTracker": 368,
@@ -112,11 +112,9 @@
     "controller_config.py:ControllerConfig.from_config": 25
   },
   "files": {
-    "controller.py": 7112,
+    "controller.py": 7111,
     "analyzer.py": 3711,
     "tick_handlers.py": 2412
   },
-  "raised": {
-    "classes/mission_stats.py:MissionStatsTracker": "2026-12-27: each round keeps the game's own frame rate; the logic is in game_stats.note_match, these are its entry point and its field"
-  }
+  "raised": {}
 }

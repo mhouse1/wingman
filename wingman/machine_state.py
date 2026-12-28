@@ -18,10 +18,11 @@ import time
 
 FREE, STARTING, FLYING = "free", "starting", "flying"
 TARGETS = ("r", "r1", "r2", "r3", "r4")
-TEAM_TARGETS = ("alpha", "bravo", "charlie", "delta", "epsilon")
-# Operator, 2026-12-26: "R4 is only available on VEDA, disable it for other systems", and
-# later that day team epsilon seats it on impulse. The Makefile's r4 holds the same hosts.
-ONLY_ON = {"r4": ("veda", "impulse")}
+TEAM_TARGETS = ("alpha", "bravo", "charlie", "delta", "epsilon", "foxtrot")
+# The targets kept to named machines, as {"r4": ("veda",)}; the window, session-ctl.py and the
+# teams refuse them elsewhere. None now: R4 was, until the operator let it fly on every machine
+# (2026-12-28).
+ONLY_ON = {}
 # WINGMAN_ACCOUNT as the Makefile sets it; `make r1` sets none, which is the main account.
 TARGET_OF_ACCOUNT = {"acct1": "r", "": "r1", "main": "r1", "acct2": "r2", "acct3": "r3",
                      "acct4": "r4"}

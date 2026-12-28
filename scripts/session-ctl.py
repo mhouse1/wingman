@@ -452,38 +452,76 @@ def _last_lines(path: Path, limit: int) -> "deque[str]":
     return lines
 
 
+class _Following:
+    """Whether to go on following a log: not after SIGTERM, nor once nobody reads our output. A
+    peer's follower gets no signal when the ssh connection that started it closes, only a closed
+    pipe, and `out` passes over that, so followers stayed on the peers (2026-12-28)."""
+
+    def __enter__(self):
+        # A flag, not an Event: a second SIGTERM inside Event.set() waits for its lock for ever.
+        self.ended = False
+        self._previous = signal.signal(signal.SIGTERM, self._end)
+        # A copy, because `out` points stdout at /dev/null once its reader has gone.
+        self._output = os.dup(sys.stdout.fileno())
+        self._poll = select.poll()
+        self._poll.register(self._output, 0)           # 0: errors and hang-ups only
+        return self
+
+    def __exit__(self, *_exc):
+        os.close(self._output)
+        signal.signal(signal.SIGTERM, self._previous)
+
+    def _end(self, *_signal):
+        self.ended = True
+
+    def wait(self, seconds: float, source: "int | None" = None) -> bool:
+        """Whether `source` has something to read, or has closed, within `seconds`."""
+        if source is not None:
+            self._poll.register(source, select.POLLIN)
+        ready = {fd for fd, _events in self._poll.poll(seconds * 1000)}
+        self.ended = self.ended or self._output in ready
+        return source in ready
+
+
+def _new_lines(stream) -> "list[str]":
+    """Every whole line written since the last call. One still being written is left for the next."""
+    data = stream.read()
+    whole = data.rfind(b"\n") + 1
+    stream.seek(whole - len(data), os.SEEK_CUR)
+    return data[:whole].decode("utf-8", errors="replace").splitlines()
+
+
 def _follow_log(path: Path, fl: Fleet) -> int:
     if not path.is_file():
         out(f"log: {path.name} is not present on this machine")
         return 1
-    stopped = threading.Event()
-    previous = signal.signal(signal.SIGTERM, lambda *_: stopped.set())
     try:
-        with path.open("rb") as stream:
-            identity = os.fstat(stream.fileno()).st_ino
-            lines, offset = _tail_stream(stream, LOG_LINES)
-            for line in lines:
-                if _log_level(line):
-                    out(_safe_output(fl, line))
-            stream.seek(offset)
-            while not stopped.wait(0.2):
-                try:
-                    rotated = os.stat(path).st_ino != identity
-                except FileNotFoundError:
-                    rotated = False
-                if rotated:
-                    return _follow_log(path, fl)
-                line = stream.readline()
-                if line:
-                    decoded = line.decode("utf-8", errors="replace").rstrip("\n")
-                    if _log_level(decoded):
-                        out(_safe_output(fl, decoded))
+        with _Following() as following:
+            while not following.ended:                 # once a file: the log rotates
+                _follow_file(path, fl, following)
     except FileNotFoundError:
         out(f"log: {path.name} disappeared while being followed")
         return 1
-    finally:
-        signal.signal(signal.SIGTERM, previous)
     return 0
+
+
+def _follow_file(path: Path, fl: Fleet, following: _Following) -> None:
+    """The last lines of the file at `path` and those written to it, until another takes its place."""
+    with path.open("rb") as stream:
+        identity = os.fstat(stream.fileno()).st_ino
+        lines, offset = _tail_stream(stream, LOG_LINES)
+        stream.seek(offset)
+        rotated = False
+        while True:
+            for line in lines:
+                if _log_level(line):
+                    out(_safe_output(fl, line))
+            if rotated or following.ended:
+                return
+            following.wait(0.2)
+            with contextlib.suppress(FileNotFoundError):
+                rotated = os.stat(path).st_ino != identity
+            lines = _new_lines(stream)                 # after the look, so a rotated file's last too
 
 
 def _remote_script(host: fleet.PullHost, script: str, *, runner=subprocess.run,
@@ -496,24 +534,30 @@ def _remote_script(host: fleet.PullHost, script: str, *, runner=subprocess.run,
 
 def _stream_peer(fl: Fleet, host: fleet.PullHost, script: str) -> int:
     proc = None
-    stop = threading.Event()
-    previous = signal.signal(signal.SIGTERM, lambda *_: stop.set())
     try:
-        proc = subprocess.Popen(["ssh", *fleet.ssh_options(), host.address, "bash", "-l", "-s"],
-                                text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT)
-        proc.stdin.write(script)
-        proc.stdin.close()
-        while not stop.is_set():
-            readable, _, _ = select.select([proc.stdout], [], [], 0.5)
-            if readable:
-                line = proc.stdout.readline()
-                if not line:
+        with _Following() as following:
+            proc = subprocess.Popen(
+                ["ssh", *fleet.ssh_options(), host.address, "bash", "-l", "-s"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            proc.stdin.write(script.encode())
+            proc.stdin.close()
+            # Read past Python's own buffer: lines waiting in it do not show as something to read,
+            # and stayed there until the peer wrote again (2026-12-28).
+            source, pending = proc.stdout.fileno(), b""
+            while not following.ended:
+                if not following.wait(0.5, source):
+                    continue
+                data = os.read(source, 65536)
+                *lines, pending = (pending + data).split(b"\n")
+                if not data and pending:
+                    lines.append(pending)
+                for line in lines:
+                    out(_safe_output(fl, line.decode("utf-8", errors="replace")))
+                if not data:
                     break
-                out(_safe_output(fl, line.rstrip("\n")))
-        if stop.is_set() and proc.poll() is None:
-            proc.terminate()
-        return proc.wait(timeout=3.0)
+            if following.ended and proc.poll() is None:
+                proc.terminate()
+            return proc.wait(timeout=3.0)
     except (OSError, subprocess.SubprocessError):
         out(f"{host.name} does not answer")
         return 1
@@ -525,14 +569,15 @@ def _stream_peer(fl: Fleet, host: fleet.PullHost, script: str) -> int:
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
-        signal.signal(signal.SIGTERM, previous)
 
 
 def cmd_log(fl: Fleet, host_name: "str | None") -> int:
     peer = fl.peer(host_name)
     if peer is None:
         return _follow_log(REPO / "wingman.log", fl)
+    import team
     return _stream_peer(fl, peer,
+                        f"cd {team._checkout(peer)} || exit 1\n"
                         "uv run --active --no-sync python scripts/session-ctl.py log\n")
 
 

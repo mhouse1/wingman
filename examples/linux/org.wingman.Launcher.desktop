@@ -11,7 +11,7 @@ Terminal=false
 Categories=Game;
 StartupNotify=true
 StartupWMClass=org.wingman.Launcher
-Actions=alpha;bravo;charlie;delta;epsilon;
+Actions=alpha;bravo;charlie;delta;epsilon;foxtrot;
 
 [Desktop Action alpha]
 Name=Start Team Alpha
@@ -32,3 +32,7 @@ Exec=wingman-launcher.sh --start delta
 [Desktop Action epsilon]
 Name=Start Team Epsilon
 Exec=wingman-launcher.sh --start epsilon
+
+[Desktop Action foxtrot]
+Name=Start Team Foxtrot
+Exec=wingman-launcher.sh --start foxtrot

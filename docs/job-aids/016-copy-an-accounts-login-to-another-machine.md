@@ -127,7 +127,7 @@ The account is ready: `make r3` flies it there. To give it a seat in a team, go 
 | `ERROR: … is not built on this machine` | The source has no folder for this account | Check `ACCOUNT=`, and that you are on the source |
 | `ERROR: fleet.pull.hosts names no host …` | `HOST=` is not a name in the source's list | Use the name as the list spells it |
 | The game asks for a login | The game did not take the copied one | Type the login in on the target |
-| `make rN` answers `ERROR: … flies on … only` | That account may fly on named machines only | Add the target to `ONLY_ON` in `wingman/machine_state.py` and to the same rule in the Makefile (`r4-host` for acct4), then send the target the new code |
+| The launcher or a team answers `… flies on … only` | That account is kept to named machines | Add the target to `ONLY_ON` in `wingman/machine_state.py` |
 | The game's picture never changes | A locked desktop stops drawing the game | Unlock the target's screen |
 
 ## Keep in mind

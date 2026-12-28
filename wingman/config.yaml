@@ -877,6 +877,11 @@ special_weapon: {enabled: true, sectors: 16, min_lit_sectors: 14, min_lit_when_c
   # (one a tick, about 1.5 s) in a row without the warning: one empty pass inside an
   # alert happened 37 times on 2026-12-11, against 877 with none.
   incoming_clear_passes: 2,
+  # ADR 276: a hold_until_shot ability keeps `q` down this long with its target out of
+  # view, and counts a range read this recently: on 2026-12-28 the newest range was up to
+  # 4.4 s old when the count showed the shot. A shot with no reading counts as
+  # shot_unread_km.
+  shot_target_memory_s: 5.0, shot_unread_km: 3.0,
   # ADR 190 (operator, 2026-11-18): "anytime an undefined special weapon appears
   # activate it automatically". A lit ring round a glyph no row below knows reads
   # 'other' and gets this trigger: ready presses `q` whenever the icon is lit.
@@ -973,7 +978,18 @@ special_weapon: {enabled: true, sectors: 16, min_lit_sectors: 14, min_lit_when_c
     # fresh). The glyph scores 1.00 on both screenshots and 0.21 or less against
     # every other glyph (ADR 243).
     twin_arrows: {glyph: test_screenshots/special_weapon/glyphs/twin_arrows.png,
-      trigger: pursuit_in_range, max_range_km: 3.0}},
+      trigger: pursuit_in_range, max_range_km: 3.0},
+    # Operator, 2026-12-28 (the YF-23, two missiles bending over on their trails): "hold
+    # 'q' down because we've engaged a target, wingman detects missile ammo decreased by 1
+    # and since target is 1km away 'q' is held down for 1 second, but if target is 3km
+    # away 'q' should be held down for 3 seconds and release". Tapped on READY under
+    # unknown_trigger, each tap started the cooldown. The glyph scores 1.00 on the `v`
+    # screenshot of 02:54:25 and 0.17 or less against every other glyph (ADR 276).
+    # Then, the rack emptying in one hold: "limit it to 3 missiles per hold if enemy
+    # health is 100% and 2 missiles if health is 50%". Over half gets `shots`, half or
+    # less `shots_half`, off the bar under the nameplate; unread counts as full (ADR 277).
+    curving_missiles: {glyph: test_screenshots/special_weapon/glyphs/curving_missiles.png,
+      trigger: hold_until_shot, s_per_km: 1.0, shots: 3, shots_half: 2}},
   # ADR 186: an ability fired on its lead (trigger lead_aligned). The diamond is
   # searched within search_px of the crosshair (px at 1200 high), counts from
   # min_score (the four diamonds of 2026-11-17 scored 0.79-0.83, nothing else in
@@ -1849,8 +1865,8 @@ squadron_ranking:
 # until the PARTY header counts every seat (ADR 267). No seat takes anyone else's invite
 # (D11): the leader rejects every one, and a member only takes one whose dialog
 # (TEAM_INVITER) names its leader. An account may sit in more than one team: `make alpha`,
-# `make bravo`, `make charlie`, `make delta` and `make epsilon` name theirs in WINGMAN_TEAM
-# (D12). A plain `make rN` names none, so it flies solo and invites nobody (D13). A seat
+# `make bravo`, `make charlie`, `make delta`, `make epsilon` and `make foxtrot` name theirs in
+# WINGMAN_TEAM (D12). A plain `make rN` names none, so it flies solo and invites nobody (D13). A seat
 # that has waited for its team for alone_alarm_s logs an ERROR, sounds the cue and notes it
 # in the run file, and goes on waiting (ADR 262); 0 turns the alarm off.
 # `names` spells each account's in-game name as the game does, boxed letters and

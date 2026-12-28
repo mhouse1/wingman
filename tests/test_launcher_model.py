@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from wingman import launcher_model as lm
+from wingman import machine_state
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -122,6 +123,35 @@ def test_a_live_control_snapshot_shows_round_and_offers_finish_or_carry_on():
     model.set_state({"host": "veda", "state": "flying", "target": "r4", "session": {
         "state": "GAME_STARTING", "finish_pending": True}})
     assert "closing from the lobby" in _rows(model.flying_rows())["veda"].subtitle
+
+
+def test_a_flying_row_names_the_jet_it_flies():
+    """Operator, 2026-12-27: "so the launcher reports which jet it is currently flying as"."""
+    def session(jet, state="GAME_BATTLE"):
+        return {"round": 4, "state": state, "jet": jet}
+    model = _model(veda={"state": "flying", "target": "r1", "session": session("YF-23 BLACK WIDOW")})
+    assert model.flying_rows()[0].subtitle == "Flying · YF-23 BLACK WIDOW · round 4 · Battle"
+    assert lm.describe(model.states["veda"]) == "flying R1 · YF-23 BLACK WIDOW · round 4 · Battle"
+
+    model = _model(
+        veda={"state": "flying", "target": "r", "team": "alpha", "session": session("F-14 TOMCAT")},
+        impulse={"state": "flying", "target": "r3", "team": "alpha", "session": session("A-4 SKYHAWK")})
+    (row,) = model.flying_rows()
+    assert row.subtitle.startswith("R here F-14 TOMCAT · round 4 · Battle · "
+                                   "R3 on impulse A-4 SKYHAWK · round 4 · Battle")
+    assert "A-4 SKYHAWK" in row.details[1]
+
+
+@pytest.mark.parametrize("session, said", [
+    ({"jet": "A-4 SKYHAWK", "state": "GAME_WAITING"}, "A-4 SKYHAWK · Waiting"),
+    ({"jet": None, "state": "GAME_WAITING"}, "Waiting"),              # the read takes a moment
+    ({"jet": None, "state": "GAME_BATTLE"}, "jet not read · Battle"),
+    ({"jet": "A-4 SKYHAWK", "state": "GAME_LOBBY"}, "Lobby"),         # the last round's jet
+    ({"jet": "A-4 SKYHAWK", "phase": "waiting"}, "between sessions"),
+    ({"state": "GAME_BATTLE"}, "Battle")])                            # a session with older code
+def test_the_jet_is_named_only_while_it_is_known(session, said):
+    model = _model(veda={"state": "flying", "target": "r1", "session": session})
+    assert model.flying_rows()[0].subtitle == f"Flying · {said}"
 
 
 def test_team_details_offer_per_seat_control_and_track_closures():
@@ -290,8 +320,14 @@ def test_a_pilots_button_names_the_account_and_who_flies():
     assert [b.target for b in buttons if b.flying] == ["r4"]
 
 
-def test_r4_is_offered_on_veda_and_impulse_only():
-    """Operator, 2026-12-26: R4 on VEDA only, and later that day on impulse for epsilon."""
+def test_every_pilot_is_offered_on_every_machine():
+    """Operator, 2026-12-28: R4 on the third machine too. It was on VEDA and impulse only."""
+    model = _model()
+    assert not any(b.reason for host in model.hosts for b in model.pilot_buttons(host))
+
+
+def test_a_pilot_kept_to_named_machines_is_off_on_the_others(monkeypatch):
+    monkeypatch.setitem(machine_state.ONLY_ON, "r4", ("veda", "impulse"))
     model = _model()
     on = {h: {b.target: b for b in model.pilot_buttons(h)} for h in model.hosts}
     for host in ("veda", "impulse"):

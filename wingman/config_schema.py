@@ -98,7 +98,7 @@ _STR_LIST = Leaf(types=(list,), item_types=(str,))
 SPECIAL_WEAPON_TRIGGERS = ("incoming", "low_flares", "low_fuel", "gun_heat", "ready",
                            "lead_aligned", "charged", "hold_to_empty", "hold_for",
                            "hold_while_incoming", "hold_while_steering",
-                           "pursuit_in_range")
+                           "pursuit_in_range", "hold_until_shot")
 _NUM_LIST = Leaf(types=(list,), item_types=NUMBER)
 _HSV = Leaf(types=(list,), item_types=(int,), length=3)
 
@@ -140,6 +140,10 @@ _JET_PROFILE = Section(children={
         # pursuit_in_range (ADR 243): the pursued target's range, in km, under which
         # it is pressed.
         "max_range_km": _num(0.1, 20),
+        # hold_until_shot (ADR 276): seconds `q` stays down after a shot, per km.
+        "s_per_km": _num(0.1, 10),
+        "shots": _int(1),            # ADR 277: missiles in one hold, full health
+        "shots_half": _int(1),       # and at half health or less
     }, required=frozenset({"ability", "trigger"})),
     # Operator, 2026-11-16: the jet's auxiliary feature on `w` (was the wing
     # sweep), pressed once a life when the missile count reads `missiles_at` or
@@ -421,6 +425,10 @@ SCHEMA = Section(
             # ADR 234: a hold_while_incoming ability lets go of `q` after this many
             # incoming detection passes in a row have not seen the warning.
             "incoming_clear_passes": Leaf(types=(int,), minimum=1, default=2),
+            # ADR 276, hold_until_shot: how long a target out of view, and a range read
+            # off it, still count; and the range a shot with no reading counts as.
+            "shot_target_memory_s": Leaf(types=NUMBER, minimum=0, default=5.0),
+            "shot_unread_km": Leaf(types=NUMBER, minimum=0, maximum=20, default=3.0),
             # ADR 190: what a lit glyph with no row in `abilities` does ("other"):
             # a non-aimed trigger, or "none" to leave unknown abilities unpressed.
             "unknown_trigger": Leaf(types=(str,), default="ready",
@@ -442,6 +450,13 @@ SCHEMA = Section(
                 # pursuit_in_range (ADR 243): the pursued target's range, in km,
                 # under which it is pressed.
                 "max_range_km": _num(0.1, 20),
+                # hold_until_shot (ADR 276): seconds `q` stays down after a missile goes,
+                # for each km to the target.
+                "s_per_km": _num(0.1, 10),
+                # and the missiles one hold lets go (ADR 277), at a target with full
+                # health and at one with half or less; absent, as many as go.
+                "shots": _int(1),
+                "shots_half": _int(1),
             }, required=frozenset({"glyph", "trigger"}))),
             # ADR 186: an ability fired on its lead diamond.
             "aimed": Section(children={
